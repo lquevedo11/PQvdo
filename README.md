@@ -6,6 +6,15 @@ Aqui não há jogo, nem arquivo do jogo: só o programa e o código dele. É pre
 
 A Polar é uma versão modificada da VODKA 0.9.1 com peças da larp-more-better 0.8.1. O que mudou e quem fez cada parte está em [CREDITOS.md](CREDITOS.md). Licença [GPL-3.0-or-later](LICENSE), a mesma dos projetos de origem, sem garantia.
 
+## Baixar
+
+| Arquivo | Para que serve |
+| --- | --- |
+| [Polar-0.2.5-ryzen.zip](programas/Polar-0.2.5-ryzen.zip) | A versão normal para Ryzen (Zen 3), para jogar. |
+| [Polar-0.2.5-ryzen-medicao-PGO.zip](programas/Polar-0.2.5-ryzen-medicao-PGO.zip) | A versão que mede o jogo para o PGO. É mais lenta e serve só para medir. |
+
+O passo a passo está no LEIA-ME de cada zip.
+
 ## Compilar
 
 As bibliotecas da NVIDIA, da AMD, da Intel e da Microsoft não ficam no código: `scripts/get-runtimes.ps1` baixa cada uma do fabricante e confere.
