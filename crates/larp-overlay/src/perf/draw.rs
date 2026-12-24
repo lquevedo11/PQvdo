@@ -19,14 +19,15 @@ impl Layout<'_> {
                     right(&mut canvas, r.right(), y, &version, VALUE, t.muted);
                 }
                 Block::Strip(parts) => {
-                    use super::layout::{STRIP_LABEL, STRIP_VALUE};
+                    use super::layout::{STRIP_FLAG, STRIP_LABEL, STRIP_VALUE};
+                    widgets::rs_flag(&mut canvas, Point::new(r.x + PAD, y - STRIP_FLAG / 2.0), STRIP_FLAG);
                     let mut after_fg = false;
                     for (i, (x, text, value)) in parts.into_iter().enumerate() {
                         let (style, colour) = if !value {
                             (STRIP_LABEL, if i == 1 { t.warn } else { t.muted })
                         } else if after_fg {
                             (STRIP_VALUE, t.accent)
-                        } else if x <= PAD {
+                        } else if i == 0 {
                             (STRIP_VALUE, t.warn)
                         } else {
                             (STRIP_VALUE, t.fg)

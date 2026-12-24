@@ -175,6 +175,16 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, set
             let look = if *listening { ButtonLook::Listening } else { ButtonLook::Key };
             widgets::button(c, t, control, text, look, pressed, selected);
         }
+        Control::Pad { buttons, look, listening } => {
+            let text = pad_text(buttons, *listening);
+            let look_of = if *listening { ButtonLook::Listening } else { ButtonLook::Key };
+            widgets::button(c, t, control, text, look_of, pressed, selected);
+            if text.is_empty() {
+                let wide = crate::pad::row_width(buttons, *look, PAD_ICON, PAD_GAP);
+                let x = control.center().x - wide / 2.0;
+                crate::pad::draw_row(c, x, control.center().y, PAD_ICON, PAD_GAP, buttons, *look);
+            }
+        }
         Control::Button(text) => widgets::button(c, t, control, text, ButtonLook::Plain, pressed, selected),
         Control::Fixed(value) => centred(c, control, value, VALUE, t.muted),
     }
@@ -262,7 +272,8 @@ fn footer(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     let style = TextStyle::new(Face::SemiBold, 14.0);
     let y = FOOT.center().y;
     let version = fit(&format!("Polar {} for Padre Quevedo", view.version), style, 280.0);
-    let left = EDGE + text(c, EDGE, y, &version, style, t.muted) + 22.0;
+    let flag = widgets::rs_flag(c, Point::new(EDGE, y - 13.0), 26.0) + 12.0;
+    let left = flag + text(c, flag, y, &version, style, t.muted) + 22.0;
     let mut x = FOOT.right() - EDGE;
     for hint in view.hints.iter().rev() {
         let start = x - widgets::key_hint_width(hint);

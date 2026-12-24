@@ -2,7 +2,7 @@
 
 A Polar é uma versão modificada, em dezembro de 2026, destes dois projetos. Ela sai sob a mesma licença deles, a **GPL-3.0-or-later** (arquivo `LICENSE`), e o código completo acompanha cada versão.
 
-- **[VODKA](https://git.gtahub.st/skuza/vodka)** 0.9.1 (`b97d1a94`), de skuza e colaboradores: a base inteira.
+- **[VODKA](https://git.gtahub.st/skuza/vodka)** 0.9.2 (`330ec304`), de skuza e colaboradores: a base inteira.
 - **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** 0.8.1 (`82a3657`), sobre o [larp-frontier](https://git.gtahub.st/cuddlyblanket/larp-frontier) de CuddlyBlanket: `hair.rs`, `weather.rs`, `poolfull.rs`, `crashguard.rs`, `recguard.rs`, `insertq_thunk.rs` e a memória sob demanda.
 
 O que a Polar mudou: painéis F9 e F10 em português e com as cores da bandeira do Rio Grande do Sul, ícone, nomes, valores padrão para os PCs em que ela roda, a versão de medição do PGO e a junção das peças acima.
@@ -11,7 +11,7 @@ A bandeira dos painéis é de Srfortes, em domínio público: [Bandeira do Rio G
 
 ## Créditos da base
 
-Texto original da VODKA 0.9.1, em inglês.
+Texto original da VODKA 0.9.2, em inglês.
 
 - **VIctory**, by Marvisak and contributors, provides the original Xbox Series compatibility layer. [VIctory](https://github.com/Marvisak/VIctory).
 - **XCL**, by ivall and contributors, served as a reference for title behavior. The resulting fixes were written in VIctory's code. [XCL](https://github.com/ivall/xcl).
@@ -41,3 +41,6 @@ Texto original da VODKA 0.9.1, em inglês.
 - **GIMZZY** (`GimzzyLarpSrcV3.0.0`, GPL-3.0-or-later) provided the audio crackling fix suite (MMCSS `"Pro Audio"` + `THREAD_PRIORITY_TIME_CRITICAL`, x86_64 MXCSR FTZ+DAZ denormal flushing, 60 ms XMA decoded-ahead lead buffer, pooled XMA/Opus buffers, non-blocking refill, 50 ms dry-hold), RAM/VRAM leak & settle-hitch cures (`drivercache` NVIDIA DXCache working-set trimmer, `sweepfree`, `cardwait`, placed-view shape ring & descriptor normalization), GPU overlap/RT improvements (`sendprep`, `placeline`, `LARP_RT_FAST_TRACE`), and `larp-shader` passes (`meshexact`, `interphigh`, `f16native`).
 - **DropItLikeItsHot** (DILIH, `RicerBoy/DropItLikeItsHot`, GPL-3.0-or-later) provided `LARP_FILLED_LEVELS` (`#764`) and `DILIH_CULL_FIRST` (`cullwatch`), ported as `cullfirst` (`LARP_CULL_FIRST`) to wait for depth-pyramid and culling pipelines.
 - **MiniXS** (`Androtim/MiniXS`, GPL-3.0-or-later) and **Boxon** (`CaullenOmdahl/Boxon`, GPL-3.0-or-later) provided the `descriptor::remake` / `with_host_or_pending` fixes (`#469`/`#471`) and 64-way address-striped `watch.rs` + 4 KiB dirty tracking + 2 MiB `cold_skip` + hybrid `frame.rs` spin-sleep + dynamic MMCSS `"Games"` worker boost (`MiniXS #482`).
+- **[Chris346logo/dualsense-ps5-parity](https://github.com/Chris346logo/dualsense-ps5-parity)** 1.3 (GPL-3.0-or-later) provided the DualSense haptics, controller speaker, engine haptics, rumble and trigger work.
+- **twinsticks** integrated and extended it for VODKA: Bluetooth haptics, touchpad, light bar, button remapping, prompts that follow the device in use and the low-memory reservation.
+- **lobomfz** documented the light bar's effect target and the haptics mix group (VIctory-xmem #273). **vingt-2/dualsense-companion** (MIT), **egormanga/SAxense** and **Nielk1's TriggerEffectGenerator** informed the Bluetooth audio and trigger formats.

@@ -70,7 +70,7 @@ pub(super) fn strip_parts(view: &PerfView) -> (Vec<(f32, String, bool)>, f32) {
         parts.push(("1%".into(), false));
         parts.push((format!("{:.0}", 1000.0 / lows.one_percent_ms), true));
     }
-    let mut x = PAD;
+    let mut x = PAD + STRIP_FLAG / 0.7 + 10.0;
     let mut out = Vec::with_capacity(parts.len());
     for (i, (text, value)) in parts.into_iter().enumerate() {
         if i > 0 {
@@ -87,6 +87,8 @@ pub(super) fn strip_parts(view: &PerfView) -> (Vec<(f32, String, bool)>, f32) {
     (out, x + PAD)
 }
 
+/// Height of the flag that begins the one-line panel.
+pub(super) const STRIP_FLAG: f32 = 20.0;
 pub(super) const STRIP_VALUE: TextStyle = TextStyle::new(Face::Bold, 18.0);
 pub(super) const STRIP_LABEL: TextStyle = TextStyle::new(Face::ItalicBold, 15.0);
 
