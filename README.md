@@ -1,4 +1,4 @@
-# Polar 0.3.0
+# Polar 0.3.1 (em preparo)
 
 Camada de compatibilidade que roda no PC a versão de Xbox Series de GTA VI. For Padre Quevedo.
 
@@ -6,14 +6,13 @@ Aqui não há jogo, nem arquivo do jogo: só o programa e o código dele. É pre
 
 A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 0.8.1, do LarpSandwich Native 0.1.7-beta e da Beddie 2.0. O que mudou e quem fez cada parte está em [CREDITOS.md](CREDITOS.md). Licença [GPL-3.0-or-later](LICENSE), a mesma dos projetos de origem, sem garantia.
 
-## Baixar
+## Situação
 
-| Arquivo | Para que serve |
-| --- | --- |
-| [Polar-0.3.0-ryzen.zip](programas/Polar-0.3.0-ryzen.zip) | Para Ryzen 5000 (Zen 3). |
-| [Polar-0.3.0-intel.zip](programas/Polar-0.3.0-intel.zip) | Para Core de 13ª geração ou Core 5 210H. |
+Só o código, ainda sem programas para baixar. A versão pronta para usar é a do ramo [polar-0.3.0](https://github.com/lquevedo11/PQvdo/tree/polar-0.3.0).
 
-O passo a passo está no LEIA-ME de cada zip.
+O que já mudou da 0.3.0:
+
+- Em processador com núcleos P e E (Core 5 210H), o trabalho de fundo do driver não fica mais preso a dois núcleos E. É o principal suspeito de uma queda dentro do driver da NVIDIA (621.47); falta confirmar jogando. `LARP_DRIVER_THREADS=1` prende de novo. No Ryzen nada muda.
 
 ## Compilar
 

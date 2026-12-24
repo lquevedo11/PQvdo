@@ -6,11 +6,17 @@
 //! minutes (three to four processors' worth on a Ryzen 7 7800X3D), beside the
 //! threads that record the frame. Once the title's pipelines are made they are kept
 //! on the last core, so the work still gets done and the frame's threads keep
-//! the rest. On a hybrid Intel that core is an efficient one.
+//! the rest.
+//!
+//! Not on a hybrid Intel (P and E cores), unless `LARP_DRIVER_THREADS=1` asks:
+//! there the last two processors are two E cores that also serve the storage
+//! readers. On a Core 5 210H with driver 621.47 all six threads were busy on
+//! them when the driver aborted inside `SetPipelineState` (Polar 0.3.0,
+//! 24/12/2026). Suspected, not proven, to be the cause.
 //!
 //! From LarpSandwich Native 0.1.7-beta (`hustler-pc/src/render/driver_threads.rs`,
 //! GPL-3.0-or-later; there 25.3 ms a frame became 24.3). `LARP_DRIVER_THREADS=0`
-//! leaves them where Windows puts them.
+//! leaves them where Windows puts them on every processor.
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 use windows_sys::Win32::System::Threading::{
@@ -42,6 +48,16 @@ fn last_core(allowed: usize) -> Option<usize> {
     let highest = |mask: usize| 1usize << (usize::BITS - 1 - mask.leading_zeros());
     let first = highest(allowed);
     Some(first | highest(allowed & !first))
+}
+
+/// Whether to keep the threads on one core: as `LARP_DRIVER_THREADS` (`asked`)
+/// says, else only on a processor without E cores.
+fn wanted(asked: Option<&str>, hybrid: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0" | "off") => false,
+        Some("1" | "on") => true,
+        _ => !hybrid,
+    }
 }
 
 /// Whether `thread` is one of the runtime's background threads, by its name.
@@ -94,12 +110,13 @@ fn keep(known: &mut Vec<u32>, core: usize) -> usize {
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let off = std::env::var("LARP_DRIVER_THREADS").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+        let hybrid = crate::host::STREAM_TOPOLOGY.get().is_some_and(|t| t.1 > 0);
+        let on = wanted(std::env::var("LARP_DRIVER_THREADS").ok().as_deref(), hybrid);
         let (mut process, mut system) = (0usize, 0usize);
         // SAFETY: this process and two places to write to.
         let read = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0;
-        let Some(core) = last_core(process).filter(|_| read && !off) else {
-            tracing::info!(off, processors = process.count_ones(), "driver's background threads left as they are (LARP_DRIVER_THREADS)");
+        let Some(core) = last_core(process).filter(|_| read && on) else {
+            tracing::info!(on, hybrid, processors = process.count_ones(), "driver's background threads left as they are (LARP_DRIVER_THREADS)");
             return;
         };
         let watch = move || {
@@ -120,7 +137,7 @@ pub(crate) fn start() {
 
 #[cfg(test)]
 mod tests {
-    use super::{background, keep, last_core};
+    use super::{background, keep, last_core, wanted};
 
     #[test]
     fn the_last_core_is_the_highest_two_processors_allowed() {
@@ -134,6 +151,18 @@ mod tests {
         assert_eq!(last_core(0x07FF), None);
         assert_eq!(last_core(0xFF), None);
         assert_eq!(last_core(0), None);
+    }
+
+    #[test]
+    fn a_hybrid_processor_keeps_them_free_unless_asked() {
+        assert!(!wanted(None, true));
+        assert!(wanted(None, false));
+        for hybrid in [false, true] {
+            assert!(!wanted(Some("0"), hybrid));
+            assert!(!wanted(Some(" off "), hybrid));
+            assert!(wanted(Some("1"), hybrid));
+            assert!(wanted(Some("on"), hybrid));
+        }
     }
 
     #[test]
