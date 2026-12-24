@@ -111,15 +111,24 @@ pub struct Device {
 }
 const _: () = assert!(size_of::<Device>() == 0x58);
 
-/// One device per process, as on the console.
-pub(crate) static DEVICE: Device = Device {
-    object: Object::new(&FUNCTIONS),
-    null_constant_buffer: 0,
-    out_of_line: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-};
+const fn new_device(table: &'static Table<160>) -> Device {
+    Device {
+        object: Object::new(table),
+        null_constant_buffer: 0,
+        out_of_line: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }
+}
 
+/// 12-20. Select one device for the process. Only the opt-in table
+/// captures return addresses on the way into CreateConstantBufferView.
 pub(crate) fn device() -> This {
-    (&raw const DEVICE).cast()
+    static DEVICE: Device = new_device(&FUNCTIONS);
+    static COUNTED: Device = new_device(&COUNTED_FUNCTIONS);
+    if descriptor::native::counting_cbv_callers() {
+        (&raw const COUNTED).cast()
+    } else {
+        (&raw const DEVICE).cast()
+    }
 }
 
 /// Device creation: `(adapter, parameters, iid, out)`. The parameters start
@@ -152,6 +161,11 @@ pub extern "system" fn create(
     }
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(own) = crate::own_objects::device() {
+        // SAFETY: checked non-null; the title passes room for a pointer.
+        unsafe { out.write(own) };
+        return S_OK;
     }
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
@@ -363,7 +377,10 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
 /// 1, 2, 9 (0x298-0x3a0, the console's own among them), then those of
 /// `ID3D12Device9` to `ID3D12Device11`, whose console layout is unknown.
 /// Every slot exists so that a call to one we have not written logs it.
-static FUNCTIONS: Table<160> = {
+static FUNCTIONS: Table<160> = functions(descriptor::create_cbv as *const ());
+static COUNTED_FUNCTIONS: Table<160> = functions(descriptor::counted_cbv as *const ());
+
+const fn functions(create_cbv: *const ()) -> Table<160> {
     let mut f = object::d3d12_object(object::missing_table::<{ object::DEVICE }, 160>());
     f[0] = query_interface as *const (); // 0x00
     f[7] = node_count as *const (); // 0x38
@@ -376,7 +393,7 @@ static FUNCTIONS: Table<160> = {
     f[14] = descriptor::create_heap as *const (); // 0x70
     f[15] = descriptor::increment_size as *const (); // 0x78
     f[16] = root::create as *const (); // 0x80
-    f[17] = descriptor::create_cbv as *const (); // 0x88
+    f[17] = create_cbv; // 0x88
     f[18] = descriptor::create_srv as *const (); // 0x90
     f[19] = descriptor::create_uav as *const (); // 0x98
     f[20] = descriptor::create_rtv as *const (); // 0xa0
@@ -417,4 +434,33 @@ static FUNCTIONS: Table<160> = {
     f[127] = resource::create_committed3 as *const (); // 0x3f8
     f[133] = resource::create_at_address as *const (); // 0x428
     Table(f)
-};
+}
+
+#[test]
+fn the_title_gets_the_device_that_was_handed_over() {
+    let ask = |parameters: *const u32, iid: &Iid, out: *mut This| create(std::ptr::null(), parameters, iid, out);
+    let mut out: This = std::ptr::null();
+    assert_eq!((ask(&CHECKED_VERSION, &LEVEL_IIDS[8], &mut out), out), (S_OK, device()));
+    crate::own_objects::HERE.set(Some(0x4_0000));
+    assert_eq!((ask(&CHECKED_VERSION, &LEVEL_IIDS[8], &mut out), out as usize), (S_OK, 0x4_0000));
+    // What is asked for wrongly gets the same answers from both.
+    assert_eq!(ask(std::ptr::null(), &IID, &mut out), E_INVALIDARG);
+    assert_eq!(ask(&CHECKED_VERSION, &guid(1, 2, 3, [0; 8]), &mut out), E_NOINTERFACE);
+    assert_eq!(ask(&CHECKED_VERSION, &IID, std::ptr::null_mut()), S_FALSE);
+    crate::own_objects::HERE.set(None);
+}
+
+#[test]
+fn counted_cbv_preserves_the_device_arguments_and_record() {
+    assert_eq!(&FUNCTIONS.0[..17], &COUNTED_FUNCTIONS.0[..17]);
+    assert_eq!(&FUNCTIONS.0[18..], &COUNTED_FUNCTIONS.0[18..]);
+    assert_eq!(FUNCTIONS.0[17], descriptor::create_cbv as *const ());
+    assert_eq!(COUNTED_FUNCTIONS.0[17], descriptor::counted_cbv as *const ());
+    let mut original = [0u64; 4];
+    let mut counted = [0u64; 4];
+    let desc = [0x1230, 1, 48, 0];
+    descriptor::create_cbv(device(), &desc, original.as_mut_ptr() as u64);
+    descriptor::counted_cbv(device(), &desc, counted.as_mut_ptr() as u64);
+    assert_ne!(original, [0; 4]);
+    assert_eq!(original, counted);
+}

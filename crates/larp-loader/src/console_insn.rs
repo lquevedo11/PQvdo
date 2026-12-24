@@ -24,8 +24,6 @@
 //! Windows interface; the rest is compiled for Windows only.
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
-
-mod insertq_thunk;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 #[cfg(windows)]
@@ -496,12 +494,6 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
-/// Reads the switches of this module once, before the title runs.
-#[cfg(windows)]
-pub fn configure() {
-    insertq_thunk::configure();
-}
-
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
 /// processor has and this one may lack. Returns -1
 /// (`EXCEPTION_CONTINUE_EXECUTION`) when it did, `ctx` then holding the
@@ -525,9 +517,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
         decoded = classify(&bytes, rip);
     }
-    let Some(op) = decoded.op else {
-        return if insertq_thunk::resumes(rip) { -1 } else { 0 };
-    };
+    let Some(op) = decoded.op else { return 0 };
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
@@ -636,10 +626,6 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
         }
         Op::Insertq { dst, src, field } => {
-            if let Field::Immediate { len, index } = field {
-                // SAFETY: `ctx.Rip` is the faulting instruction, decoded above; `next` its end.
-                unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
-            }
             // SAFETY: as above.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };

@@ -96,7 +96,9 @@ pub(super) fn taken(shadow: &Shadow, number: u64) {
 /// A cut cannot pass the reservation until the mapped stores have drained.
 pub(super) struct Write<'a> {
     shadow: &'a Arc<Shadow>,
-    object: &'a crate::bufobj::Object,
+    /// The buffer object, or none for a taken buffer (`LARP_TAKEN_DIRECT`,
+    /// 12-18): its bytes are then the copy's own range of title memory.
+    object: Option<&'a crate::bufobj::Object>,
     direct: &'a Direct,
     why: crate::bufobj::Sent,
     _writing: MutexGuard<'a, ()>,
@@ -108,7 +110,14 @@ pub(super) struct Write<'a> {
 /// None leaves the ordinary queued upload responsible for the bytes.
 pub(super) fn begin(shadow: &Arc<Shadow>, why: crate::bufobj::Sent) -> Option<Write<'_>> {
     let direct = shadow.object_direct.as_deref()?;
-    let object = shadow.uploaded.as_deref()?;
+    let object = shadow.uploaded.as_deref();
+    if object.is_none() && !shadow.taken {
+        return None;
+    }
+    // As the fed heap's writes (`LARP_HEAP_DIRECT_WAIT_US`): let a cut
+    // submission's hand-over pass first, with no lock held, so the write can
+    // go in place instead of falling back to a queued upload.
+    crate::heapfeed::direct_wait_post_cut();
     let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     let (finished, cut) = (crate::host::finished(), crate::heapfeed::direct_cut());
     let Some(writing) = direct.reserve(finished, cut, crate::heapfeed::post_cut()) else {
@@ -130,7 +139,16 @@ impl Write<'_> {
         // SAFETY: the copy is mapped whole and held alive by shadow.
         // The per-copy lock excludes any overlapping writes.
         let into = unsafe { std::slice::from_raw_parts_mut(self.direct.map as *mut u8, self.shadow.len as usize) };
-        super::write_object(self.object, self.why, into);
+        match self.object {
+            Some(object) => super::write_object(object, self.why, into),
+            // A taken buffer: its title memory, written straight into the
+            // write-combined mapping (never read back), as `write_object`.
+            None => {
+                if !crate::host::read_title(self.shadow.start as *const u8, into) {
+                    into.fill(0);
+                }
+            }
+        }
         if matches!(self.why, crate::bufobj::Sent::Close) {
             COUNTS[0].fetch_add(1, Relaxed);
             COUNTS[1].fetch_add(self.shadow.len, Relaxed);

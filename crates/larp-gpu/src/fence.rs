@@ -1,10 +1,19 @@
 //! Fences: a 64-bit value and the events waiting for it. Nothing runs on a
 //! GPU yet, so only signals (the title's, later our queues') move one.
+//!
+//! 12-20, `LARP_NATIVE_FENCE=1` (milestone N2): a title fence also has a
+//! real `ID3D12Fence`, which its queues signal and wait on through the host
+//! queues, and the value and the word in memory follow it ([`publish`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12CommandQueue, ID3D12Fence};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -146,6 +155,43 @@ struct Fence {
     /// Signalled whenever [`set`] publishes a new fence value so null-event
     /// blocking callers of `SetEventOnCompletion` wake without lost signals.
     changed: Condvar,
+    /// `LARP_NATIVE_FENCE=1` (12-20): the real D3D12 fence behind this one;
+    /// `None` is the console emulation, as before.
+    native: Option<Native>,
+}
+
+/// The real fence of a title fence, and what lets the word the title reads
+/// in memory follow it.
+struct Native {
+    real: ID3D12Fence,
+    /// The highest value the title may be told so far. A queue's signal
+    /// raises it when what the card ran before it has been landed in the
+    /// title's memory (`crate::host`'s relay), a signal from the CPU at
+    /// once. The word shows the lower of this and what the real fence has
+    /// completed: never early, and never ahead of the title's memory.
+    gate: AtomicU64,
+    /// One publisher of the word at a time, so it follows the real fence
+    /// in order.
+    publish: Mutex<()>,
+    /// (12-20) The highest value a signal was already put out for (a host
+    /// queue's Signal or a CPU Signal). A host queue waits on the card only
+    /// for a value at or below it ([`native_wait_on`]): its wait then always
+    /// stands behind its signal in submission order and cannot close a loop.
+    /// Four title compute queues share one host compute queue, so a card wait
+    /// for a signal still to come would also block the queues that share it,
+    /// and a title queue whose signal is behind them would never run (the same
+    /// kind of loop as the 12-20 hang102 dump). Such a wait is held as before.
+    issued: AtomicU64,
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        if self.native.is_some() {
+            let mut words = native_words();
+            words.remove(&((&raw const self.value) as usize));
+            NATIVE_WORDS.store(words.len(), Ordering::Release);
+        }
+    }
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -153,6 +199,118 @@ fn fence<'a>(this: This) -> &'a Fence {
     unsafe { &*this.cast::<Fence>() }
 }
 
+/// Read-only, for `pc_interop` (`docs/PC_SUBMISSION.md`): if `this` is one of
+/// our fences, the address of the word the title polls (what vtable slot 0x60
+/// returns), the word's value now, and whether the fence has a real one
+/// beside it. One table compare and one load; no state is touched.
+///
+/// # Safety
+/// `this` is null or readable for 8 bytes (the table pointer).
+pub(crate) unsafe fn peek_word(this: This) -> Option<(usize, u64, bool)> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: by the caller.
+    if unsafe { (*this).table() } != FUNCTIONS.0.as_ptr() {
+        return None;
+    }
+    let f = fence(this);
+    Some(((&raw const f.value) as usize, f.value.load(Ordering::Relaxed), f.native.is_some()))
+}
+
+/// Read-only, for `pc_interop`: the counts of list waits asked since the
+/// emulation's last per-frame fence line (`LARP_NATIVE_FENCE` only): all, and
+/// the ones that named a real fence's word. Plain loads: nothing is reset.
+pub(crate) fn peek_label_stats() -> (bool, u64, u64) {
+    (native_on(), STATS[LABELS].load(Ordering::Relaxed), STATS[LABELS_ON_WORDS].load(Ordering::Relaxed))
+}
+
+/// `LARP_NATIVE_FENCE=1` (12-20, milestone N2): the title's fences are real
+/// `ID3D12Fence`s. A queue's signal and wait of one are a signal and a wait
+/// of the host queue that carries the queue's work, made in the order the
+/// title made them, and nothing is held on the CPU for them; the fence's
+/// value and `SetEventOnCompletion` come from the real fence, and the word
+/// the title reads in memory is published from its completion. Off, the
+/// emulation below runs byte for byte as before.
+pub(crate) fn native_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_NATIVE_FENCE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("title fences are real D3D12 fences (LARP_NATIVE_FENCE=1)");
+        }
+        on
+    })
+}
+
+/// Whether the title fence is a real one.
+pub(crate) fn is_native(this: This) -> bool {
+    fence(this).native.is_some()
+}
+
+/// The fence words of the real fences (address of the word, fence), for
+/// the writes and waits of lists that name one ([`landed_write`],
+/// [`word_wait`]).
+static NATIVE_WORDS_MAP: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// Lock-free mirror of how many words there are.
+static NATIVE_WORDS: AtomicUsize = AtomicUsize::new(0);
+
+fn native_words() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+    NATIVE_WORDS_MAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Counts since the last line (`native_line`): queue waits made native,
+/// list waits for a fence word made native, queue signals made native,
+/// signals from the CPU, list writes of a fence word turned into a signal,
+/// and the list waits for memory values that stay (all, and of those the
+/// ones that name a real fence's word).
+const WAITS: usize = 0;
+const WORD_WAITS: usize = 1;
+const SIGNALS: usize = 2;
+const CPU_SIGNALS: usize = 3;
+const WORD_WRITES: usize = 4;
+const LABELS: usize = 5;
+const LABELS_ON_WORDS: usize = 6;
+/// (12-20) Card waits refused: their signal was not put out yet (held as before).
+const NOT_ISSUED: usize = 7;
+static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// (12-20) Whether `address` is the word of a real fence (not a label,
+/// [`crate::labels`]).
+pub(crate) fn is_word(address: usize) -> bool {
+    NATIVE_WORDS.load(Ordering::Acquire) != 0 && native_words().contains_key(&address)
+}
+
+/// The title's list waits for the memory value at `address` ([`list`]'s
+/// `wait_for`): counted, and told apart by whether it names a real fence's
+/// word.
+pub(crate) fn note_label_wait(address: u64) {
+    if !native_on() {
+        return;
+    }
+    STATS[LABELS].fetch_add(1, Ordering::Relaxed);
+    if NATIVE_WORDS.load(Ordering::Acquire) != 0 && native_words().contains_key(&(address as usize)) {
+        STATS[LABELS_ON_WORDS].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The per-frame line of what is native and what is left to the emulation.
+pub(crate) fn native_line(frames: f64) {
+    if !native_on() {
+        return;
+    }
+    let [w, ww, s, cs, wr, l, lw, ni] = STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "native fences (LARP_NATIVE_FENCE), per frame over {frames:.0} frames: queue waits on the host queue {w:.1}, \
+         list waits for a fence word made host queue waits {ww:.1}, queue signals on the host queue {s:.1}, signals \
+         from the CPU {cs:.1}, list writes of a fence word made signals {wr:.1}; list waits for memory values left \
+         to the emulation {:.1} (of the {l:.1} asked, {lw:.1} named a fence word); card waits held because their signal was not out yet {ni:.1}",
+        l - ww,
+    );
+}
+
+/// A new title fence at `initial`: a real one beside it with the switch on
+/// and a host device, else the emulation alone.
 pub(crate) extern "system" fn create(
     _: This,
     initial: u64,
@@ -160,7 +318,22 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    tracing::debug!(initial, flags, "fence: made");
+    let real = native_on()
+        .then(crate::host::host)
+        .flatten()
+        // SAFETY: a plain call on the host device.
+        .and_then(|host| unsafe { host.device.CreateFence::<ID3D12Fence>(initial, D3D12_FENCE_FLAG_NONE) }.ok());
+    build(initial, flags, real, iid, out)
+}
+
+fn build(initial: u64, flags: u32, real: Option<ID3D12Fence>, iid: *const Iid, out: *mut This) -> HRESULT {
+    tracing::debug!(initial, flags, native = real.is_some(), "fence: made");
+    let native = real.map(|real| Native {
+        real,
+        gate: AtomicU64::new(initial),
+        issued: AtomicU64::new(initial),
+        publish: Mutex::new(()),
+    });
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
@@ -168,8 +341,176 @@ pub(crate) extern "system" fn create(
         rewind_seq: AtomicU64::new(0),
         waiters: Mutex::new(Vec::new()),
         changed: Condvar::new(),
+        native,
     });
+    if fence.native.is_some() {
+        let mut words = native_words();
+        words.insert((&raw const fence.value) as usize, std::ptr::from_ref(&*fence) as usize);
+        NATIVE_WORDS.store(words.len(), Ordering::Release);
+    }
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
+}
+
+/// Sets the word the title reads to what it may be told now: the lower of
+/// the real fence's completed value and the gate. Returns it. The title
+/// never sees a value the card has not reached, nor one before the
+/// memory it stands for has landed.
+fn publish(this: This) -> u64 {
+    let f = fence(this);
+    let Some(n) = &f.native else {
+        return f.value.load(Ordering::Acquire);
+    };
+    let _one = n.publish.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a plain query.
+    let shown = unsafe { n.real.GetCompletedValue() }.min(n.gate.load(Ordering::Acquire));
+    if shown != f.value.load(Ordering::Acquire) {
+        raw_set(this, shown);
+    }
+    shown
+}
+
+/// The publisher: the real fences' signals made on queues, which it
+/// publishes as the card completes them (the word the title reads, the
+/// events it asked for).
+struct Watch {
+    event: Event,
+    pending: Mutex<Vec<(FenceRef, u64)>>,
+}
+
+/// A Win32 event, used from the publisher and from the threads that ask it
+/// to wake.
+struct Event(HANDLE);
+// SAFETY: an event handle can be used from any thread.
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+
+/// The publisher, started with the first real signal.
+fn watcher() -> Option<&'static Watch> {
+    static WATCH: OnceLock<Option<Watch>> = OnceLock::new();
+    static START: std::sync::Once = std::sync::Once::new();
+    let watch = WATCH
+        .get_or_init(|| {
+            // SAFETY: an unnamed auto-reset event.
+            let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
+            Some(Watch { event: Event(event), pending: Mutex::new(Vec::new()) })
+        })
+        .as_ref()?;
+    START.call_once(|| {
+        let _ = std::thread::Builder::new().name("native fences: publish".into()).spawn(move || publisher(watch));
+    });
+    Some(watch)
+}
+
+fn publisher(watch: &'static Watch) {
+    loop {
+        // A second's wait is only a safety net: the real fences wake it.
+        // SAFETY: the event lives for the process.
+        unsafe { WaitForSingleObject(watch.event.0, 1000) };
+        let mut list = std::mem::take(&mut *watch.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        list.retain(|(f, value)| {
+            publish(f.as_this());
+            let n = fence(f.as_this()).native.as_ref().expect("a watched fence is real");
+            // SAFETY: a plain query.
+            (unsafe { n.real.GetCompletedValue() }) < *value
+        });
+        let mut pending = watch.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.extend(list);
+        // A fence that is never signalled to a value does not pile up.
+        let excess = pending.len().saturating_sub(4096);
+        pending.drain(..excess).for_each(drop);
+    }
+}
+
+/// A signal of the real fence at `value` is on a queue: the publisher is
+/// woken when the card completes it.
+fn watch(this: This, value: u64) {
+    let Some(n) = &fence(this).native else { return };
+    if let Some(w) = watcher() {
+        w.pending.lock().unwrap_or_else(|e| e.into_inner()).push((FenceRef::retain(this), value));
+        // SAFETY: our fence and an event that lives for the process.
+        let _ = unsafe { n.real.SetEventOnCompletion(value, w.event.0) };
+    }
+}
+
+/// Puts a signal of the real fence at `value` on `queue`, behind what was
+/// sent to it, and has the publisher follow it. The caller says when the
+/// title may be told ([`set`]).
+pub(crate) fn native_signal_on(this: This, queue: &ID3D12CommandQueue, value: u64) -> bool {
+    let Some(n) = &fence(this).native else { return false };
+    // SAFETY: a host queue and a fence made on the same device.
+    if let Err(e) = unsafe { crate::queue_port::signal(queue, &n.real, value) } {
+        tracing::error!("native fences: a queue could not signal a fence ({e})");
+        return false;
+    }
+    STATS[SIGNALS].fetch_add(1, Ordering::Relaxed);
+    n.issued.fetch_max(value, Ordering::AcqRel);
+    watch(this, value);
+    true
+}
+
+/// (12-20) Whether `this` is a real fence and a signal for `value` (or more)
+/// was already put out, so a host queue's card wait for it cannot close a loop.
+pub(crate) fn native_issued(this: This, value: u64) -> bool {
+    fence(this).native.as_ref().is_some_and(|n| n.issued.load(Ordering::Acquire) >= value)
+}
+
+/// Puts a wait of `queue` for the real fence to reach `value`: what is sent
+/// to the queue after it runs once the fence is there.
+pub(crate) fn native_wait_on(this: This, queue: &ID3D12CommandQueue, value: u64) -> bool {
+    let Some(n) = &fence(this).native else { return false };
+    // (12-20) No card wait for a signal not yet put out ([`Native::issued`]).
+    if n.issued.load(Ordering::Acquire) < value {
+        STATS[NOT_ISSUED].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    // SAFETY: a host queue and a fence made on the same device.
+    if let Err(e) = unsafe { crate::queue_port::wait(queue, &n.real, value) } {
+        tracing::error!("native fences: a queue could not wait for a fence ({e})");
+        return false;
+    }
+    STATS[WAITS].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// A list wait for the memory value `value` or more at `address`, where
+/// `address` is a real fence's word: `wait` puts the host queue wait for
+/// the fence (see `crate::host::Host::title_wait`). Whether it did; if not
+/// the wait stays a memory wait. The fence is kept alive by the lock.
+pub(crate) fn word_wait(address: usize, wait: impl FnOnce(This) -> bool) -> bool {
+    if NATIVE_WORDS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let words = native_words();
+    let Some(&this) = words.get(&address) else { return false };
+    let done = wait(this as This);
+    if done {
+        STATS[WORD_WAITS].fetch_add(1, Ordering::Relaxed);
+    }
+    done
+}
+
+/// A list's bottom-of-pipe write that has run, landing in the title's
+/// memory: if it is of a value into a real fence's word, the fence is
+/// signalled to it from the CPU instead (the card has run it) and the word
+/// follows the fence. Whether it was; if not the caller stores it.
+pub(crate) fn landed_write(at: usize, what: crate::queue::Written, bytes: usize) -> bool {
+    if NATIVE_WORDS.load(Ordering::Acquire) == 0 || bytes != 8 {
+        return false;
+    }
+    let crate::queue::Written::Value(value) = what else { return false };
+    let words = native_words();
+    let Some(&this) = words.get(&at) else { return false };
+    let this = this as This;
+    let Some(n) = &fence(this).native else { return false };
+    // SAFETY: a plain CPU signal of the real fence.
+    if unsafe { n.real.Signal(value) }.is_err() {
+        return false;
+    }
+    STATS[WORD_WRITES].fetch_add(1, Ordering::Relaxed);
+    n.issued.fetch_max(value, Ordering::AcqRel);
+    n.gate.store(value, Ordering::Release);
+    publish(this);
+    true
 }
 
 fn set_event(event: usize) {
@@ -272,9 +613,13 @@ impl Drop for FenceRef {
         release(self.as_this());
     }
 }
-/// The title's call: the value.
+/// The title's call: the value (of a real fence, what it has completed that
+/// the title may be told, [`publish`]).
 extern "system" fn completed(this: This) -> u64 {
     let _zone = larp_tracy::zone_fine!("fence: completed value");
+    if fence(this).native.is_some() {
+        return publish(this);
+    }
     fence(this).value.load(Ordering::Acquire)
 }
 /// The value, for the layer's own looks.
@@ -332,6 +677,28 @@ impl Fence {
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
+    if let Some(n) = &fence.native {
+        // The word is brought up to the real fence first, so that an event
+        // is set and a wait ends only where the title would read the value.
+        if publish(this) < value {
+            if event.is_null() {
+                // With submissions sent to the card and not waited for, the
+                // signal may be behind them (see below): settle them first,
+                // then block on the real fence itself, then on the word,
+                // which follows once what the card ran has landed.
+                if crate::host::late() {
+                    crate::submitahead::drain(crate::submitahead::Drain::Fence);
+                    crate::host::settle_for_fence();
+                }
+                // SAFETY: a null event blocks until the real fence is there.
+                let _ = unsafe { n.real.SetEventOnCompletion(value, HANDLE::default()) };
+                publish(this);
+                return fence.wait_null_event_with(value, || {});
+            }
+        } else if event.is_null() {
+            return S_OK;
+        }
+    }
     if event.is_null() {
         return fence.wait_null_event_with(value, || {
             // With submissions sent to the card and not waited for
@@ -386,8 +753,22 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     crate::copystat::fence_asked(event as usize);
     S_OK
 }
-/// Moves the fence to `value` and sets the events that waited for it.
+/// The fence is at `value` as far as the title may be told (its signal's
+/// flights have landed, or there were none). A real fence's word follows
+/// its completion up to that value ([`publish`]); an emulated one is moved
+/// to it.
 pub(crate) fn set(this: This, value: u64) {
+    match &fence(this).native {
+        Some(n) => {
+            n.gate.store(value, Ordering::Release);
+            publish(this);
+        }
+        None => raw_set(this, value),
+    }
+}
+
+/// Moves the fence to `value` and sets the events that waited for it.
+fn raw_set(this: This, value: u64) {
     let fence = fence(this);
     let mut inline = [0usize; 8];
     let mut inline_len = 0usize;
@@ -460,6 +841,19 @@ pub(crate) fn set(this: This, value: u64) {
     }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    if let Some(n) = &fence(this).native {
+        // SAFETY: the title's own CPU signal, on the real fence.
+        if let Err(e) = unsafe { n.real.Signal(value) } {
+            tracing::error!("native fences: a CPU signal failed ({e})");
+        } else {
+            STATS[CPU_SIGNALS].fetch_add(1, Ordering::Relaxed);
+            n.issued.fetch_max(value, Ordering::AcqRel);
+            n.gate.store(value, Ordering::Release);
+            publish(this);
+        }
+        crate::queue::release_held(false, crate::queue::Releaser::Fence);
+        return S_OK;
+    }
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     crate::queue::release_held(false, crate::queue::Releaser::Fence);
@@ -1075,5 +1469,118 @@ mod tests {
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
         assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
         unsafe { CloseHandle(event) };
+    }
+
+    #[test]
+    fn a_fence_made_without_the_switch_is_the_emulation() {
+        let f = TestFence::new(3);
+        assert!(!is_native(f.ptr()));
+        assert_eq!(completed(f.ptr()), 3);
+        // No real fence, no word to find, nothing to land into.
+        assert!(!word_wait(gpu_address(f.ptr()) as usize, |_| panic!("a word of an emulated fence")));
+        assert!(!landed_write(gpu_address(f.ptr()) as usize, crate::queue::Written::Value(9), 8));
+        set(f.ptr(), 4);
+        assert_eq!(completed(f.ptr()), 4);
+    }
+
+    fn wait_until(what: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !what() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// 12-20, N2: a real fence on two real queues. One queue waits for the
+    /// title fence and the other signals it; the word the title reads
+    /// follows the real fence only as far as it is told (never early), the
+    /// publisher moves it when the card completes a later signal, and a
+    /// list's write into the word, a wait for the word and a CPU signal
+    /// all land on the real fence.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_title_fence_on_real_queues_is_waited_for_and_signalled_and_its_word_follows() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        // SAFETY: a device made here, its queues and fences used from this thread and the publisher.
+        unsafe {
+            let mut device = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
+            let device: ID3D12Device = device.expect("D3D12 device");
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+            let waiting: ID3D12CommandQueue = device.CreateCommandQueue(&desc).expect("queue");
+            let signalling: ID3D12CommandQueue = device.CreateCommandQueue(&desc).expect("queue");
+            let real: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let behind: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+
+            let mut out: This = std::ptr::null();
+            assert_eq!(build(0, 0, Some(real), &FENCE_IIDS[0], &mut out), S_OK);
+            let f = TestFence(out);
+            assert!(is_native(f.ptr()));
+
+            // (12-20) No card wait for a signal not yet put out: it would be
+            // a loop waiting to happen on a shared host queue.
+            assert!(!native_wait_on(f.ptr(), &waiting, 2), "a wait for a signal not yet out went to the card");
+
+            // Another queue's signal is put out, but that queue is itself held
+            // (behind `gate`), so the card has not run it yet.
+            let gate: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            signalling.Wait(&gate, 1).expect("wait");
+            assert!(native_signal_on(f.ptr(), &signalling, 2));
+
+            // The title's queue waits for the fence at 2, then signals `behind`.
+            assert!(native_wait_on(f.ptr(), &waiting, 2));
+            waiting.Signal(&behind, 1).expect("signal");
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(behind.GetCompletedValue(), 0, "the wait did not hold the queue");
+
+            // The signalling queue goes on: the card goes on, the title is not told yet.
+            gate.Signal(1).expect("signal");
+            assert!(wait_until(|| behind.GetCompletedValue() == 1), "the signal did not release the wait");
+            assert!(wait_until(|| fence(f.ptr()).native.as_ref().unwrap().real.GetCompletedValue() == 2));
+            assert_eq!(completed(f.ptr()), 0, "the title was told before what it stands for landed");
+            assert_eq!(value(f.ptr()), 0);
+
+            // Landed: the title is told, by the call and in memory.
+            set(f.ptr(), 2);
+            assert_eq!(completed(f.ptr()), 2);
+            assert_eq!(value(f.ptr()), 2);
+            assert_eq!(set_event_on_completion(f.ptr(), 2, std::ptr::null_mut()), S_OK);
+
+            // Told ahead of the card: the word waits for it, and the publisher moves it.
+            assert!(native_signal_on(f.ptr(), &signalling, 5));
+            set(f.ptr(), 5);
+            assert!(wait_until(|| value(f.ptr()) == 5), "the publisher did not move the word");
+
+            // An event asked for is set from the word.
+            use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+            let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            assert_eq!(set_event_on_completion(f.ptr(), 6, event), S_OK);
+            assert_eq!(signal(f.ptr(), 6), S_OK);
+            assert_eq!(WaitForSingleObject(event, 5_000), WAIT_OBJECT_0);
+            CloseHandle(event);
+            assert_eq!(completed(f.ptr()), 6);
+
+            // A list's write of a value into the word signals the fence; a wait for the word is a queue wait.
+            let word = gpu_address(f.ptr()) as usize;
+            assert!(landed_write(word, crate::queue::Written::Value(9), 8));
+            assert_eq!(completed(f.ptr()), 9);
+            assert!(!landed_write(word, crate::queue::Written::Value(10), 4), "a narrow write is a plain store");
+            assert!(!landed_write(word + 8, crate::queue::Written::Value(10), 8), "not a word of a fence");
+            let mut waited = 0;
+            assert!(word_wait(word, |this| {
+                waited += 1;
+                native_wait_on(this, &waiting, 9)
+            }));
+            assert_eq!(waited, 1);
+            assert!(!word_wait(word + 8, |_| panic!("not a word of a fence")));
+            // The publisher lets go of its reference once the card has completed what it watched.
+            drop(f);
+            assert!(wait_until(|| !native_words().contains_key(&word)), "a freed fence's word stayed on the list");
+        }
     }
 }

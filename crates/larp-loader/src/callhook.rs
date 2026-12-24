@@ -195,6 +195,41 @@ pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> 
     unsafe { write_code(at, new) }
 }
 
+/// Swaps one instruction for another of the same length while title threads may run it: both lie
+/// in one aligned 8 bytes, stored at once, so a thread runs the old one or the new one whole.
+/// Refuses, changing nothing, where the bytes are neither `old` nor `new`, or cross 8 bytes.
+///
+/// # Safety
+/// `at` is mapped title code, and `old` and `new` are each one instruction.
+pub unsafe fn swap_live(at: usize, old: &[u8], new: &[u8]) -> Result<()> {
+    let (word, skip) = (at & !7, at & 7);
+    if old.len() != new.len() || skip + new.len() > 8 {
+        bail!("{} bytes at {at:#x} cannot be swapped at once", new.len());
+    }
+    // SAFETY: the caller's mapped code; aligned.
+    let place = unsafe { &*(word as *const std::sync::atomic::AtomicU64) };
+    let mut bytes = place.load(Ordering::Acquire).to_le_bytes();
+    let found = &mut bytes[skip..skip + new.len()];
+    if found == new {
+        return Ok(());
+    }
+    if found != old {
+        bail!("bytes at {at:#x} are {found:02x?}, expected {old:02x?}");
+    }
+    found.copy_from_slice(new);
+    let mut was = 0;
+    // SAFETY: the 8 bytes' own page, writable for the store and then as it was.
+    unsafe {
+        if VirtualProtect(word as _, 8, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+            bail!("VirtualProtect(code) failed: {}", std::io::Error::last_os_error());
+        }
+        place.store(u64::from_le_bytes(bytes), Ordering::Release);
+        VirtualProtect(word as _, 8, was, &mut was);
+        FlushInstructionCache(GetCurrentProcess(), word as _, 8);
+    }
+    Ok(())
+}
+
 /// The address of a stub that calls `after` (see the module); one per
 /// routine, made once.
 pub fn after_stub(after: After) -> Result<usize> {

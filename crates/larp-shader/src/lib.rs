@@ -17,7 +17,6 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
-pub mod wide_tiles;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -75,24 +74,24 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/abi.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/heap_root.rs"),
         include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
-        include_str!("emit/bitcode/opt/values.rs"),
-        include_str!("emit/bitcode/opt/values/audit.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
+        // (12-19, M5 step 3) The direct table decode the translation emits (`LARP_DIRECT_TABLES`).
+        include_str!("emit/direct.rs"),
         include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
-        include_str!("emit/key.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/meshcounts.rs"),
@@ -120,7 +119,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
-        include_str!("wide_tiles.rs"),
     ]
 }
 
@@ -131,7 +129,7 @@ pub fn sources() -> &'static [&'static str] {
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]). Both caches include the effective
 /// [`emit::shader_opt`] mask directly, so `LARP_AMD_FAST_FP` changes their
-/// keys through the raw override as well as the effective mask.
+/// keys only through that mask.
 pub const SWITCHES: &[&str] = &[
     "LARP_ABI_WIDE_LOADS",
     "LARP_ADA_FEEDBACK",
@@ -141,24 +139,27 @@ pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
     "LARP_CLASSIFIER_UINT",
     "LARP_COHERENT_VIEWS",
+    // (12-20) LARP_DIRECT_TABLES and LARP_DIRECT_VERIFY_GPU are not here: only direct twins read
+    // them, and those have cache variants of their own (larp-gpu shader_cache::variant_id).
     "LARP_EARLY_DEPTH_RECOVER",
     "LARP_EXACT_VIEW_ID",
     "LARP_EXEC_CLEANUP",
     "LARP_EXEC_EDGES",
     "LARP_F16_NATIVE",
+    "LARP_F16_RTZ_NATIVE",
+    "LARP_FP16_FULL",
+    "LARP_HEAP_FIRST_LANE",
+    "LARP_IEEE_MUL",
     "LARP_FORWARD_RAW_LANES",
     "LARP_GFX_REG_OPT",
     "LARP_HALF_INDEX",
-    "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
     "LARP_INPUT_CASTS",
     "LARP_INTERP_HIGH_HALF",
     "LARP_JOINED_TABLES",
-    "LARP_JOIN_EDGES",
     "LARP_LIGHTING_GATES",
     "LARP_LOCAL_INPUTS",
     "LARP_LOCAL_LANE_READS",
-    "LARP_LOOP_EXIT",
     "LARP_LOOP_LIGHTING_GATES",
     "LARP_LOOP_REPORT",
     "LARP_LOOP_SHAPE",
@@ -167,6 +168,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MATERIAL_READS",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_EXACT",
+    "LARP_MESH_LS32",
     "LARP_MESH_THREAD_BOUNDS",
     "LARP_NEXTGEN_CODEGEN",
     "LARP_NO_LIVE_QUADS",
@@ -175,7 +177,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PINGPONG_EXCHANGE",
     "LARP_PIXEL_WAVE_SKIP",
     "LARP_PLAIN_INTS",
-    "LARP_PROMOTED_CBV_SHIFT",
     "LARP_PROMOTE_BINDINGS",
     "LARP_PROMOTE_CBVS",
     "LARP_PROMOTE_SAMPLERS",
@@ -187,10 +188,12 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SCHED_LOADS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_UNIFIED_ROOTS",
+    // Compute programs read their lists' words at a root address (`emit/bitcode/heap_root.rs`).
+    "LARP_HEAP_AT_ROOT",
     "LARP_SHADOW_CS_RELIEF",
     "LARP_STAGE_WEIGHTS",
     "LARP_UNIFIED_ABI_PLANNER",
-    "LARP_UNIFORM_FIRST_LANE",
     "LARP_WAVE32_INTRINSICS",
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_UNIFORM_OPT",
@@ -249,9 +252,6 @@ mod sources_completeness_tests {
             if rel.starts_with("emit/by_hash/")
                 || rel == "emit/sites/table.rs"
                 || rel.ends_with("_tests.rs")
-                // rr-raw:begin
-                || rel.ends_with("/rr_raw.rs")
-                // rr-raw:end
                 || rel.ends_with("/tests.rs")
             {
                 continue;

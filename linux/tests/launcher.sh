@@ -65,9 +65,6 @@ reject() {
     grep -Fq -- "$expected" "$scratch/error" || { cat "$scratch/error" >&2; exit 1; }
 }
 
-mv "$package/vodka.exe" "$scratch/core"
-reject '/vodka.exe. Extract the complete portable ZIP' bash "$run" --print-env --config
-mv "$scratch/core" "$package/vodka.exe"
 reject 'selected runtime changed' env VODKA_EXPECTED_CORE="$scratch/other.exe" bash "$setup" --install-compiler
 reject 'Missing Microsoft shader compiler' env VODKA_EXPECTED_CORE="$package/vodka.exe" bash "$setup" --check
 [[ ! -e $RECORD.curl ]]
@@ -107,27 +104,15 @@ expect_proton() {
     fi
 }
 reject 'Install GE-Proton' env -u PROTONPATH bash "$run" --print-env --config
-install_fake_proton "$flatpak/steamapps/common/Proton - Experimental"
-expect_proton "$flatpak/steamapps/common/Proton - Experimental" warn
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton-custom"
-expect_proton "$flatpak/steamapps/common/Proton - Experimental" warn
-install_fake_proton "$steam/compatibilitytools.d/GE-Proton11-7-x86_64"
-expect_proton "$flatpak/steamapps/common/Proton - Experimental" warn
+expect_proton "$steam/compatibilitytools.d/GE-Proton-custom" warn
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton11-9"
 install_fake_proton "$system/GE-Proton11-15"
-expect_proton "$flatpak/steamapps/common/Proton - Experimental" warn
-chmod -x "$flatpak/steamapps/common/Proton - Experimental/proton"
 expect_proton "$system/GE-Proton11-15" warn
-chmod +x "$flatpak/steamapps/common/Proton - Experimental/proton"
-install_fake_proton "$steam/compatibilitytools.d/GE-Proton11-16"
-expect_proton "$steam/compatibilitytools.d/GE-Proton11-16"
-# Only a trailing numeric patch breaks a tie. Scan .2 before .10.
-install_fake_proton "$flatpak/compatibilitytools.d/GE-Proton11-16.2"
-expect_proton "$flatpak/compatibilitytools.d/GE-Proton11-16.2"
-install_fake_proton "$system/GE-Proton11-16.10"
-install_fake_proton "$system/GE-Proton11-16.11-rc"
-install_fake_proton "$system/GE-Proton11-16.12-backup"
-expect_proton "$system/GE-Proton11-16.10"
+install_fake_proton "$flatpak/steamapps/common/Proton - Experimental"
+expect_proton "$flatpak/steamapps/common/Proton - Experimental"
+install_fake_proton "$system/GE-Proton11-16"
+expect_proton "$system/GE-Proton11-16"
 install_fake_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17"
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton12-1"
 chmod -x "$steam/compatibilitytools.d/GE-Proton12-1/proton"
@@ -228,20 +213,6 @@ grep -Fxq 'Z:\run\media\deck\My Logs\session.log' "$RECORD.log-path"
 grep -Fq '/run/media/deck/My Logs' "$RECORD.env"
 LARP_LOG_FILE='C:\logs\session.log' bash "$run" --config
 grep -Fxq 'C:\logs\session.log' "$RECORD.log-path"
-
-# A direct launch can use either runtime location. Prepare must see the same one.
-fsr_loader=amd_fidelityfx_loader_dx12.dll
-mkdir -p "$game_dir/bin/fsr" "$package/fsr"
-touch "$game_dir/bin/fsr/$fsr_loader"
-env -u LARP_FSR_PATH bash "$run" "$game"
-grep -Fxq "Z:${game_dir//\//\\}\\bin\\fsr" "$RECORD.paths"
-touch "$package/fsr/$fsr_loader"
-env -u LARP_FSR_PATH bash "$run" "$game"
-grep -Fxq "Z:${package//\//\\}\\fsr" "$RECORD.paths"
-env -u LARP_FSR_PATH bash "$run" --prepare balanced "$game"
-grep -Fxq "Z:${package//\//\\}\\fsr" "$RECORD.paths"
-LARP_FSR_PATH= bash "$run" "$game"
-[[ -z $(head -n 1 "$RECORD.paths") ]]
 
 # Absolute Linux overrides pass through the same Z: mapping as the game.
 # The paths need not exist for --print-env. No access to /run/media is needed.

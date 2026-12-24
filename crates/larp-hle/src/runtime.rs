@@ -105,9 +105,7 @@ impl Title {
                 .find(|(p, _)| p == path)
                 .map(|(_, text)| text.as_str())
         };
-        let id = get("Game/TitleId")
-            .filter(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
-            .and_then(|v| u32::from_str_radix(v, 16).ok());
+        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
         let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
         Title {
             id: id.unwrap_or(0),
@@ -127,12 +125,6 @@ impl Title {
     /// the saves.
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
-    }
-
-    /// Where the game window was last (`larp_gpu::windowplace`): beside
-    /// the settings.
-    pub fn window_file(&self) -> PathBuf {
-        self.storage.with_file_name("game-window.json")
     }
 }
 
@@ -199,101 +191,46 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Titles pace themselves with short waits (about 4 ms per 5.3 ms mixer
-/// block). Keep millisecond timers even when the window is occluded.
+/// Gives the process the console's millisecond timers and opts it out of
+/// Windows background power throttling (EcoQoS). Titles pace themselves with
+/// short waits (the title's audio mixer sleeps about 4 ms per 5.3 ms block)
+/// and cannot tune the timer on the console; a desktop process waits in
+/// 15.6 ms ticks unless it asks for finer ones, and Windows 11 drops both the
+/// timer resolution and CPU execution speed (EcoQoS) while the window is
+/// unfocused or occluded (e.g. Alt-Tabbed behind a browser during pipeline
+/// compilation) unless the process explicitly opts out. Process-wide, for the
+/// whole run.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
-
-    disable_ecoqos();
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    // Call separately so Windows 10 (which does not know IGNORE_TIMER_RESOLUTION)
+    // still applies the EXECUTION_SPEED opt-out cleanly.
+    for flag in [
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    ] {
+        let keep = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: flag,
+            StateMask: 0,
+        };
+        // SAFETY: plain process settings; `keep` outlives the call.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const keep).cast(),
+                size_of_val(&keep) as u32,
+            );
+        }
+    }
     // SAFETY: process-wide timer resolution request.
     unsafe {
         timeBeginPeriod(1);
-    }
-}
-
-/// LARP_DISABLE_ECOQOS=0 leaves execution speed to Windows while retaining
-/// the timer request. Supply the entire control mask in one process update.
-fn disable_ecoqos() {
-    let setting = std::env::var("LARP_DISABLE_ECOQOS").ok();
-    configure_throttling(setting.as_deref(), set_power_throttling);
-}
-
-fn configure_throttling(setting: Option<&str>, mut apply: impl FnMut(u32) -> bool) {
-    use windows_sys::Win32::System::Threading::{
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
-    };
-    if setting.map(str::trim) == Some("0") {
-        apply(TIMER);
-    } else if !apply(SPEED | TIMER) {
-        // If the combined update is rejected, apply each opt-out independently
-        // so the 1 ms mixer timer opt-out is never dropped silently.
-        apply(SPEED);
-        apply(TIMER);
-    }
-}
-
-fn set_power_throttling(mask: u32) -> bool {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
-    };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: mask,
-        StateMask: 0,
-    };
-    // SAFETY: the current process pseudo-handle and state are valid for this call.
-    let ok = unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        )
-    };
-    if ok == 0 {
-        let error = std::io::Error::last_os_error();
-        tracing::debug!(mask, %error, "could not set process power throttling");
-    }
-    ok != 0
-}
-
-#[cfg(test)]
-#[test]
-fn ecoqos_opt_out_preserves_timers_and_handles_older_windows() {
-    use windows_sys::Win32::System::Threading::{
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
-    };
-    let masks = |setting, success| {
-        let mut calls = Vec::new();
-        configure_throttling(setting, |mask| {
-            calls.push(mask);
-            success
-        });
-        calls
-    };
-    assert_eq!(masks(None, true), [SPEED | TIMER]);
-    assert_eq!(masks(Some("1"), false), [SPEED | TIMER, SPEED, TIMER]);
-    assert_eq!(masks(Some(" 0 "), true), [TIMER]);
-    assert_eq!(masks(Some("0"), false), [TIMER]);
-}
-
-#[cfg(test)]
-mod title_id_tests {
-    use super::Title;
-
-    fn id(text: &str) -> u32 {
-        Title::from_manifest(&format!("<Game><TitleId>{text}</TitleId></Game>")).id
-    }
-
-    #[test]
-    fn title_id_is_plain_hex() {
-        assert_eq!(id("4D5307E6"), 0x4D5307E6);
-        assert_eq!(id("1f"), 0x1F);
-        // from_str_radix accepts a leading sign; a title id has none.
-        assert_eq!(id("+1F"), 0);
-        assert_eq!(id("+"), 0);
     }
 }

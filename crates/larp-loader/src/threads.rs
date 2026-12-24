@@ -30,14 +30,6 @@ fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Snapshot the executable's bounds before suspending any thread. Never
-/// block a stall report on a thread holding the image list lock.
-pub(crate) fn title_bounds() -> Option<(usize, usize)> {
-    let images = IMAGES.try_lock().ok()?;
-    let image = &images.iter().find(|m| !m.image.info().is_dll())?.image;
-    Some((image.base(), image.info().size_of_image as usize))
-}
-
 pub(crate) fn mapped(image: &LoadedImage) {
     // SAFETY: reads our own static, so the linker keeps it (and its section).
     unsafe { std::ptr::from_ref(&ON_THREAD).read_volatile() };
@@ -65,7 +57,7 @@ pub(crate) fn attached(base: usize) {
     // them, as `ExitProcess` follows `exit`'s functions on Windows.
     // SAFETY: registers a function with the host CRT's exit table.
     AT_EXIT.call_once(|| unsafe {
-        atexit(detach_all);
+        _crt_atexit(detach_all);
     });
 }
 
@@ -76,7 +68,9 @@ pub(crate) fn detached(base: usize) {
 }
 
 unsafe extern "C" {
-    fn atexit(f: extern "C" fn()) -> i32;
+    /// `atexit` of the process: a library's own `atexit` runs when the
+    /// library goes, under the Windows loader's lock.
+    fn _crt_atexit(f: extern "C" fn()) -> i32;
 }
 
 /// Set once the process is ending: no more thread notices.
@@ -135,10 +129,7 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
-    larp_core::logging::shutdown();
-    // TerminateThread would strand the stderr lock if the pipe is full.
-    let logger = larp_core::logging::worker_thread_id().unwrap_or(0);
-    end_other_threads(&[watchdog, logger]);
+    end_other_threads(&[watchdog]);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
         // tells the entry points the process is ending.
@@ -155,7 +146,6 @@ extern "C" fn detach_all() {
 /// Ends this process when the title images do not detach in time. It does
 /// not use the heap or any lock: a thread that ended can hold them.
 fn end_process() {
-    larp_core::logging::shutdown();
     // SAFETY: ends this process, which is exiting anyway.
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(
@@ -336,7 +326,7 @@ impl OwnTls {
 }
 
 /// Whether Rust's std started this thread (its start routine is in our
-/// exe): the title's main thread and our runtime's workers, which run
+/// module): the title's main thread and our runtime's workers, which run
 /// title callbacks.
 fn started_by_rust() -> bool {
     // SAFETY: the calling thread's pseudo handle.
@@ -344,7 +334,7 @@ fn started_by_rust() -> bool {
 }
 
 /// Whether `thread`'s start routine lies in the module named `module`
-/// (empty: our exe).
+/// (empty: ours).
 fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::CStr) -> bool {
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
@@ -366,10 +356,11 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         )
     };
     let mut found = std::ptr::null_mut();
-    let name = if module.is_empty() {
-        std::ptr::null()
+    let wanted = if module.is_empty() {
+        crate::own_module() as _
     } else {
-        module.as_ptr().cast()
+        // SAFETY: a module handle by name; no reference taken.
+        unsafe { GetModuleHandleA(module.as_ptr().cast()) }
     };
     // SAFETY: looks up the module containing an address, taking no reference.
     status == 0
@@ -380,6 +371,5 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
                 &mut found,
             )
         } != 0
-        // SAFETY: a module handle by name (or our exe's); no reference taken.
-        && found == unsafe { GetModuleHandleA(name) }
+        && found == wanted
 }

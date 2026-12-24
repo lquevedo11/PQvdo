@@ -214,8 +214,16 @@ pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T 
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = kind;
-        f()
+        crate::holds::span(f, |r| match kind(r) {
+            Vm::Watch | Vm::WatchFailed => "GetWriteWatch",
+            Vm::Protect => "VirtualProtect",
+            Vm::Query => "VirtualQuery",
+            Vm::Read | Vm::ReadInPlace => "a read of title memory",
+            Vm::Write => "a write of title memory",
+            Vm::Map => "a map of title memory",
+            Vm::Unmap => "an unmap of title memory",
+            Vm::Split | Vm::SplitFailed => "a split of a placeholder",
+        })
     }
 }
 

@@ -135,9 +135,13 @@ pub(crate) enum Leave {
     /// A write of the layer's into its title memory (a copy-back of a
     /// mirrored copy over it, a title copy done in title memory).
     LayerWrite = 4,
+    /// Rewritten often (`LARP_NATIVE_ALLOC=4`): its write locks closed
+    /// [`hot_closes`] times with their bytes sent up, so its title memory
+    /// is used in place from now on, uploading nothing (`crate::shadow`).
+    Hot = 5,
 }
 
-const LEAVES: usize = 4;
+const LEAVES: usize = 5;
 
 #[cfg(feature = "diagnostics")]
 const LEAVE_WORDS: [&str; LEAVES] = [
@@ -145,7 +149,15 @@ const LEAVE_WORDS: [&str; LEAVES] = [
     "shader writes declared",
     "a copy's destination",
     "a write of the layer's",
+    "rewritten often (in place)",
 ];
+
+/// `LARP_NATIVE_HOT`: the closes sent up after which an object is hot
+/// ([`Leave::Hot`]); 4 when unset.
+fn hot_closes() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LARP_NATIVE_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4).max(1))
+}
 
 /// A buffer object of the class (or one that left it).
 pub(crate) struct Object {
@@ -162,6 +174,8 @@ pub(crate) struct Object {
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
+    /// Write-lock closes whose bytes went up to its copy ([`Leave::Hot`]).
+    closes_sent: AtomicU32,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
     /// Its memory is the caller's (the creation's memory field), not
@@ -203,6 +217,7 @@ impl Object {
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
+            closes_sent: AtomicU32::new(0),
             by_api,
             borrowed,
             used: AtomicBool::new(false),
@@ -554,7 +569,15 @@ pub(crate) enum Closed {
 /// A close of a write lock on `object` was handled.
 pub(crate) fn closed(object: &Object, how: Closed) {
     match how {
-        Closed::Sent => {}
+        Closed::Sent => {
+            // `LARP_NATIVE_ALLOC=4`: one rewritten often goes in place.
+            if crate::shadow::hot_in_place()
+                && object.in_class()
+                && object.closes_sent.fetch_add(1, Relaxed) + 1 >= hot_closes()
+            {
+                object.leave(Leave::Hot);
+            }
+        }
         Closed::BeforeUse => {
             add(CLOSES_BEFORE_USE, 1);
             #[cfg(feature = "diagnostics")]

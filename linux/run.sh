@@ -96,16 +96,6 @@ fi
 if ((!print_env)) && [[ -n ${LARP_LOG_FILE:-} ]]; then
     printf 'VODKA log: %s\n' "$LARP_LOG_FILE" >&2
 fi
-# Match the desktop launcher's FSR search order for direct and legacy launches.
-# An explicit override (including an empty value) always wins.
-if [[ ! -v LARP_FSR_PATH ]]; then
-    fsr_loader=amd_fidelityfx_loader_dx12.dll
-    if [[ -f $bin/fsr/$fsr_loader ]]; then
-        export LARP_FSR_PATH="$bin/fsr"
-    elif [[ -n $game_dir && -f $game_dir/bin/fsr/$fsr_loader ]]; then
-        export LARP_FSR_PATH="$game_dir/bin/fsr"
-    fi
-fi
 # Explicit optional runtime folders, bindings and logs use Windows paths
 # inside the CLI. Keep already translated Windows overrides intact.
 extra_paths=()
@@ -129,11 +119,6 @@ for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_DLSS_INT8_DIR LARP_STREAMLINE_DIR L
 done
 export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
 if [[ $runner == proton ]]; then
-    # MFG-Unlocker under Proton needs nvcuda exposed so Streamline's DLSS-G
-    # wrapper can be patched (#3059). Respect an explicit override (including 0).
-    if [[ -n ${LARP_MFG_UNLOCKER:-} && ${LARP_MFG_UNLOCKER} != 0 && ! -v PROTON_NVIDIA_NVCUDA ]]; then
-        export PROTON_NVIDIA_NVCUDA=1
-    fi
     export STEAM_COMPAT_INSTALL_PATH=${STEAM_COMPAT_INSTALL_PATH:-$bin}
     expose_paths "$bin" "$shaders" "$data" "$cache" "$WINEPREFIX" "${extra_paths[@]}"
     if [[ -n $game_dir ]]; then expose_paths "$game_dir"; fi
@@ -148,7 +133,6 @@ if ((print_env)); then
     printf 'Runner=%s\nWINEPREFIX=%s\nLARP_DATA_DIR=%s\nLARP_CACHE_DIR=%s\nLARP_SHADER_REPLACE=%s\n' \
         "$runner" "$WINEPREFIX" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" "$LARP_SHADER_REPLACE"
     if [[ $runner == proton ]]; then printf 'PROTONPATH=%s\n' "$PROTONPATH"; fi
-    if [[ -n ${PROTON_NVIDIA_NVCUDA:-} ]]; then printf 'PROTON_NVIDIA_NVCUDA=%s\n' "$PROTON_NVIDIA_NVCUDA"; fi
     if [[ -n ${LARP_LOG_FILE:-} ]]; then printf 'LARP_LOG_FILE=%s\n' "$LARP_LOG_FILE"; fi
     if [[ -n ${LARP_FSR_PATH:-} ]]; then printf 'LARP_FSR_PATH=%s\n' "$LARP_FSR_PATH"; fi
     printf '%q ' "${cmd[@]}"

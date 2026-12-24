@@ -1,6 +1,6 @@
 //! Ultra GI reflection rules, adapted from MarkPorohnja's VODKA #902 tests.
 //! Exercise the same compiled tables as lowering and cache lookup, without game files.
-use super::{Feed, LDS_BYTES, code_rules_for, feed_code, lds_bytes, lds_rule};
+use super::{Code, Feed, LDS_BYTES, RAW_REFLECTIONS, code_rules_for, feed_code, lds_bytes, lds_rule};
 use crate::native::ComputeIo;
 
 const OPAQUE: u64 = 0x425f_4f8e_ab8c_7578; // 71883e40620a567a
@@ -17,6 +17,35 @@ fn length(fnv: u64) -> usize {
         FULL => 14336,
         WATER => 78528,
         _ => unreachable!(),
+    }
+}
+
+fn raw(r: &Code) -> bool {
+    RAW_REFLECTIONS.iter().any(|o| (o.len, o.fnv, o.from, o.to, o.words) == (r.len, r.fnv, r.from, r.to, r.words))
+}
+
+/// The rules of a program without those for raw reflections, which use the others' padding.
+fn own_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    code_rules_for(len, fnv).filter(|r| !raw(r))
+}
+
+/// A raw rule stands on code of the title's or on padding of the rules before it, never on a word of theirs that does something; and it is as long as it says.
+#[test]
+fn the_raw_rules_use_no_word_of_the_others() {
+    let mut programs: Vec<_> = RAW_REFLECTIONS.iter().map(|r| (r.len, r.fnv)).collect();
+    programs.sort_unstable();
+    programs.dedup();
+    assert_eq!(programs.len(), 10);
+    for (len, fnv) in programs {
+        let mut code = vec![0u8; len];
+        super::apply_code_rules(&mut code, own_rules(len, fnv));
+        for r in RAW_REFLECTIONS.iter().filter(|r| (r.len, r.fnv) == (len, fnv)) {
+            assert!(r.words.len() * 4 <= r.to - r.from && r.to <= len, "{fnv:x} at {:#x}", r.from);
+            for at in (r.from..r.to).step_by(4) {
+                let was = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+                assert!(was == 0 || was == super::S_NOP, "{fnv:x} at {at:#x}: {was:#x}");
+            }
+        }
     }
 }
 
@@ -48,7 +77,7 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
         assert_eq!(lds_rule(len, fnv), allocation);
         let mut occupied = vec![false; len];
         let mut expected = Feed(blake3::Hasher::new());
-        assert_eq!(code_rules_for(len, fnv).count(), count);
+        assert_eq!(own_rules(len, fnv).count(), count);
         // The head and the loop have unused words padded with s_nop. Every
         // other replacement must fit exactly, without erasing the next instruction.
         for r in code_rules_for(len, fnv) {
@@ -61,8 +90,10 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
                 (WATER, 0x11e8c) => 1,
                 _ => 0,
             };
-            assert_eq!(r.to, r.from + 4 * (r.words.len() + padding));
-            assert!(!occupied[r.from..r.to].contains(&true));
+            let padding = if raw(r) { 0 } else { padding };
+            assert!(r.to == r.from + 4 * (r.words.len() + padding) || raw(r));
+            let free = !occupied[r.from..r.to].contains(&true);
+            assert!(free || raw(r));
             occupied[r.from..r.to].fill(true);
             for v in [
                 1,
@@ -99,7 +130,7 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
 }
 
 fn resolve_words(fnv: u64) -> Vec<u32> {
-    code_rules_for(length(fnv), fnv)
+    own_rules(length(fnv), fnv)
         .flat_map(|r| r.words.iter().copied())
         .collect()
 }
@@ -122,7 +153,7 @@ fn the_cache_has_sixteen_entries_a_column() {
         ),
     ] {
         assert!(
-            code_rules_for(length(fnv), fnv)
+            own_rules(length(fnv), fnv)
                 .map(|r| r.from)
                 .eq(at.iter().copied())
         );
@@ -212,7 +243,7 @@ fn of_the_stores(words: &[u32]) -> bool {
 
 /// The words of the rules of the stores (`s90`), in table order.
 fn rule_words(fnv: u64) -> Vec<u32> {
-    code_rules_for(length(fnv), fnv)
+    own_rules(length(fnv), fnv)
         .filter(|r| of_the_stores(r.words))
         .flat_map(|r| r.words.iter().copied())
         .collect()
@@ -220,7 +251,7 @@ fn rule_words(fnv: u64) -> Vec<u32> {
 
 /// The rules of the tiles: where each starts, and its instructions ([`text_at`]).
 fn tile_rules(fnv: u64) -> Vec<(usize, Vec<String>)> {
-    code_rules_for(length(fnv), fnv)
+    own_rules(length(fnv), fnv)
         .filter(|r| !of_the_stores(r.words))
         .map(|r| (r.from, text_at(r.from, r.words)))
         .collect()
@@ -307,7 +338,7 @@ fn the_stores_shift_by_s90() {
         (FULL, [0xcc, 0x366c, 0x36a0, 0x36ec, 0x3734]),
     ] {
         assert!(
-            code_rules_for(length(fnv), fnv)
+            own_rules(length(fnv), fnv)
                 .filter(|r| of_the_stores(r.words))
                 .map(|r| r.from)
                 .eq(at)

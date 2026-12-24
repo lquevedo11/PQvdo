@@ -165,10 +165,10 @@ impl AtClose {
                 // which it holds until its reset; `kept` is ours.
                 unsafe { std::ptr::copy_nonoverlapping(self.kept[offset..].as_ptr(), dst as *mut u8, len) };
                 self.copied.push((src, len, offset));
+                crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
+                drop(read);
+                add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
             }
-            crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
-            drop(read);
-            add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -190,16 +190,12 @@ impl AtClose {
                 readable,
                 |(dst, src, len)| crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len),
                 |(dst, src, len)| {
+                    let _read = crate::safecopy::step();
                     crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 },
             );
         }
         self.fills.clear();
-    }
-
-    /// Title-memory `(from, to)` source ranges of fills still pending until submission.
-    pub(crate) fn pending_reads(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.fills.iter().filter(|&&(_, _, len)| len > 0).map(|&(_, src, len)| (src, src.saturating_add(len)))
     }
 
     /// Diagnostics builds, at the list's submission: each fill's bytes, kept

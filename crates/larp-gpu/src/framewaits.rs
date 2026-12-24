@@ -145,7 +145,7 @@ impl Drop for Timed {
     }
 }
 
-/// A frame event or the final present gate slept `us` microseconds.
+/// A wait for a frame event slept `us` microseconds.
 pub(crate) fn slept(us: u64) {
     if us > 0 && crate::cardzones::times() {
         SLEPT[0].fetch_add(1, Relaxed);
@@ -310,10 +310,47 @@ fn sleeps(frames: f64) {
     );
 }
 
+/// `LARP_EVENT_COUNTS=1` (12-19, CPU profile: the game's job threads spend
+/// most of their time in `SetEvent` and `WaitForSingleObject`): the title's
+/// calls of each ([`EventCall`]), and their nanoseconds, since the last report.
+static EVENTS: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+
+/// The title's event calls counted under `LARP_EVENT_COUNTS`.
+#[derive(Clone, Copy)]
+pub enum EventCall {
+    SetEvent = 0,
+    /// `WaitForSingleObject` that returned at once (the object was signalled or the time-out was 0).
+    WaitReady = 1,
+    /// `WaitForSingleObject` that blocked.
+    WaitBlocked = 2,
+}
+
+/// A title event call of `ns` nanoseconds.
+pub fn title_event(what: EventCall, ns: u64) {
+    EVENTS[what as usize][0].fetch_add(1, Relaxed);
+    EVENTS[what as usize][1].fetch_add(ns, Relaxed);
+}
+
+fn events(frames: f64) {
+    let v = EVENTS.each_ref().map(|e| (e[0].swap(0, Relaxed), e[1].swap(0, Relaxed)));
+    if v.iter().all(|e| e.0 == 0) {
+        return;
+    }
+    let f = |(n, ns): (u64, u64)| format!("{:.0} calls, {:.3} ms", n as f64 / frames, ns as f64 / 1e6 / frames);
+    tracing::info!(
+        "the title's event calls (LARP_EVENT_COUNTS), per frame over {frames:.0} frames: SetEvent {}; WaitForSingleObject \
+         that returned at once {}; that blocked {} (time in the call, the blocked time included)",
+        f(v[0]),
+        f(v[1]),
+        f(v[2]),
+    );
+}
+
 /// Behind the report of the card's time: the sums here since the last
 /// report, `frames` being the frames of that time.
 pub(crate) fn report(frames: f64) {
     sleeps(frames);
+    events(frames);
     // A frame's count in each millisecond, as far as the last that has one.
     let by_ms = |what: Then, decimals: usize| {
         let mut counts: Vec<u64> = AFTER_PRESENT[what as usize].iter().map(|c| c.swap(0, Relaxed)).collect();
@@ -357,7 +394,7 @@ pub(crate) fn report(frames: f64) {
     }
     tracing::info!(
         "the title's frame in the layer (LARP_CARD_TIMES), per frame over {frames:.0} frames: its calls as ms inside (calls a \
-         frame, the longest in ms): {}; frame events and present gate slept {:.1} times a frame, {:.2} ms; from the title's signal \
+         frame, the longest in ms): {}; of the waits for a frame event {:.1} a frame slept, {:.2} ms; from the title's signal \
          of a fence to the fence's value: {}",
         calls.join("; "),
         slept as f64 / frames,

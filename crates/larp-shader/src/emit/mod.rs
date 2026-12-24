@@ -102,27 +102,31 @@ mod bitcode;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
 mod widen_tests;
+/// Values from a mesh to a pixel program through memory ([`translate_through_memory`]), over the
+/// title's own programs.
+#[cfg(test)]
+mod through_memory_tests;
+#[cfg(test)]
+mod mesh_ls32_tests;
 #[cfg(test)]
 mod partial_wave_tests;
+/// Synthetic one-wave compute programs on a simulated 32-lane host: the lane-pair retry for a
+/// group barrier in a loop and for several returning LDS counter atomics (LarpCity #6131).
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{classifier_uint, code_key, rules_for};
-// rr-raw:begin
-pub use by_hash::{RR_RAW, RrRaw, rr_raw};
-// rr-raw:end
+pub use by_hash::{TILED_SHADOW_PAIRS, classifier_uint, code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+/// (12-19, M5 step 2) The decode of a table record to its list word, as plain functions; not emitted yet.
+pub mod direct;
 mod f16native;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
-pub mod key;
-pub use key::{
-    EffectiveSettings, TranslatorFacts, effective_settings, set_translator_facts,
-    settings_generation, settings_hash, signature_of,
-};
+pub mod hdr_join;
+mod join;
 mod lower;
 mod made;
 mod meshexact;
@@ -147,6 +151,246 @@ pub use lower::{
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
+pub use lower::{direct_tables_asked, direct_tables_enabled, with_direct_tables};
+// 12-20 N5 begin
+/// 12-20. Each native table has one root word. The slot names the title
+/// parameter and dword gives the number of descriptors to check from it.
+pub const USER_NATIVE_VIEWS: u32 = 0x10c;
+pub const USER_NATIVE_SAMPLERS: u32 = 0x10d;
+/// 12-20. The native form reads title memory by address through one raw
+/// root UAV, `SLOT_NATIVE_MEMORY` in the root-buffer space: a view of the
+/// card buffer that holds the title's graphics heap. The shader finds a
+/// byte as its address less the window's start. Three user words say the
+/// window: dword 0 and 1 are the start's low and high halves and dword 2
+/// is its length in bytes. The host sets them and the view in one step.
+pub const SLOT_NATIVE_MEMORY: u8 = 254;
+pub const USER_NATIVE_MEMORY: u32 = 0x10e;
+/// 12-20 (N5 step 4). Words the native form clamps a computed table index
+/// with. Dword 0 is the host view heap's count of title slots (the slot
+/// after them is a null view), dword 1 the count of title slots that have an
+/// alternate view (they follow that null slot, one null slot ends them) and
+/// dword 2 the last slot of the host sampler heap. The host gives each from
+/// the heap it has bound, or the draw has no native form.
+/// 12-20 (types). Dword 3 is the heap slot of the raw view of the host's
+/// per-slot tables: the shifts (dword `i` for slot `i`, a null one after the
+/// last) and then the records of what each slot holds (stride and integer
+/// format of a buffer view, dword `limit + 1 + i`), for a program that
+/// branches on what a heap-root view holds.
+pub const USER_NATIVE_HEAP: u32 = 0x10f;
+/// 12-20 (N5 step 4). A table's second word, for a program that reads the
+/// table with an index it computes: the same value as the table's word
+/// (`USER_NATIVE_VIEWS`, `USER_NATIVE_SAMPLERS`), but no span is known. The
+/// host checks no span for it and the index is clamped in the shader instead.
+/// The reads at fixed places keep their own word and their checked span.
+pub const USER_NATIVE_VIEWS_ANY: u32 = 0x110;
+pub const USER_NATIVE_SAMPLERS_ANY: u32 = 0x111;
+/// 12-20 (n5e). A program that reads descriptors through a heap root (the
+/// whole heap, indexed by a number it computes) asks for this word: dword 0
+/// for the view heap, 1 for the sampler heap. The host gives 0 and, in doing
+/// so, binds the draw on trust: the heap root is the heap that is bound, its
+/// slot 0 is the title's heap base, and the shader clamps the index
+/// (`USER_NATIVE_HEAP`).
+pub const USER_NATIVE_HEAP_ROOT: u32 = 0x112;
+/// Window lighting ([`WINDOW_PROGRAMS`]). Bits 0..16 hold the night, 17..23 the percentage of lit rooms (127: as the title has them),
+/// 24..31 the distant blend.
+pub const USER_WINDOW_NIGHT: u32 = 0x113;
+/// The camera the far windows' lit walls were drawn with, for their glow: 16 codes for the numbers of its matrix, and one for whether there is one.
+pub const USER_WINDOW_CAMERA: u32 = 0x114;
+pub use lower::window_rooms::PROGRAMS as WINDOW_PROGRAMS;
+/// The player's settings for the picture on a screen in HDR ([`hdr_join`]): 26 codes for as many numbers, in the order of
+/// `shaders/hdr/join.hlsl`'s constants.
+pub const USER_HDR: u32 = 0x140;
+
+/// 12-20. Bit zero of a slot's shift word marks constants in a raw
+/// view at the slot itself. The byte shift still occupies bits 2 and 3.
+pub const NATIVE_RAW_CBV: u32 = 1;
+
+/// 12-20. The compiler and the device must agree even when the pack
+/// is built offline. Only the unbounded heap has the per-slot words.
+pub fn native_raw_cbv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAW_CBV.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        ["LARP_NATIVE_CBV", "LARP_NATIVE_UNBOUND"].iter()
+            .all(|name| std::env::var(name).is_ok_and(|v| v.trim() == "1"))
+    })
+}
+
+/// Keep fixed table constants on the same data path as a promoted
+/// CBV in the listed form. Other descriptors still use the native heaps.
+pub fn native_cbv_snapshot() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CBV_SNAPSHOT.get() {
+        return on && native_raw_cbv();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    native_raw_cbv() && *ON.get_or_init(|| std::env::var("LARP_NATIVE_CBV_SNAPSHOT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// All table CBV reads in a native translation must have a root binding.
+/// Shared with the heap writer and the offline native shader cache.
+pub fn native_cbv_root() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CBV_ROOT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_NATIVE_CBV_ROOT").is_ok_and(|v| v.trim() == "1"))
+}
+
+const CBV_ROOT_BUDGET: &str = "native form: table root CBVs exceed 64 DWORDs";
+
+/// 12-20 (rawbuf). Whether the host makes every structured and raw buffer view
+/// a raw view of its bytes (`LARP_NATIVE_RAWBUF=1`, which needs
+/// `LARP_NATIVE_UNBOUND=1` and `LARP_NATIVE_DESC=1` too). The native form then
+/// reads the slot's own view for any untyped buffer access, at the byte
+/// `index * stride + remainder + byte`, and has no twin to look for. The
+/// remainder is in bits 2..3 of the slot's word, beside the raw constant tag
+/// ([`NATIVE_RAW_CBV`], bit 0) of `LARP_NATIVE_CBV`, which the form reads as
+/// before. Asked of the environment once; the host applies the same rule to its heaps.
+pub fn native_rawbuf_asked() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAWBUF.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
+        on("LARP_NATIVE_DESC") && on("LARP_NATIVE_UNBOUND") && on("LARP_NATIVE_RAWBUF")
+    })
+}
+
+/// 12-20 (rawbuf). [`native_rawbuf_asked`] for a translation made in the native form.
+fn native_rawbuf() -> bool {
+    NATIVE_BIND.get() && native_rawbuf_asked()
+}
+
+thread_local! {
+    static NATIVE_BIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static TEST_RAW_CBV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static TEST_CBV_SNAPSHOT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static TEST_CBV_ROOT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: whether the raw buffer form is asked, whatever the environment says.
+    #[cfg(test)]
+    static TEST_RAWBUF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// 12-20 (rawbuf, tests). Runs `f` with the raw buffer form asked or not.
+#[cfg(test)]
+pub(crate) fn with_test_rawbuf<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&TEST_RAWBUF, Some(on), f)
+}
+
+/// 12-20. Only the separate native cache entry asks for this form.
+pub fn with_native_bind<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&NATIVE_BIND, true, || {
+        with_direct_tables(false, || with_promote_cbvs_disabled(f))
+    })
+}
+
+/// 12-20 (n5e). The last user-word code of the ray-tracing structure views.
+const RTAS_LAST: u32 = sites::USER_RTAS + sites::RTAS_VIEWS as u32 - 1;
+
+/// 12-20. Why a lowered program cannot take the native form, if it cannot.
+/// Only fixed table CBVs may be promoted in this form.
+fn native_refusal(shader: &HostShader, layout: &[crate::native::RootParam]) -> Option<&'static str> {
+    if native_cbv_root() {
+        // Native UAVs, like CBVs and SRVs, are root descriptors. The listed
+        // form's root_dwords() charges only one word for a title UAV table.
+        let views = shader.root_cbvs.len() + shader.root_srvs.len() + shader.root_uavs.len();
+        if shader.user_data_dwords() + 2 * views as u32 > ROOT_SIGNATURE_DWORDS {
+            return Some(CBV_ROOT_BUDGET);
+        }
+        if shader.constant_reads.iter().any(|&(slot, dw, ..)| {
+            dw % 8 != 0 || !shader.promoted_cbvs.iter().any(|&(_, s, e)| (s, e) == (slot, dw / 8))
+        }) {
+            return Some("native form: a table CBV without a root binding");
+        }
+    }
+    if shader.has_promotions() {
+        // 12-20 (snapshot, all stages): any stage's fixed constants.
+        let snapshots_only = (native_cbv_root() || native_cbv_snapshot())
+            && shader.promoted_srvs.is_empty()
+            && shader.promoted_table_srvs.is_empty()
+            && shader.promoted_table_uavs.is_empty()
+            && shader.promoted_samplers.is_empty()
+            && shader.promoted_cbvs.iter().all(|&(reg, slot, entry)| {
+                reg >= PROMOTED_CBV_BASE
+                    && shader.root_cbvs.contains(&reg)
+                    && layout.iter().any(|p| p.slot == slot && p.root == RootType::Table)
+                    && shader.user_data.iter().any(|u| {
+                        u.slot == slot && u.root == RootType::Other(USER_NATIVE_VIEWS) && entry < u.dword
+                    })
+            });
+        if !snapshots_only {
+            return Some("native form: a promoted binding");
+        }
+    }
+    if shader.direct_tables {
+        return Some("native form: a direct table");
+    }
+    let title_view = |slot: u8| slot < 64 && layout.iter().any(|p| p.slot == slot && p.root == RootType::Descriptor);
+    // The window of native memory is our own register: no title root may share it.
+    let window = |slot: u8| slot == SLOT_NATIVE_MEMORY && !layout.iter().any(|p| p.slot == slot);
+    if !shader.root_cbvs.iter().all(|&slot| title_view(slot) || shader.promoted_cbvs.iter().any(|p| p.0 == slot))
+        || !shader.root_srvs.iter().all(|&slot| title_view(slot))
+    {
+        return Some("native form: a private root view of the converter");
+    }
+    if !shader.root_uavs.iter().all(|&slot| title_view(slot) || window(slot)) {
+        return Some("native form: a private root view of the converter");
+    }
+    if !shader.root_indexed_views.is_empty() {
+        return Some("native form: a view picked from root state at bind time");
+    }
+    if !shader.half_views.is_empty() {
+        return Some("native form: a sixteen-bit view of a table place");
+    }
+    for u in &shader.user_data {
+        let known = match u.root {
+            RootType::Constants => true,
+            // 12-20 (n5e). A table's base read as a number is the title's own
+            // address of the table, low then high dword: the host knows both.
+            RootType::Table => u.dword < 2,
+            RootType::Other(USER_NATIVE_HEAP_ROOT) => u.dword < 2,
+            RootType::Other(
+                sites::USER_RTAS..=RTAS_LAST,
+            ) => return Some("native form: a ray-tracing structure view word"),
+            RootType::Other(USER_PROMOTED_SRV_SHIFTS | USER_VIEW_BIAS) => {
+                return Some("native form: a promoted view's shift or bias word");
+            }
+            RootType::Other(
+                USER_NATIVE_VIEWS
+                | USER_NATIVE_SAMPLERS
+                | USER_NATIVE_VIEWS_ANY
+                | USER_NATIVE_SAMPLERS_ANY
+                | USER_ZERO
+                | USER_GROUP_BASE
+                | USER_QUAD_MASK,
+            ) => true,
+            RootType::Other(USER_NATIVE_HEAP) => u.dword < 4,
+            // Only with its window: the words say where it is.
+            RootType::Other(USER_NATIVE_MEMORY) => shader.root_uavs.contains(&SLOT_NATIVE_MEMORY) && u.dword < 3,
+            RootType::Other(code) if (USER_VIEW_ADDRESS..=USER_VIEW_ADDRESS + 1).contains(&code) || code == USER_MEMORY_BASE => {
+                return Some("native form: a descriptor or a memory base read as an address");
+            }
+            _ => false,
+        };
+        if !known {
+            return Some("native form: a private user word of the converter");
+        }
+    }
+    None
+}
+// 12-20 N5 end
+pub use lower::{direct_verify_gpu_enabled, with_direct_verify_gpu};
+pub use lower::{ieee_mul, native_fp16_enabled, set_host_native_fp16};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
@@ -157,6 +401,7 @@ pub use shader::{
     USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED,
     VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
     view_heap_limit, view_title_limit,
+    RING_SIZE, SLOT_RING, SLOT_WORDS,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -168,6 +413,126 @@ pub use interphigh::{
     InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
 };
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
+pub use shader::{
+    DIRECT_DIRECTORY_ENTRIES, DIRECT_FIXED_SLOTS, direct_constants_slot, direct_owner_slot, direct_placed_slot,
+    direct_table_slot,
+};
+pub use shader::{DIRECT_VERIFY_ENTRIES, DIRECT_VERIFY_FIXED_SLOTS, direct_verify_read, direct_verify_slot};
+
+/// The canonical static samplers of the title's shaders and of
+/// `shaders/replace`: filter, the three address modes, LOD bias (bits),
+/// anisotropy, comparison, border, least and greatest LOD (bits).
+///
+/// Append only: an entry's index is both its primed NVIDIA place
+/// (`larp-gpu`'s `pipeline::samplers`) and its canonical register `s<index>`
+/// in the unified root signatures (`LARP_UNIFIED_ROOTS`).
+pub const TITLE_SAMPLERS: [[u32; 10]; 27] = [
+    [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x14, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x95, 0x4, 0x4, 0x3, 0x0, 0x1, 0x4, 0x2, 0x0, 0x41400000],
+    [0x15, 0x4, 0x4, 0x3, 0x0, 0x1, 0x1, 0x2, 0x0, 0x41400000],
+    [0x15, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x95, 0x3, 0x3, 0x3, 0x0, 0x1, 0x4, 0x0, 0x0, 0x41400000],
+    [0x14, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x1, 0x1, 0x1, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x3, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x14, 0x1, 0x1, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x4, 0x4, 0x4, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
+    [0x14, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x3, 0x3, 0x3, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x3, 0x3, 0x3, 0x0, 0x8, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x2, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x2, 0x0, 0x41400000],
+    [0x15, 0x1, 0x1, 0x1, 0xbf000000, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x3, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    // #3431: remaining two pixel-shader static samplers (linear mirror, point clamp/clamp/wrap)
+    [0x15, 0x2, 0x2, 0x2, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+];
+
+/// Encodes `s` into the 10-word layout of [`TITLE_SAMPLERS`].
+pub fn title_sampler_words(s: &StaticSampler) -> [u32; 10] {
+    let [u, v, w] = s.address;
+    [
+        s.filter,
+        u,
+        v,
+        w,
+        s.mip_lod_bias.to_bits(),
+        s.max_anisotropy,
+        s.comparison,
+        s.border,
+        s.min_lod.to_bits(),
+        s.max_lod.to_bits(),
+    ]
+}
+
+/// Decodes a 10-word entry of [`TITLE_SAMPLERS`] back into a [`StaticSampler`].
+pub fn title_static_sampler(w: &[u32; 10]) -> StaticSampler {
+    StaticSampler {
+        filter: w[0],
+        address: [w[1], w[2], w[3]],
+        mip_lod_bias: f32::from_bits(w[4]),
+        max_anisotropy: w[5],
+        comparison: w[6],
+        border: w[7],
+        min_lod: f32::from_bits(w[8]),
+        max_lod: f32::from_bits(w[9]),
+    }
+}
+
+/// The canonical index in [`TITLE_SAMPLERS`] matching `s`, or `None` if `s` is
+/// not in the table.
+pub fn title_sampler_index(s: &StaticSampler) -> Option<u32> {
+    let w = title_sampler_words(s);
+    TITLE_SAMPLERS.iter().position(|t| *t == w).map(|i| i as u32)
+}
+
+/// Whether unified root signatures (`LARP_UNIFIED_ROOTS=1`) are opted in.
+/// Off by default so existing root-signature and shader-cache behaviour is unchanged.
+pub fn unified_roots_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_UNIFIED_ROOTS").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        })
+    })
+}
+
+/// Whether a translated compute shader reads the words of its lists at a root address
+/// ([`SLOT_WORDS`], `bitcode::heap_root`; `LARP_HEAP_AT_ROOT=words`, opt-in, with an NVIDIA card) and not
+/// through their view. Part of the translation: the shader cache keys on it (`crate::SWITCHES`). larp's
+/// other mode, the title's heap itself at a root address, is not ported: `1`/`on` mean `words` here.
+pub fn heap_at_root() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_HEAP_AT_ROOT").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on" | "words")
+        })
+    }) && host_nvidia()
+}
+
+/// The canonical static sampler register `s<reg>` (index in [`TITLE_SAMPLERS`])
+/// for every entry of `samplers`, or `None` if any entry is unlisted or two
+/// entries map to the same register (which would overlap in DXIL `dx.resources`).
+pub fn canonical_sampler_regs(samplers: &[StaticSampler]) -> Option<Vec<u32>> {
+    let mut regs = Vec::with_capacity(samplers.len());
+    for s in samplers {
+        let idx = title_sampler_index(s)?;
+        if regs.contains(&idx) {
+            return None;
+        }
+        regs.push(idx);
+    }
+    Some(regs)
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -211,6 +576,57 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Adaptive Wave32 mesh shader `LocalSize=32` folding mode (`LARP_MESH_LS32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MeshLs32 {
+    /// Default disabled (`0`/`off`/`false`/`no` or unset): keep console mesh workgroup size (`[128, 1, 1]`).
+    Off = 0,
+    /// Opt-in adaptive mode (`auto`/`1`/`on`/`true`/`yes`): fold proven lane-independent, zero-LDS,
+    /// zero-barrier, zero-UAV-write mesh shaders with compact output storage (`<= 8 KiB`,
+    /// e.g. depth/shadow/lightweight geometry) to `[32, 1, 1]` single-warp multi-pass execution,
+    /// keeping heavy high-attribute G-Buffer / foliage mesh shaders (`> 8 KiB`) at `[128, 1, 1]`
+    /// to preserve SM active-warp latency hiding.
+    Auto = 1,
+    /// Explicit A/B mode (`all`): fold all proven safe zero-LDS, zero-barrier, zero-UAV-write,
+    /// lane-independent mesh shaders regardless of output byte size.
+    All = 2,
+}
+
+fn parse_mesh_ls32(value: Option<&str>) -> MeshLs32 {
+    match value.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("auto")
+                || v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            MeshLs32::Auto
+        }
+        Some(v) if v.eq_ignore_ascii_case("all") => MeshLs32::All,
+        _ => MeshLs32::Off,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MESH_LS32: std::cell::Cell<Option<MeshLs32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_MESH_LS32` (opt-in, default [`MeshLs32::Off`]; `auto`/`1`/`on`/`true`/`yes` enables
+/// adaptive `<= 8 KiB` folding, `all` folds every proven-safe mesh for A/B testing):
+/// controls Wave32 single-warp `LocalSize=32` folding for formally-proven-safe mesh shaders.
+/// Keyed in the shader cache (`crate::SWITCHES` and `shader_cache::build`).
+pub fn mesh_ls32() -> MeshLs32 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MESH_LS32.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<MeshLs32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_mesh_ls32(std::env::var("LARP_MESH_LS32").ok().as_deref()))
+}
+
 /// Use the host's float multiply for the legacy multiply family.
 const FAST_MUL_LEGACY: u32 = 256;
 
@@ -238,12 +654,7 @@ fn rx_9000_device(vendor: u32, device: u32) -> bool {
 pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
     let selected = rx_9000_device(vendor, device);
     RX_9000.store(selected, std::sync::atomic::Ordering::Relaxed);
-    key::settings_changed();
     selected
-}
-
-pub fn host_rx_9000() -> bool {
-    RX_9000.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The lowering and clean-up passes that run before DXIL is written.
@@ -500,7 +911,7 @@ pub struct HostShader {
     /// promoted to 1-DWORD native root descriptor tables (`t<t_reg>` in
     /// [`PROMOTED_TABLE_SRV_SPACE`]):
     /// `(t_reg, table_root_slot, table_entry_index, dxil_shape)` where `dxil_shape` is
-    /// `1,2,4,5,6,7,9,10,11` with bit `0x80` set for unsigned-integer typed views.
+    /// `1,2,4,5,6,7,10,11` with bit `0x80` set for unsigned-integer typed views.
     pub promoted_table_srvs: Vec<(u8, u8, u32, u8)>,
     /// How many of [`Self::promoted_table_srvs`], counted from its end, share
     /// one root descriptor table (a *bundle*, `LARP_BUNDLE_TABLE_SRVS`).
@@ -519,6 +930,13 @@ pub struct HostShader {
     /// True when non-heap [`SLOT_TABLES`] words pack `(shift >> 2)` in bits
     /// `28..29` (`SHIFT_PACK_SHIFT`).
     pub packed_shifts: bool,
+    /// (12-19, M5 step 3) True when the program reads a view table's
+    /// descriptors as the game's own records from the fed heap view and decodes
+    /// them itself (`LARP_DIRECT_TABLES`, [`direct`]): it reads no list
+    /// ([`SLOT_TABLES`] is not in [`Self::root_srvs`] for them), and a table's
+    /// user-data dword is the table's title address less the fed view's first.
+    /// False for every translation made without the switch.
+    pub direct_tables: bool,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -639,17 +1057,6 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
     first
 }
-// rr-raw:begin
-
-/// `f`, with the five raw reflection programs translated as their raw siblings.
-pub fn with_raw_reflections<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
-    by_hash::with_rr_raw(raw, f)
-}
-
-pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, ShaderError> {
-    with_raw_reflections(raw, || translate(container))
-}
-// rr-raw:end
 
 /// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
 /// asks for).
@@ -682,6 +1089,34 @@ pub fn link_pixel(original: &[u8], quad: bool, lean: bool) -> Result<HostShader,
     })
 }
 
+/// The inputs of pixel program `pixel` (a container) with what it reads of each.
+fn inputs_read(pixel: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
+    let ps = Container::parse(pixel)?;
+    let mut inputs = Vec::new();
+    if let Some(part) = ps.part(FourCC::ISG1) {
+        inputs = signature(part.data)?;
+        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
+        for (i, input) in inputs.iter_mut().enumerate() {
+            input.usage = part.data.get(base + 32 * i + 25)
+                .ok_or(ShaderError::Malformed("missing pixel usage"))? >> input.col;
+        }
+    }
+    Ok(inputs)
+}
+
+/// What [`link_mesh`] makes of mesh program `original` depends on the pixel program through this
+/// alone: how much of each of its values that one reads.
+pub fn link_key(original: &[u8], pixel: &[u8]) -> Result<u64, ShaderError> {
+    let mesh = Container::parse(original)?;
+    let outputs = mesh.part(FourCC::OSG1).map_or(Ok(Vec::new()), |part| signature(part.data))?;
+    let mut read = blake3::Hasher::new();
+    for (id, cols) in lower::linked_exports(&outputs, &inputs_read(pixel)?) {
+        read.update(&id.to_le_bytes());
+        read.update(&[cols]);
+    }
+    Ok(u64::from_le_bytes(read.finalize().as_bytes()[..8].try_into().expect("eight of 32 bytes")))
+}
+
 /// Oversized mesh stages cache a depth-only form. A color pipeline must
 /// link these against its actual pixel signature before PSO creation. Keep
 /// the same root ABI and never infer reachability from a shader hash.
@@ -695,17 +1130,7 @@ pub fn link_mesh(
     if element_count(original)? <= element_count(cached)? {
         return Ok(None);
     }
-    let ps = Container::parse(pixel)?;
-    let mut inputs = Vec::new();
-    if let Some(part) = ps.part(FourCC::ISG1) {
-        inputs = signature(part.data)?;
-        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
-        for (i, input) in inputs.iter_mut().enumerate() {
-            input.usage = part.data.get(base + 32 * i + 25)
-                .ok_or(ShaderError::Malformed("missing pixel usage"))? >> input.col;
-        }
-    }
-    lower::with_mesh_inputs(inputs, || {
+    lower::with_mesh_inputs(inputs_read(pixel)?, || {
         let emit = || translate(original);
         if lean { with_promote_cbvs_disabled(emit) } else { emit() }
     }).map(Some)
@@ -717,6 +1142,22 @@ pub fn link_mesh(
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// [`translate`] of a mesh or pixel program's container, as the half of a pair whose values go from
+/// one to the other through memory ([`SLOT_RING`]). An error for a program of another stage, one that
+/// hands on or reads no value, a mesh program that writes memory or has values for a whole primitive,
+/// and one with values past the rows left for it.
+pub fn translate_through_memory(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_ring(|| translate(container))
+}
+
+/// The values (dwords) the vertex or mesh program of `container` hands on for a vertex, without the
+/// system's: what [`translate_through_memory`] would keep in memory.
+pub fn values_handed_on(container: &[u8]) -> u32 {
+    let Ok(c) = Container::parse(container) else { return 0 };
+    let Some(Ok(outputs)) = c.part(FourCC::OSG1).map(|part| signature(part.data)) else { return 0 };
+    outputs.iter().filter(|e| e.kind == 0).map(|e| u32::from(e.cols)).sum()
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -739,27 +1180,16 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();
-    // The row plus the host's zero, as `lower::Lower::user_at` does (`USER_ZERO`).
-    let zeroed = lower::user_zero_wanted(HwStage::Ps);
-    s.user_data = 1 + u32::from(zeroed);
+    s.user_data = 1;
     let row = s.m.i32(0);
-    let mut r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
-    if zeroed {
-        let zero = s.m.extract(b, r, 1);
-        let row = s.m.bin(b, bitcode::Bin::Add, row, zero);
-        r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
-    }
+    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
-    let mut user_data = vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }];
-    if zeroed {
-        user_data.push(UserData { index: 1, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 });
-    }
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data,
+        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
@@ -778,13 +1208,9 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         promoted_table_uavs: Vec::new(),
         raw_uav_shift_base: 0,
         packed_shifts: false,
+        direct_tables: false,
         lds_meetings: [0; 2],
     })
-}
-
-/// The stage selected by the normal translator, before lowering or substitution.
-pub fn translation_stage(container: &[u8]) -> Result<HwStage, ShaderError> {
-    Ok(translated_program(&Container::parse(container)?)?.stage)
 }
 
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
@@ -835,7 +1261,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         {
             // Every lane goes on past the kills; a program that does not translate so leaves
             // at them, as one that does not translate in the first form does.
-            return match with_discard_helpers(by_hash::hash(c), || translate_structured(c, native, p)) {
+            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
                 Err(e) => {
                     FELL_BACK.with(|f| f.set(Some(e)));
                     structure::without_live_quads(|| translate_structured(c, native, p))
@@ -869,7 +1295,7 @@ pub fn no_live_quads() -> bool {
 /// translated with every lane going on past the kill, the killed ones until the export
 /// ([`lower::with_kills_going_on`]), instead of with the killed lanes leaving at the kill.
 /// `0`, `all`, `rdna-exclusions` or a list of program hashes ([`read_kills_go_on`]). Unset, it takes every such
-/// program except host exclusions on AMD beyond RDNA 2 ([`kills_go_on_default`]); on another card it
+/// program on an AMD card but an RX 6000 one ([`kills_go_on_default`]); on another card it
 /// takes none, whatever it says ([`kills_go_on_takes`]). `0` gives the translations from
 /// before this form: the switch to set where the form removes the device.
 ///
@@ -881,7 +1307,7 @@ pub fn no_live_quads() -> bool {
 /// does where AMD's Windows driver removed the device (larp #353).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KillsGoOn {
-    /// Not set, or not readable: host default minus its program exclusions.
+    /// Not set, or not readable: every such program where [`kills_go_on_default`] holds.
     ByHost,
     /// Keep the host policy except on five reported AMD driver hangs.
     RdnaExclusions,
@@ -891,39 +1317,6 @@ enum KillsGoOn {
     All,
     /// A list of program hashes (16 hex digits each, `0x` before them allowed, by commas), in order.
     Named(Vec<u64>),
-}
-
-/// `LARP_HELPER_AT_ENTRY`: of the programs translated with every lane going on past the kill,
-/// those that ask `isHelperLane` once at their entry ([`lower::with_helper_at_entry`]).
-/// Unset: only [`RDNA_DISCARD_PROGRAMS`] on native RDNA 3 (#1832).
-/// `0`/`off`: none. `all`: every one. Otherwise a list of program hashes.
-fn with_discard_helpers<R>(hash: u64, run: impl FnOnce() -> R) -> R {
-    let setting = std::env::var("LARP_HELPER_AT_ENTRY").ok();
-    lower::with_kills_going_on(|| {
-        if helper_at_entry_reads(setting.as_deref(), hash) {
-            lower::with_helper_at_entry(run)
-        } else {
-            run()
-        }
-    })
-}
-
-fn helper_at_entry_reads(value: Option<&str>, hash: u64) -> bool {
-    let Some(value) = value.map(str::trim) else {
-        let facts = translator_facts();
-        return facts.rdna3 && !facts.wine && RDNA_DISCARD_PROGRAMS.contains(&hash);
-    };
-    let value = value.to_ascii_lowercase();
-    if KILLS_GO_ON_NONE.contains(&value.as_str()) {
-        return false;
-    }
-    if KILLS_GO_ON_ALL.contains(&value.as_str()) {
-        return true;
-    }
-    value.split(',').any(|h| {
-        let h = h.trim();
-        u64::from_str_radix(h.strip_prefix("0x").unwrap_or(h), 16).is_ok_and(|v| v == hash)
-    })
 }
 
 /// The words for every program and for none, as `LARP_KILLS_GO_ON` takes them (case aside).
@@ -985,38 +1378,12 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
     (asked, unread)
 }
 
-// Keep tests of the codegen switches local to the lowering thread.
-#[cfg(test)]
-thread_local! {
-    static TEST_FACTS: std::cell::Cell<Option<TranslatorFacts>> = const { std::cell::Cell::new(None) };
-}
-
-fn translator_facts() -> TranslatorFacts {
-    #[cfg(test)]
-    if let Some(facts) = TEST_FACTS.get() {
-        return facts;
-    }
-    key::translator_facts()
-}
-
-#[cfg(test)]
-fn with_facts<T>(facts: TranslatorFacts, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<TranslatorFacts>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            TEST_FACTS.set(self.0);
-        }
-    }
-    let _restore = Restore(TEST_FACTS.replace(Some(facts)));
-    run()
-}
-
 impl KillsGoOn {
     /// Whether the pixel program `hash` has every lane go on past its kills, where `default`
     /// is what unset says ([`kills_go_on_default`]).
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
-            KillsGoOn::ByHost => default && !translator_facts().kill_exclusions.contains(&hash),
+            KillsGoOn::ByHost => default,
             KillsGoOn::RdnaExclusions => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
@@ -1027,16 +1394,7 @@ impl KillsGoOn {
     /// What the translation cache keys: nothing when no program is taken.
     fn key(&self, default: bool) -> Option<String> {
         match self {
-            KillsGoOn::ByHost => default.then(|| {
-                let mut excluded = translator_facts().kill_exclusions.to_vec();
-                if excluded.is_empty() {
-                    return "all".to_owned();
-                }
-                excluded.sort_unstable();
-                excluded.dedup();
-                let list = excluded.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
-                format!("all-but:{list}")
-            }),
+            KillsGoOn::ByHost => default.then(|| "all".to_owned()),
             KillsGoOn::RdnaExclusions => default.then(|| "rdna-exclusions".to_owned()),
             KillsGoOn::None => None,
             KillsGoOn::All => Some("all".to_owned()),
@@ -1095,7 +1453,7 @@ pub fn kills_go_on_unread() -> &'static [String] {
 }
 
 /// `LARP_KILLS_GO_ON` as it comes out on this host, for the translation cache's key and the
-/// log: `all`, `all-but:<hashes>`, `rdna-exclusions`, a list of hashes, or nothing where it changes
+/// log: `all` (an AMD card's default included), a list of hashes, or nothing where it changes
 /// no translation ([`kills_go_on_key_of`]), so the keys of the hosts and runs it changes
 /// nothing for stay as they were.
 pub fn kills_go_on_key() -> Option<String> {
@@ -1124,32 +1482,6 @@ thread_local! {
     /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
-    static PLACEMENT_SKIP: std::cell::Cell<Option<(u64, PlacementSkip)>> = const { std::cell::Cell::new(None) };
-    static PLACEMENT_AUDIT: std::cell::RefCell<Option<Vec<Result<(), String>>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlacementSkip {
-    LoopLimit,
-    Pressure { before: usize, after: usize },
-}
-
-/// Check all placements retained during this offline translation, including retries.
-/// An empty list means no placement was kept. Preserve the enclosing scope on panic.
-pub fn audit_placement<R>(run: impl FnOnce() -> R) -> (R, Vec<Result<(), String>>) {
-    struct Restore(Option<Vec<Result<(), String>>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            PLACEMENT_AUDIT.replace(self.0.take());
-        }
-    }
-    let _restore = Restore(PLACEMENT_AUDIT.replace(Some(Vec::new())));
-    (run(), PLACEMENT_AUDIT.take().unwrap())
-}
-
-/// Take the most recent skip for the offline translator's report.
-pub fn take_placement_skip() -> Option<(u64, PlacementSkip)> {
-    PLACEMENT_SKIP.take()
 }
 
 /// Whether the last translation on this thread fell back to killed lanes leaving at the kill,
@@ -2023,25 +2355,43 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let idle_lds = by_hash::idle_lds_reads(c);
+    let mut l = lower::with_idle_lds_reads(idle_lds, || lower::lower(&parts))?;
+    let decode_samplers = |samplers: &[[u32; 4]], cmp: u64| -> Vec<StaticSampler> {
+        samplers
+            .iter()
+            .enumerate()
+            .map(|(n, &w)| {
+                let mut s = StaticSampler::from_words(w);
+                if cmp >> n & 1 != 0 {
+                    s.filter |= 0x80;
+                }
+                s
+            })
+            .collect()
+    };
+    let mut static_samplers = decode_samplers(&l.samplers, l.cmp_samplers);
+    // Unified root signatures (`LARP_UNIFIED_ROOTS`) declare every title sampler at
+    // its `TITLE_SAMPLERS` index: lower the program again with its samplers bound
+    // at those registers. Off (the default), nothing here runs.
+    if unified_roots_enabled()
+        && let Some(regs) = canonical_sampler_regs(&static_samplers)
+        && regs.iter().enumerate().any(|(n, &r)| r != n as u32)
+    {
+        // The first lowering's side state on this thread is forgotten: only the
+        // remapped one stands.
+        lower::take_needs();
+        lower::take_live_quads();
+        l = shader::with_sampler_regs(&regs, || lower::with_idle_lds_reads(idle_lds, || lower::lower(&parts)))?;
+        static_samplers = decode_samplers(&l.samplers, l.cmp_samplers);
+    }
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
         user_data: l.user_data,
-        static_samplers: l
-            .samplers
-            .iter()
-            .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
-            .collect(),
+        static_samplers,
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
@@ -2060,7 +2410,57 @@ fn emit_program(
         promoted_table_uavs: l.promoted_table_uavs,
         raw_uav_shift_base: l.raw_uav_shift_base,
         packed_shifts: l.packed_shifts,
+        direct_tables: lower::direct_tables_enabled(),
     };
+    // 12-20 N5 begin
+    // 12-20 (n5e). Only the old path binds a view by an index it works out at
+    // bind time; the native form computes that index in the shader, so the
+    // note of it is dropped (it is no reason to refuse the form).
+    let mut shader = shader;
+    if NATIVE_BIND.get() {
+        shader.root_indexed_views.clear();
+    }
+    // 12-20. Each range the program declares must fit a checked table
+    // of the right kind. A range starting inside a slot has no host index.
+    if NATIVE_BIND.get() {
+        use crate::native::ResourceType;
+        for r in native.used.iter().filter(|r| r.root == RootType::Table) {
+            let (kind, any, step) = match r.kind {
+                ResourceType::Sampler => (USER_NATIVE_SAMPLERS, USER_NATIVE_SAMPLERS_ANY, 4),
+                ResourceType::Cbv | ResourceType::Srv | ResourceType::Uav => (USER_NATIVE_VIEWS, USER_NATIVE_VIEWS_ANY, 8),
+                ResourceType::Other(_) => return Err(ShaderError::Unsupported { offset: 0, what: "unknown native table range" }),
+            };
+            // 12-20 (step 4). A table read by a computed index has no span, only its word.
+            // 12-20 (fixa). The check follows the reads, not the declarations: a range no
+            // read reaches through the native index (declared but unread, or read only as
+            // data, e.g. its base as a number) has no word for its slot and binds nothing,
+            // so it is no reason to refuse; a range that is read has its word, whose span
+            // covers every fixed read (`native_word`), and a fixed read off a whole
+            // descriptor is refused where it is made (`native_index`). Only a range whose
+            // slot has a word yet starts off a whole descriptor below every read is left.
+            let words: Vec<&UserData> = shader
+                .user_data
+                .iter()
+                .filter(|u| u.slot == r.slot && (u.root == RootType::Other(kind) || u.root == RootType::Other(any)))
+                .collect();
+            if words.is_empty() {
+                continue;
+            }
+            let computed = words.iter().any(|u| u.root == RootType::Other(any));
+            let spans = words.iter().any(|u| u.root == RootType::Other(kind) && u.dword > r.table_offset_dwords / step);
+            if !computed && !spans && !r.table_offset_dwords.is_multiple_of(step) {
+                return Err(ShaderError::Unsupported { offset: 0, what: "unmapped native table range" });
+            }
+        }
+    }
+    // 12-20. Every root buffer must come from a title descriptor, but for
+    // the window of native memory. The refusal says which rule it broke.
+    if NATIVE_BIND.get()
+        && let Some(what) = native_refusal(&shader, &native.layout)
+    {
+        return Err(ShaderError::Unsupported { offset: 0, what });
+    }
+    // 12-20 N5 end
     Ok((
         Form {
             shader,
@@ -2222,31 +2622,6 @@ mod kills_go_on_tests {
     const B: u64 = 0x43fc_2af1_f709_20f1;
 
     #[test]
-    fn by_host_exclusions_match_the_key_and_leave_explicit_choices_alone() {
-        const GLASS: u64 = 0xc5d4_ff74_b695_d1f2;
-        super::with_facts(super::TranslatorFacts {
-            kill_exclusions: &[GLASS, 7, GLASS],
-            ..Default::default()
-        }, || {
-            for value in [None, Some("bad")] {
-                let (asked, unread) = read_kills_go_on(value);
-                assert_eq!(unread.is_empty(), value.is_none());
-                assert!(!kills_go_on_takes(&asked, true, true, GLASS));
-                assert!(kills_go_on_takes(&asked, true, true, A));
-                assert_eq!(asked.key(true).as_deref(), Some("all-but:0000000000000007,c5d4ff74b695d1f2"));
-                assert_eq!(kills_go_on_key_of(false, &asked, true, true), None);
-                assert_eq!(kills_go_on_key_of(true, &asked, true, false), None);
-            }
-            for value in ["all", "c5d4ff74b695d1f2", "rdna-exclusions"] {
-                let asked = read_kills_go_on(Some(value)).0;
-                assert!(kills_go_on_takes(&asked, true, true, GLASS));
-                assert_eq!(asked.key(true).as_deref(), Some(value));
-            }
-            assert!(!KillsGoOn::None.takes(true, GLASS));
-        });
-    }
-
-    #[test]
     fn rdna_exclusions_only_change_the_five_programs_on_an_enabled_amd_host() {
         let (policy, unread) = read_kills_go_on(Some(" RDNA-exclusions "));
         assert!(unread.is_empty());
@@ -2348,25 +2723,6 @@ mod kills_go_on_tests {
         assert!(!kills_go_on_takes(&read(Some("c10e7d95d8266d2a")), true, default, B));
     }
 
-    #[test]
-    fn helper_at_entry_reads_unset_as_the_rdna_programs() {
-        let listed = super::RDNA_DISCARD_PROGRAMS[2];
-        for rdna3 in [false, true] {
-            for wine in [false, true] {
-                let facts = super::TranslatorFacts { rdna3, wine, ..Default::default() };
-                super::with_facts(facts, || {
-                    for hash in super::RDNA_DISCARD_PROGRAMS {
-                        assert_eq!(super::helper_at_entry_reads(None, hash), rdna3 && !wine);
-                    }
-                    assert!(!super::helper_at_entry_reads(None, 0x1234));
-                    assert!(!super::helper_at_entry_reads(Some("0"), listed));
-                });
-            }
-        }
-        assert!(super::helper_at_entry_reads(Some("all"), 0x1234));
-        assert!(super::helper_at_entry_reads(Some("0x0000000000001234, 59b1ba494f18c894"), 0x1234));
-    }
-
     /// `LARP_KILLS_GO_ON` is for an AMD card: on another host it takes no program, unset and
     /// `all` included, so the translations of that host are the ones it has without the form.
     #[test]
@@ -2416,6 +2772,31 @@ mod kills_go_on_tests {
 }
 
 #[cfg(test)]
+mod title_sampler_tests {
+    use super::*;
+
+    #[test]
+    fn title_samplers_round_trip_and_reject_duplicates_or_unlisted() {
+        let distinct: std::collections::HashSet<_> = TITLE_SAMPLERS.iter().collect();
+        assert_eq!(distinct.len(), TITLE_SAMPLERS.len());
+        for (i, w) in TITLE_SAMPLERS.iter().enumerate() {
+            let s = title_static_sampler(w);
+            assert_eq!(title_sampler_words(&s), *w);
+            assert_eq!(title_sampler_index(&s), Some(i as u32));
+        }
+        assert_eq!(canonical_sampler_regs(&[]), Some(Vec::new()));
+        let s4 = title_static_sampler(&TITLE_SAMPLERS[4]);
+        let s0 = title_static_sampler(&TITLE_SAMPLERS[0]);
+        assert_eq!(canonical_sampler_regs(&[s4, s0]), Some(vec![4, 0]));
+        assert_eq!(canonical_sampler_regs(&[s4, s4]), None);
+        let mut unlisted = s0;
+        unlisted.mip_lod_bias = 0.25;
+        assert_eq!(title_sampler_index(&unlisted), None);
+        assert_eq!(canonical_sampler_regs(&[s0, unlisted]), None);
+    }
+}
+
+#[cfg(test)]
 mod paired_retry_tests {
     use super::*;
 
@@ -2445,6 +2826,7 @@ mod paired_retry_tests {
             promoted_table_uavs: Vec::new(),
             raw_uav_shift_base: 0,
             packed_shifts: false,
+            direct_tables: false,
         }
     }
 
@@ -2551,5 +2933,45 @@ mod paired_retry_tests {
         }));
         let result = paired_or_refused(Ok(host_shader()), paired, 0x1234, false);
         assert!(matches!(result, Ok(shader) if shader.stage == HwStage::Cs));
+    }
+}
+
+#[cfg(test)]
+mod mesh_ls32_switch_tests {
+    use super::*;
+
+    #[test]
+    fn mesh_ls32_defaults_off_and_honors_auto_and_all() {
+        assert_eq!(parse_mesh_ls32(None), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("0")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("off")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("FALSE")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some(" no ")), MeshLs32::Off);
+        assert_eq!(parse_mesh_ls32(Some("invalid")), MeshLs32::Off);
+
+        assert_eq!(parse_mesh_ls32(Some("auto")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some(" AUTO ")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some("1")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some("on")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some("TRUE")), MeshLs32::Auto);
+        assert_eq!(parse_mesh_ls32(Some(" yes ")), MeshLs32::Auto);
+
+        assert_eq!(parse_mesh_ls32(Some("all")), MeshLs32::All);
+        assert_eq!(parse_mesh_ls32(Some(" ALL ")), MeshLs32::All);
+
+        struct Reset(Option<MeshLs32>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_MESH_LS32.set(self.0);
+            }
+        }
+        let _guard = Reset(TEST_MESH_LS32.get());
+        TEST_MESH_LS32.set(Some(MeshLs32::Off));
+        assert_eq!(mesh_ls32(), MeshLs32::Off);
+        TEST_MESH_LS32.set(Some(MeshLs32::Auto));
+        assert_eq!(mesh_ls32(), MeshLs32::Auto);
+        TEST_MESH_LS32.set(Some(MeshLs32::All));
+        assert_eq!(mesh_ls32(), MeshLs32::All);
     }
 }

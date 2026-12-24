@@ -1,0 +1,20 @@
+Third-party software in LarpSandwich Native
+
+LarpSandwich Native itself (hustler.exe, hustler_game.dll, larp-pack.exe, LarpSandwich.exe and the launcher) is licensed under the
+GNU GPL, version 3 or later (see LICENSE). It is built upon CoinTosser's Hustler, VODKA and larp, all GPL-3.0-or-later (see CREDITS.md).
+
+In the source, and compiled into the programs
+  RenoDX shader library (shaders/hdr/renodx), MIT licence, Copyright (c) Carlos Lopez (clshortfuse) and RenoDX contributors:
+      https://github.com/clshortfuse/renodx, licence text in shaders/hdr/renodx/LICENSE
+  Larp Universal Rain Fix (KetcappDev), MIT licence: https://github.com/KetcappDev/Larp-Universal-Rain-Fix
+  D3D12 Memory Allocator (crates/larp-gpu/d3d12ma), licence and notices in LICENSE.txt and NOTICES.txt there
+  libdeflate 1.27 (third-party/libdeflate-1.27), MIT licence: https://github.com/ebiggers/libdeflate
+  Opus 1.5.2 (third-party/opus-1.5.2), BSD 3-clause licence: https://opus-codec.org
+  Rust crates, as Cargo.lock lists them, each under its own licence
+
+Libraries of others that a playable folder needs. They are not in this repository, and their makers' licences apply
+  Microsoft DirectX 12 Agility SDK 1.620.2 (bin\D3D12): https://www.nuget.org/packages/Microsoft.Direct3D.D3D12
+  NVIDIA DLSS 310.9.16 (bin\dlss: Super Resolution, Ray Reconstruction, Frame Generation): https://github.com/NVIDIA/DLSS
+  Intel XeSS Frame Generation 1.3.1 and XeLL 1.3.2 (bin\xess): https://github.com/intel/xess
+
+No game files are part of this project. You must supply your own copy of the game.

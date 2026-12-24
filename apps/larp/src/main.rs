@@ -3,96 +3,17 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-mod agility;
-mod batch_contexts;
-mod census;
-mod copyback;
-mod evidence;
-mod first_person_fov;
-mod heap_events;
-mod hooks;
-mod inspect;
-mod mips;
-mod mods;
-mod occlusion;
-mod pieces;
-mod rain;
-mod record_room;
-mod hair;
-mod poolfull;
-mod run;
-mod shader;
-mod subrender;
-// Polar 0.2.2: otimizações de CPU do larp-more-better v0.6.3 (GPL-3.0), sem mudança.
-mod title_opt;
-mod light_rays;
-mod spinfix;
-mod sysdep;
-mod shader_manifest;
-mod translate;
-mod weather;
-
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
-
-/// The process's allocator: mimalloc v3 (3.3.2), whose per-thread heaps
-/// keep the translation workers and the recording threads from queueing on
-/// the system heap's locks. Only Rust's global allocator goes through
-/// mimalloc; the title's CRT `malloc`, `XMemVirtualAlloc`, D3D12 and the
-/// driver keep the system's heaps and `VirtualAlloc`.
-#[cfg(not(feature = "diagnostics"))]
-#[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
-#[cfg(feature = "diagnostics")]
-#[global_allocator]
-static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
-
-/// mimalloc commit tuning, from DarlingLucia `03ad2d8` (on the MiniXS
-/// v2.1 base): purge freed pages after 200 ms instead of v3's 1000 ms and
-/// commit page memory on demand, part of the lower commit charge of
-/// DarlingLucia's v2.1.1 low-spec preset. Enum ids of `mi_option_e` in the mimalloc v3 the
-/// `mimalloc` 0.1.52 / `libmimalloc-sys` 0.1.49 crates build (their default;
-/// no `v2` feature here), checked against `c_src/mimalloc/v3/include/mimalloc.h`:
-/// `mi_option_purge_delay` = 15, `mi_option_page_commit_on_demand` = 40.
-/// Recheck both when bumping `libmimalloc-sys` (v2 has no
-/// `page_commit_on_demand`; its option list ends at 38).
-#[cfg(windows)]
-const MI_OPTION_PURGE_DELAY: i32 = 15;
-#[cfg(windows)]
-const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
-
-#[cfg(windows)]
-unsafe extern "C" {
-    // Exported by the mimalloc library the `mimalloc` crate links (without
-    // its `extended` feature the binding is not re-exported).
-    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
-}
-
-/// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
-/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
-/// environment variable marks its option initialised and still wins.
-#[cfg(windows)]
-fn tune_allocator() {
-    // SAFETY: writes mimalloc's option table for valid v3 option ids only.
-    unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
-        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
-    }
-}
-
-/// The build's identity (`build.rs` `build_id`), kept in the executable as
-/// `POLAR-BUILD-ID:<id>;` and logged at start.
-#[used]
-static BUILD_ID: &str = concat!("POLAR-BUILD-ID:", env!("POLAR_BUILD_ID"), ";");
+use clap::{Parser, Subcommand};
+use larp::{BUILD_ID, Console, Unimplemented, census, inspect, mods, run, shader, translate};
 
 #[derive(Parser)]
 #[command(
-    name = "polar",
+    name = "hustler",
     version,
-    about = "Polar - Run an Xbox Series title natively on Windows"
+    about = "Hustler — Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -175,18 +96,6 @@ enum Command {
     /// translator and report what it cannot handle yet.
     Translate {
         paths: Vec<PathBuf>,
-        /// Measure original translations without loading replacements or a device.
-        #[arg(long, requires = "profile", conflicts_with_all = ["pipelines", "list"])]
-        digests: Option<PathBuf>,
-        #[arg(long, requires = "digests", conflicts_with_all = ["pipelines", "list"])]
-        profile: Option<String>,
-        /// Compare every retained value placement symbolically and report undecided forms.
-        #[arg(long, requires = "digests")]
-        check_placement: bool,
-        #[arg(long, hide = true, requires = "digests")]
-        promoted_only: bool,
-        #[arg(long, hide = true, requires = "digests")]
-        reverse: bool,
         /// Check emitted DXIL with dxil.dll's validator (`LARP_DXIL`,
         /// else the newest Windows SDK's).
         #[arg(long)]
@@ -202,38 +111,10 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
-    /// Generate and check all release translation profiles in isolated workers.
-    ShaderManifest {
-        paths: Vec<PathBuf>,
-        #[arg(long)]
-        out: PathBuf,
-        #[arg(long)]
-        check: bool,
-        #[arg(long)]
-        jobs: Option<usize>,
-        /// Reuse successful DXIL checks across runs in a trusted local file
-        /// (defaults to LARP_DXIL_VALIDATE_CACHE, otherwise this run only).
-        #[arg(long, value_name = "PATH", conflicts_with = "worker")]
-        validation_cache: Option<PathBuf>,
-        #[arg(long, hide = true)]
-        worker: Option<String>,
-        #[arg(long, hide = true, requires = "worker")]
-        validated_cache: Option<PathBuf>,
-    },
-    /// Verify the embedded translation manifest and optionally compare a prior set.
-    ShaderKey {
-        #[arg(long)]
-        diff: Option<PathBuf>,
-        #[arg(long, requires = "diff")]
-        require_equal: bool,
-    },
     /// Pre-warm the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`)
-    /// using the exact same host device limits and cache key as `polar run`.
+    /// using the exact same host device limits and cache key as `larp run`.
     PrepareShaders {
         paths: Vec<PathBuf>,
-        /// Match the console selected for gameplay.
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
         /// Also warm host D3D12 pipelines for each translated shader (alias for full).
         #[arg(long, conflicts_with = "prepare_mode")]
         pipelines: bool,
@@ -276,78 +157,29 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Make the game's exe into a PC program that Windows starts by itself (it begins in `hustler_game.dll` beside it). It is
+    /// game data: for the user's own disk only.
+    PcProgram {
+        /// The game's exe as dumped.
+        exe: PathBuf,
+        /// The program to write.
+        out: PathBuf,
+    },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
-    /// Configure the NVIDIA shader heap for Polar.
-    /// Returns 0 on success, 1 on failure, 2 if administrator rights are
-    /// required, or 3 if no NVIDIA driver settings are available.
+    /// Put NVIDIA's shader heap setting into this program's driver profile
+    /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
+    /// administrator rights, 3 nothing to do here.
     // VILauncher reports the hyphenated spelling (#668).
     #[command(visible_alias = "nv-profile")]
     Nvprofile,
 }
 
-impl Command {
-    /// Whether this starts the title: only `run` with `--execute` does.
-    fn starts_title(&self) -> bool {
-        matches!(self, Command::Run { execute: true, .. })
-    }
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Unimplemented {
-    Trap,
-    Zero,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Console {
-    SeriesX,
-    SeriesS,
-}
-
 fn main() -> Result<()> {
-    // Polar (só na versão de coleta do PGO): grava a medição a cada 2 min, para não perdê-la se o jogo cair.
-    #[cfg(polar_pgo_gen)]
-    {
-        unsafe extern "C" {
-            fn __llvm_profile_write_file() -> i32;
-            fn __llvm_profile_set_filename(name: *const std::ffi::c_char);
-        }
-        // O runtime do LLVM não cria a pasta: sem ela, a medição inteira se perde calada.
-        if let Err(e) = std::fs::create_dir_all("C:/PolarBuild/pgo-data") {
-            eprintln!("medição do PGO: a pasta C:/PolarBuild/pgo-data não pôde ser criada: {e}");
-        }
-        // Sem %m: o nome padrão (default_%m) soma o arquivo a cada gravação e a medição estoura.
-        // SAFETY: texto terminado em zero e estático, como o runtime pede.
-        unsafe { __llvm_profile_set_filename(c"C:/PolarBuild/pgo-data/polar-%p.profraw".as_ptr()) };
-        std::thread::spawn(|| {
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(120));
-                // SAFETY: rotina do runtime de perfil do LLVM, ligada por -C profile-generate.
-                unsafe { __llvm_profile_write_file() };
-            }
-        });
-    }
     #[cfg(windows)]
-    tune_allocator();
-    let cli = Cli::try_parse();
-    // The title's 32-bit graphics heap needs 185 MB in one piece below 4 GB.
-    // Keep its place before the log's thread, the mods, the title's images
-    // and the drivers can take it. Nothing but a run of the title needs it.
-    let low_memory = cli
-        .as_ref()
-        .is_ok_and(|cli| cli.command.starts_title())
-        .then(larp_hle::modules::xmem::reserve_low4g_cushion);
-    larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
+    larp::tune_allocator();
     larp_core::logging::init();
-    struct LogFlushGuard;
-    impl Drop for LogFlushGuard {
-        fn drop(&mut self) {
-            larp_core::logging::flush();
-        }
-    }
-    let _log_flush = LogFlushGuard;
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
@@ -363,22 +195,12 @@ fn main() -> Result<()> {
         target_feature = "sse4.2",
         target_feature = "cmpxchg16b",
     ))]
-    std::hint::black_box("POLAR-CPU:x86-64-v3;");
+    std::hint::black_box("HUSTLER-CPU:x86-64-v3;");
     // Logs the whole marker so link-time optimisation cannot drop its text.
-    tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
-        build = std::hint::black_box(BUILD_ID),
-        "polar build"
-    );
-    if let Some(low_memory) = low_memory {
-        low_memory.log("at the start");
-    }
+    tracing::info!(build = std::hint::black_box(BUILD_ID), "hustler build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = cli.unwrap_or_else(|error| {
-        larp_core::logging::flush();
-        error.exit()
-    });
+    let cli = Cli::parse();
     match cli.command {
         #[cfg(feature = "replay")]
         Command::ReplayTables { capture, out, iterations, workers } => {
@@ -408,29 +230,11 @@ fn main() -> Result<()> {
         } => shader::run(paths, verbose || disasm, disasm),
         Command::Translate {
             paths,
-            digests,
-            profile,
-            check_placement,
-            promoted_only,
-            reverse,
             validate,
             pipelines,
             list,
             jobs,
         } => {
-            if let (Some(out), Some(profile)) = (digests, profile) {
-                let options = translate::digests::CollectOptions {
-                    validated_cache: None,
-                    validate,
-                    jobs: jobs.unwrap_or_else(|| {
-                        std::thread::available_parallelism().map_or(4, usize::from)
-                    }),
-                    check_placement,
-                    promoted_only,
-                    reverse,
-                };
-                return translate::digests::run(paths, &out, &profile, options);
-            }
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
             if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
@@ -441,29 +245,8 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::ShaderManifest { paths, out, check, jobs, validation_cache, worker, validated_cache } => {
-            if let Some(profile) = worker {
-                anyhow::ensure!(check, "worker requires --check");
-                return shader_manifest::check_profile(
-                    &paths,
-                    &profile,
-                    jobs.unwrap_or(2),
-                    &out,
-                    validated_cache.as_deref(),
-                )
-                .map(|_| ());
-            }
-            let validation_cache = validation_cache.or_else(|| {
-                std::env::var_os("LARP_DXIL_VALIDATE_CACHE")
-                    .filter(|path| !path.is_empty())
-                    .map(PathBuf::from)
-            });
-            shader_manifest::run(paths, out, check, jobs, validation_cache)
-        }
-        Command::ShaderKey { diff, require_equal } => shader_manifest::key(diff, require_equal),
         Command::PrepareShaders {
             paths,
-            console,
             pipelines,
             prepare_mode,
             jobs,
@@ -472,9 +255,6 @@ fn main() -> Result<()> {
             // Include the faulting module in the launcher's current-run diagnostics.
             larp_loader::report_unhandled_crashes();
             let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
-            if matches!(console, Console::SeriesS) {
-                larp_gpu::console::set(larp_gpu::console::Console::SeriesS);
-            }
             translate::prepare_shaders(paths, mode, jobs)
         }
         Command::Run {
@@ -489,18 +269,15 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
-                run::remember_window(&exe);
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }
-            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+            let options = run::Options { unimplemented, strict, execute, console, stream_budget, card_budget, title_args };
+            run::run(&exe, &options)
         }
+        Command::PcProgram { exe, out } => run::make_program(&exe, &out),
         Command::Config => show_config(),
-        Command::Nvprofile => {
-            let status = larp_hle::nvprofile::command();
-            larp_core::logging::flush();
-            std::process::exit(status)
-        }
+        Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
     }
 }
 
@@ -522,111 +299,43 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
-/// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
-pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    if !paths.is_empty() {
-        return Ok(paths);
-    }
-    let game = larp_core::Config::load()?.game_dir;
-    anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
-    Ok(game.into_iter().collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
 
     #[test]
-    fn digest_flags_are_paired() {
-        for args in [
-            vec!["polar", "translate", "--profile", "amd"],
-            vec!["polar", "translate", "--promoted-only"],
-            vec!["polar", "translate", "--reverse"],
-            vec!["polar", "translate", "--digests", "out"],
-            vec!["polar", "translate", "--digests", "out", "--profile", "amd", "--list"],
-            vec!["polar", "translate", "--digests", "out", "--profile", "amd", "--pipelines"],
-            vec!["polar", "shader-key", "--require-equal"],
-        ] {
-            assert!(Cli::try_parse_from(args).is_err());
-        }
-        let args = ["polar", "translate", "--digests", "out", "--profile", "amd"];
-        assert!(matches!(Cli::try_parse_from(args).unwrap().command, Command::Translate {
-            promoted_only: false, reverse: false, ..
-        }));
-        assert!(Cli::try_parse_from(["polar", "translate", "--check-placement"]).is_err());
-        let audit = Cli::try_parse_from(args.into_iter().chain(["--check-placement"])).unwrap();
-        assert!(matches!(audit.command, Command::Translate { check_placement: true, .. }));
-        let child = Cli::try_parse_from(args.into_iter().chain(["--promoted-only", "--reverse"])).unwrap();
-        assert!(matches!(child.command, Command::Translate {
-            promoted_only: true, reverse: true, validate: false, ..
-        }));
-    }
-
-    #[test]
-    fn only_a_run_of_the_title_reserves_low_memory() {
-        let starts = |args: &[&str]| {
-            Cli::try_parse_from([&["vodka"], args].concat()).is_ok_and(|cli| cli.command.starts_title())
+    fn legacy_flags_and_mode_selection_are_unambiguous() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["hustler", "prepare-shaders"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
         };
-        // As the launcher starts it, and as the title starts itself again.
-        assert!(starts(&["run", "game.exe", "--execute"]));
-        assert!(starts(&["run", "game.exe", "--execute", "--console", "series-s", "--", "-again"]));
-        for other in [
-            &["run", "game.exe"][..],
-            &["run", "game.exe", "--", "--execute"],
-            &["prepare-shaders", "folder", "--pipelines"],
-            &["translate", "folder"],
-            &["shader-key"],
-            &["inspect", "game.exe"],
-            &["config"],
-            &["nvprofile"],
-            &["--version"],
-            &["--help"],
-            &["run", "--execute"],
-            &[],
-        ] {
-            assert!(!starts(other), "{other:?}");
+        assert!(parse(&[]).is_ok());
+        assert!(parse(&["--pipelines"]).is_ok());
+        for mode in ["fast", "balanced", "full"] {
+            assert!(parse(&["--prepare-mode", mode, "--jobs", "8"]).is_ok());
         }
-    }
-
-    #[test]
-    fn low_memory_is_reserved_before_anything_is_loaded_or_started() {
-        let source = include_str!("main.rs");
-        let body = &source[source.find("fn main() -> Result<()> {").unwrap()..];
-        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}"));
-        let reserved = at("xmem::reserve_low4g_cushion");
-        for later in ["logging::init()", "wait_for_profiler()", "start_ultrawide(", "load_mods()", "run::run("] {
-            assert!(reserved < at(later), "{later}");
-        }
-        // The second try, before the device and its drivers.
-        let run = include_str!("run.rs");
-        let again = run.find("reserve_low4g_cushion().log(\"before device creation\")").unwrap();
-        assert!(again < run.find("require_gameplay_device()").unwrap());
-    }
-
-    #[test]
-    fn legacy_translate_dispatch_is_unchanged() {
-        let cli = Cli::try_parse_from(["polar", "translate", "--list", "--pipelines"]).unwrap();
-        assert!(matches!(cli.command, Command::Translate {
-            digests: None, profile: None, list: true, pipelines: true, ..
-        }));
+        assert!(parse(&["--prepare-mode", "unknown"]).is_err());
+        assert!(parse(&["--prepare-mode", "fast", "--pipelines"]).is_err());
     }
 
     #[test]
     fn nvprofile_answers_to_nv_profile_too() {
         for name in ["nvprofile", "nv-profile"] {
-            let cli = Cli::try_parse_from(["polar", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let cli = Cli::try_parse_from(["hustler", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(matches!(cli.command, Command::Nvprofile), "{name}");
-            let help = Cli::try_parse_from(["polar", name, "--help"]).err().expect("subcommand help");
+            let help = Cli::try_parse_from(["hustler", name, "--help"]).err().expect("subcommand help");
             assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
-            assert!(help.to_string().contains("Polar"), "{help}");
         }
-        assert!(Cli::try_parse_from(["polar", "nv_profile"]).is_err());
+        assert!(Cli::try_parse_from(["hustler", "nv_profile"]).is_err());
     }
 
     #[test]
     fn nvprofile_alias_is_visible_in_help() {
-        let help = Cli::try_parse_from(["polar", "--help"]).err().expect("top-level help");
+        let help = Cli::try_parse_from(["hustler", "--help"]).err().expect("top-level help");
         assert_eq!(help.kind(), ErrorKind::DisplayHelp);
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");

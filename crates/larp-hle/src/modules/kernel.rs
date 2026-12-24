@@ -248,7 +248,6 @@ pub extern "C" fn exit(code: i32) -> ! {
     super::lifecycle::drain_saves();
     super::gameinput::shutdown();
     larp_gpu::pipeline::save_pipeline_cache();
-    larp_gpu::dlss::nr::clean_exit(code as u32);
     host::exit(code)
 }
 
@@ -353,8 +352,6 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::lifecycle::drain_saves();
         super::gameinput::shutdown();
-        larp_gpu::dlss::nr::clean_exit(code);
-        larp_core::logging::shutdown();
     }
     host::terminate_process(process, code)
 }
@@ -538,7 +535,7 @@ fn write_locale_wide(locale: &str, out: *mut u16, cap: i32) -> i32 {
 }
 
 /// `int GetUserDefaultLocaleName(LPWSTR lpLocaleName, int cchLocaleName)`:
-/// The game calls this at startup (followed by `LocaleNameToLCID`) to choose its
+/// GTA VI calls this at startup (followed by `LocaleNameToLCID`) to choose its
 /// in-game text/subtitle language. Overrides with `LARP_GAME_LANGUAGE` when set.
 pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, cap: i32) -> i32 {
     if let Some(locale) = game_language_override() {

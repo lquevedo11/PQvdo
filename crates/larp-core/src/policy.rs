@@ -19,7 +19,7 @@ fn compiled_workspace_root() -> PathBuf {
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
-        "refusing to use {path} for game-derived data: it is inside the Polar source tree \
+        "refusing to use {path} for game-derived data: it is inside the larp source tree \
          ({root}). Keep game files, caches and outputs outside the repository"
     )]
     InsideRepo { path: PathBuf, root: PathBuf },
@@ -63,6 +63,15 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
 /// Canonicalizes the longest existing prefix of `path` and re-appends the
 /// rest, so that paths which do not exist yet can still be compared.
 fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
+    resolve_by(path, &|existing| std::fs::canonicalize(existing))
+}
+
+fn resolve_by(path: &Path, canonical: &dyn Fn(&Path) -> std::io::Result<PathBuf>) -> Result<PathBuf, PolicyError> {
+    // Windows cannot say it for a drive its mount manager does not know, a RAM disk for example. What is there is taken as it is then.
+    let canonicalize = |existing: &Path| match canonical(existing) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound && existing.exists() => std::path::absolute(existing),
+        done => done,
+    };
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -77,7 +86,7 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
     let mut existing = absolute.as_path();
     let mut rest = Vec::new();
     loop {
-        match std::fs::canonicalize(existing) {
+        match canonicalize(existing) {
             Ok(mut out) => {
                 // A parent step can bring us back to an existing directory.
                 // Follow links there before checking the resulting ancestors.
@@ -89,7 +98,7 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
                     } else {
                         out.push(component);
                         if recheck {
-                            match out.canonicalize() {
+                            match canonicalize(&out) {
                                 Ok(canon) => out = canon,
                                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                                     recheck = false
@@ -121,7 +130,7 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PolicyError, ROOT_MARKER, ensure_outside_repo};
+    use super::{PolicyError, ROOT_MARKER, ensure_outside_repo, resolve_by};
     use crate::Scratch;
     use std::path::Path;
 
@@ -148,6 +157,19 @@ mod tests {
         let scratch = Scratch::new("outside");
         ensure_outside_repo(&scratch.0).unwrap();
         ensure_outside_repo(&scratch.0.join("not").join("there").join("yet")).unwrap();
+    }
+
+    #[test]
+    fn a_drive_windows_cannot_name_is_as_good_as_any() {
+        const INCORRECT_FUNCTION: i32 = 1;
+        let scratch = Scratch::new("drive");
+        let fails = |_: &Path| Err(std::io::Error::from_raw_os_error(INCORRECT_FUNCTION));
+        for path in [scratch.0.clone(), scratch.0.join("not").join("there").join("yet")] {
+            assert_eq!(resolve_by(&path, &fails).unwrap(), path);
+        }
+        // One that is not there at all is said so.
+        let gone = |_: &Path| Err(std::io::ErrorKind::NotFound.into());
+        assert!(matches!(resolve_by(&scratch.0, &gone), Err(PolicyError::Io { .. })));
     }
 
     #[test]

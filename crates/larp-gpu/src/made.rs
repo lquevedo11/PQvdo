@@ -31,6 +31,13 @@ pub(crate) fn at(what: &'static str, bytes: u64) {
     entry.1 += bytes;
 }
 
+/// `LARP_MADE=1`: the line is said in a release build too, which leaves every
+/// debug line out.
+fn asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MADE").is_some_and(|v| v == "1"))
+}
+
 /// Says what was made since the last line, per frame, most made first.
 pub(crate) fn log(frames: f64) {
     let made = MADE.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -38,6 +45,9 @@ pub(crate) fn log(frames: f64) {
     sites.sort_by_key(|&(_, (n, _))| std::cmp::Reverse(n));
     let all: u64 = sites.iter().map(|s| s.1.0).sum();
     let bytes: u64 = sites.iter().map(|s| s.1.1).sum();
+    if !asked() && !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     let short = |l: &Location| {
         let file = l.file().rsplit(['/', '\\']).next().unwrap_or("?").to_owned();
         format!("{file}:{}", l.line())
@@ -51,17 +61,19 @@ pub(crate) fn log(frames: f64) {
         .collect();
     let [placed, given, lost, heaps, released] = crate::heaps::counts();
     let [paged, refused, views_waited, queue_waits] = crate::residency::async_counts();
-    let [cpu_wait_us, gate_us, gate_busy, peak_pending] = crate::residency::timing_counts();
-    tracing::debug!(
+    let line = format!(
         "host objects made a frame: {:.1} ({:.2} MB) at {} places: {}; buffers placed in heaps of ours since the start: \
          {placed} ({given} given back, {lost} whose piece is lost), in {heaps} heaps ({released} released since the start); \
          textures made resident by the paging queue: {paged} ({refused} refused, {views_waited} views waited, \
-         {queue_waits} queue waits; residency run totals: CPU fence waits {cpu_wait_us} us, \
-         gate {gate_us} us including CPU fallback, {gate_busy} nonzero pending observations, \
-         peak {peak_pending} tracked entries)",
+         {queue_waits} queue waits)",
         all as f64 / frames,
         bytes as f64 / frames / 1e6,
         sites.len(),
         said.join(", ")
     );
+    if asked() {
+        tracing::info!("{line}");
+    } else {
+        tracing::debug!("{line}");
+    }
 }

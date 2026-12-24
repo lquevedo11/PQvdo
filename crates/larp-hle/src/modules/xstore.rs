@@ -147,11 +147,13 @@ extern "system" fn license_for_package_async(
 /// (`LARP_OWNED`: ids separated by commas, as the store names them, such as
 /// `9PN4LLBR8RCH`, the Ultimate Edition Upgrade). Not set: none, as before.
 /// Only durables named here get a valid licence; nothing is granted by
-/// pattern or to every id asked.
+/// pattern or to every id asked. `LARP_XSTORE_LOCAL_DURABLE_IDS` (the same
+/// list, our play builds' name for it) is read when `LARP_OWNED` is unset.
 fn owned_ids() -> &'static [String] {
     static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     OWNED.get_or_init(|| {
         let ids: Vec<String> = std::env::var("LARP_OWNED")
+            .or_else(|_| std::env::var("LARP_XSTORE_LOCAL_DURABLE_IDS"))
             .unwrap_or_default()
             .split(',')
             .map(|s| s.trim().to_ascii_uppercase())

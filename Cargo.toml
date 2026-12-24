@@ -1,6 +1,29 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*"]
+# The game on a PC: `apps/game` is the library its program begins in, `crates/hustler-*` are ours, `crates/larp-*` the neutral parts below them.
+members = [
+    "apps/game",
+    "crates/hustler-*",
+    "crates/larp-core",
+    "crates/larp-deflate",
+    "crates/larp-formats",
+    "crates/larp-game",
+    "crates/larp-loader",
+    "crates/larp-opus",
+    "crates/larp-pe",
+    "crates/larp-tracy",
+    # Only for `tools/pack`, which makes render.pack from the player's own game.
+    "crates/larp-gpu",
+    "crates/larp-pipeline",
+    "crates/larp-shader",
+    "tools/pack",
+]
+# What ran this game before by standing in for a console. Nothing of it is compiled any more.
+exclude = [
+    "apps/larp",
+    "crates/larp-hle",
+    "crates/larp-ultrawide",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,23 +34,24 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
+hustler-input = { path = "crates/hustler-input" }
+hustler-pc = { path = "crates/hustler-pc" }
+hustler-sound = { path = "crates/hustler-sound" }
 larp-core = { path = "crates/larp-core" }
 larp-pe = { path = "crates/larp-pe" }
 larp-loader = { path = "crates/larp-loader" }
-larp-hle = { path = "crates/larp-hle" }
-larp-gpu = { path = "crates/larp-gpu" }
-larp-shader = { path = "crates/larp-shader" }
 larp-formats = { path = "crates/larp-formats" }
-larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
+larp-gpu = { path = "crates/larp-gpu" }
+larp-pipeline = { path = "crates/larp-pipeline" }
+larp-shader = { path = "crates/larp-shader" }
 larp-tracy = { path = "crates/larp-tracy" }
-larp-ultrawide = { path = "crates/larp-ultrawide" }
 larp-deflate = { path = "crates/larp-deflate" }
+# BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
+fast-bcpack = "=0.2.0"
 larp-opus = { path = "crates/larp-opus" }
 
 # External crates
-# BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
-fast-bcpack = "=0.2.0"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -72,10 +96,10 @@ undocumented_unsafe_blocks = "allow"
 opt-level = 2
 
 [profile.release]
+codegen-units = 1
 debug = "line-tables-only"
 # Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path).
 lto = "fat"
-codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),

@@ -1,172 +1,213 @@
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use larp_game::manifest::find_title_manifest;
-use larp_hle::runtime::Title;
 
 use crate::{Console, Unimplemented};
 
 #[path = "gi_ultra.rs"]
-pub(crate) mod gi_ultra;
-mod legacy;
+mod gi_ultra;
 
-fn preserve_zero_title_data(data_root: &Path, title_id: u32) {
-    if let Err(error) = legacy::preserve(data_root, title_id) {
-        tracing::warn!("could not recover data from 00000000 to {title_id:08X}: {error:#}");
-    }
+/// What a start is asked for (the command line's `run`).
+pub struct Options {
+    pub unimplemented: Unimplemented,
+    pub strict: bool,
+    pub execute: bool,
+    pub console: Console,
+    pub stream_budget: Option<u64>,
+    pub card_budget: Option<u64>,
+    pub title_args: Vec<String>,
 }
 
-/// Offline preparation has no loaded image. Only ask it to identify the
-/// executable when the manifest cannot tell us which settings to read.
-pub(crate) fn load_title(
-    dir: &Path,
-    identify: impl FnOnce() -> Option<&'static larp_game::KnownBuild>,
-) -> Title {
-    let manifest = find_title_manifest(dir)
-        .and_then(|path| match fs::read_to_string(&path) {
-            Ok(text) => {
-                if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    println!("manifest        {name} (fallback)");
-                }
-                Some(text)
-            }
-            Err(error) => {
-                tracing::warn!(?path, %error, "could not read title manifest");
-                None
-            }
-        })
-        .unwrap_or_default();
-    let mut title = Title::from_manifest(&manifest);
-    if title.id == 0
-        && let Some(build) = identify().filter(|build| build.title_id != 0)
-    {
-        title.id = build.title_id;
-        tracing::warn!(
-            "manifest missing or has no TitleId; using known build title {:08X}",
-            title.id
-        );
-    }
-    title
+/// The game's program in this process, before anything of it has run.
+struct Program {
+    cfg: larp_core::Config,
+    /// The file it was dumped to.
+    exe: PathBuf,
+    image: larp_loader::LoadedImage,
+    /// The original file's.
+    hash: blake3::Hash,
 }
 
-/// `game-window.json` of the title in `dir`, if its manifest tells the id.
-/// Makes no folder.
-fn window_file(data_dir: &Path, dir: &Path) -> Option<std::path::PathBuf> {
-    let title = Title::from_manifest(&fs::read_to_string(find_title_manifest(dir)?).ok()?);
-    let storage = data_dir.join(format!("{:08X}", title.id)).join("storage");
-    (title.id != 0).then(|| Title { storage, ..title }.window_file())
+/// Ready to begin: what it needs is bound and every hook placed.
+struct Ready {
+    image: larp_loader::LoadedImage,
+    dlls: Vec<(String, larp_loader::LoadedImage)>,
+    /// What our set-up asked of the system for as long as the game runs.
+    held: (SleepInhibitGuard, PadReleaseGuard),
 }
 
-/// Reads where the game window was last before [`run`] does: Ultrawide takes
-/// its size from that display and starts first. Without a title id here, [`run`]
-/// still reads it for the window itself.
-pub fn remember_window(exe: &Path) {
-    // The old process writes the file until it is gone.
-    larp_hle::modules::lifecycle::wait_for_previous();
-    let dir = exe.parent().unwrap_or(Path::new("."));
-    if let Ok(cfg) = larp_core::Config::load()
-        && let Some(file) = window_file(&cfg.data_dir, dir)
-    {
-        larp_gpu::windowplace::remember_in(file);
-    }
-}
-
-#[cfg(feature = "pgo-flush")]
-fn start_pgo_flusher() {
-    unsafe extern "C" {
-        fn __llvm_profile_write_file() -> i32;
-    }
-    let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            // SAFETY: libclang_rt.profile is linked when built with -Cprofile-generate.
-            let rc = unsafe { __llvm_profile_write_file() };
-            tracing::info!(rc, "pgo: flushed llvm profile data");
+// Issue #121 / #96: prevent Windows display sleep and screensavers while playing
+// (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
+struct SleepInhibitGuard;
+impl Drop for SleepInhibitGuard {
+    fn drop(&mut self) {
+        unsafe extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
         }
-    });
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        // SAFETY: resets this thread's execution-state request on exit.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
 }
 
-pub fn run(
-    exe: &Path,
-    unimplemented: Unimplemented,
-    strict: bool,
-    execute: bool,
-    console: Console,
-    stream_budget: Option<u64>,
-    card_budget: Option<u64>,
-    title_args: &[String],
-) -> Result<()> {
-    #[cfg(feature = "pgo-flush")]
-    start_pgo_flusher();
-    use std::sync::Arc;
-    use larp_hle::{HleResolver, HostPolicy};
-    use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+struct PadReleaseGuard;
+impl Drop for PadReleaseGuard {
+    fn drop(&mut self) {
+        larp_hle::modules::gameinput::shutdown();
+    }
+}
 
+/// The game run by our own program: a copy of its exe is mapped like a library and begun on a thread of its own.
+pub fn run(exe: &Path, options: &Options) -> Result<()> {
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = larp_loader::prepare(&original)?;
-    let hash = prepared.original_hash.to_hex();
-    let known = larp_game::identify(&hash);
-    match known {
-        Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
-    }
-
-    // Patch only the loader's private copy. The original hash selects the
-    // supported image, and both ends of the table must be file-backed.
-    if hash.as_str() == gi_ultra::BUILD {
-        let start = prepared.info.rva_to_file_offset(gi_ultra::TABLE);
-        let end = prepared.info.rva_to_file_offset(gi_ultra::TABLE + gi_ultra::SIZE as u32 - 1);
-        let table = start.zip(end).and_then(|(lo, hi)| prepared.bytes.get_mut(lo as usize..=hi as usize));
-        if table.is_some_and(gi_ultra::repair) {
-            tracing::info!("reflections: restored finite Ultra GI ranges in the prepared image");
-        } else {
-            tracing::warn!("reflections: unrecognized GI table, leaving ranges unchanged");
-        }
-    }
-    let images = cfg.cache_subdir("images")?;
-    let shaders = cfg.cache_subdir("shaders")?;
-    larp_hle::modules::d3d12x::use_shader_cache(shaders.clone());
-    crate::translate::install_startup_journal(shaders, crate::BUILD_ID);
-    // Our replacement shaders, before the title starts.
-    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-    // DirectStorage's decoded results, beside the translations.
-    larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
-    let image = larp_loader::load(&prepared, &images)?;
-    // The title's watchdog is fed while a draw or dispatch waits for its
-    // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
-    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
-        larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
-    }
+    let hash = prepared.original_hash;
+    repair_gi(&hash.to_hex(), &prepared.info, &mut prepared.bytes);
+    let image = larp_loader::load(&prepared, &cfg.cache_subdir("images")?)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
     // physical memory: one run's memory map).
     drop(prepared);
     drop(original);
+    let Some(ready) = set_up(Program { cfg, exe: exe.to_owned(), image, hash }, options)? else { return Ok(()) };
+    let Ready { image, dlls, held } = ready;
+    // SAFETY: imports are bound; from here on we run title code.
+    let main = unsafe { std::sync::Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    let code = main
+        .join()
+        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    // A direct entry-point return bypasses the CRT exit hook. Drain before
+    // the loader's atexit handler ends the other threads.
+    larp_hle::modules::lifecycle::drain_saves();
+    println!("title exited with {code}");
+    drop(held);
+    Ok(())
+}
+
+/// The start of the game's own PC program (`hustler_pc::system::program`), on the thread Windows began it with: returns where it goes on, at
+/// the game's own beginning.
+pub fn begin() -> Result<usize> {
+    larp_hle::modules::lifecycle::wait_for_previous();
+    hustler_pc::system::after_the_one_before();
+    let own = hustler_pc::system::program::own().context("this program is not one `hustler pc-program` made")?;
+    let cfg = larp_core::Config::load()?;
+    // The game's folder: the one named, else the program's own.
+    let beside = || std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let folder = cfg.game_dir.clone().or_else(beside).context("no game folder")?;
+    let exe = folder.join("game_scarlett_master.exe");
+    crate::mods::start_ultrawide(Some(&folder));
+    crate::mods::load_mods();
+    let image = larp_loader::own_program(own.info, exe.clone())?;
+    // The command line is the game's own. (A game that starts itself anew puts its arguments behind `--`.)
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    let title_args = all.rsplit(|a| a == "--").next().unwrap_or_default().to_vec();
+    let options = Options {
+        unimplemented: Unimplemented::Trap,
+        strict: false,
+        execute: true,
+        console: Console::SeriesX,
+        stream_budget: None,
+        card_budget: None,
+        title_args,
+    };
+    let program = Program { cfg, exe, image, hash: blake3::Hash::from_bytes(own.hash) };
+    let ready = set_up(program, &options)?.context("nothing to run")?;
+    // (They last as long as the process: the game ends it.)
+    std::mem::forget(ready.held);
+    // SAFETY: everything is bound; this is the thread the game's own beginning runs on.
+    unsafe { ready.image.enter(&ready.dlls, larp_hle::modules::placement::title_thread) }
+}
+
+/// Writes the game's PC program (`hustler_pc::system::program`), unless it is there already.
+pub fn make_program(exe: &Path, out: &Path) -> Result<()> {
+    larp_core::ensure_outside_repo(out)?;
+    let mut bytes = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let hash = blake3::hash(&bytes);
+    repair_gi(&hash.to_hex(), &larp_pe::ImageInfo::parse(&bytes)?, &mut bytes);
+    use hustler_pc::system::program;
+    let made = program::make(&bytes, *hash.as_bytes(), &program::windows_has).map_err(anyhow::Error::msg)?;
+    println!("asks Windows for {} functions, us for {}", made.from_windows, made.from_us);
+    if std::fs::read(out).is_ok_and(|there| there == made.bytes) {
+        println!("{} is up to date", out.display());
+        return Ok(());
+    }
+    let new = out.with_extension("new");
+    std::fs::write(&new, &made.bytes).with_context(|| format!("writing {}", new.display()))?;
+    std::fs::rename(&new, out).with_context(|| format!("renaming to {}", out.display()))?;
+    println!("wrote {} ({} bytes)", out.display(), made.bytes.len());
+    Ok(())
+}
+
+/// Patch only a private copy of the file. The original hash selects the
+/// supported image, and both ends of the table must be file-backed.
+fn repair_gi(hash: &str, info: &larp_pe::ImageInfo, bytes: &mut [u8]) {
+    if hash != gi_ultra::BUILD {
+        return;
+    }
+    let start = info.rva_to_file_offset(gi_ultra::TABLE);
+    let end = info.rva_to_file_offset(gi_ultra::TABLE + gi_ultra::SIZE as u32 - 1);
+    let table = start.zip(end).and_then(|(lo, hi)| bytes.get_mut(lo as usize..=hi as usize));
+    if table.is_some_and(gi_ultra::repair) {
+        tracing::info!("reflections: restored finite Ultra GI ranges in the prepared image");
+    } else {
+        tracing::warn!("reflections: unrecognized GI table, leaving ranges unchanged");
+    }
+}
+
+/// Everything between the game's program being in this process and its beginning; `None` when it is not to be run.
+fn set_up(program: Program, options: &Options) -> Result<Option<Ready>> {
+    use larp_hle::{HleResolver, HostPolicy};
+    use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+
+    let Program { cfg, exe, image, hash: original_hash } = program;
+    let exe = exe.as_path();
+    let Options { stream_budget, card_budget, .. } = *options;
+    let hash = original_hash.to_hex();
+    match larp_game::identify(&hash) {
+        Some(build) => println!("build          {} ({hash})", build.label),
+        None => println!("build          unknown ({hash})"),
+    }
+    let images = cfg.cache_subdir("images")?;
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // Our replacement shaders, before the title starts.
+    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    // With `LARP_PC_SYSTEM=1` (docs/PC_SYSTEM.md) the game's memory and its files are not this layer's.
+    let own_system = hustler_pc::system::wanted();
+    // The textures kept as they are once unpacked, beside the translations.
+    let unpacked = cfg.cache_subdir("dstorage")?;
+    if !own_system {
+        larp_hle::modules::dstorage::use_cache(unpacked.clone());
+    }
+    // The title's watchdog is fed while a draw or dispatch waits for its
+    // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
+    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
+        larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
+    }
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
-    larp_hle::modules::kernel::set_title_args(exe, title_args);
+    larp_hle::modules::kernel::set_title_args(exe, &options.title_args);
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
         image.info().image_base
     );
-    let resolver = HleResolver::new(if strict {
+    let resolver = HleResolver::new(if options.strict {
         HostPolicy::none()
     } else {
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let title = load_title(title_dir, || known);
-    if title.id != 0 {
-        preserve_zero_title_data(&cfg.data_dir, title.id);
-    }
+    // A missing manifest leaves id 0 and no storage quota.
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",
@@ -179,7 +220,7 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
-    larp_hle::console::set(match console {
+    larp_hle::console::set(match options.console {
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
@@ -191,7 +232,7 @@ pub fn run(
         larp_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
 
-    let policy = match unimplemented {
+    let policy = match options.unimplemented {
         Unimplemented::Trap => UnimplementedPolicy::Trap,
         Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
     };
@@ -216,31 +257,16 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
-    if !execute {
+    if !options.execute {
         println!("not executing (pass --execute to start the title)");
-        return Ok(());
+        return Ok(None);
     }
-    larp_gpu::dlss::nr::begin_run(temp.with_file_name("nr-session.lock"), crate::BUILD_ID);
-    // Host device creation (including upscaler setup) can map driver caches
-    // before the title has a chance to reserve its 32-bit graphics heap.
-    // `main` reserved its place first of all: this is the second try.
-    larp_hle::modules::xmem::reserve_low4g_cushion().log("before device creation");
-    // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
-    // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
-    struct SleepInhibitGuard;
-    impl Drop for SleepInhibitGuard {
-        fn drop(&mut self) {
-            unsafe extern "system" {
-                fn SetThreadExecutionState(es_flags: u32) -> u32;
-            }
-            const ES_CONTINUOUS: u32 = 0x8000_0000;
-            // SAFETY: resets this thread's execution-state request on exit.
-            unsafe {
-                SetThreadExecutionState(ES_CONTINUOUS);
-            }
-        }
+    if !own_system {
+        // Host device creation (including upscaler setup) can map driver caches
+        // before the title has a chance to reserve its 32-bit graphics heap.
+        larp_hle::modules::xmem::reserve_low4g_cushion();
     }
-    let _sleep_guard = {
+    let sleep_guard = {
         unsafe extern "system" {
             fn SetThreadExecutionState(es_flags: u32) -> u32;
         }
@@ -255,20 +281,30 @@ pub fn run(
     };
     // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
     //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
-    //   Auto follows real input, using connected pads until the first activity.
-    {
+    //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
+    // (With the system ours they are `hustler_input`'s, and so are the pads, the keyboard and the mouse below.)
+    if !own_system {
         use larp_game::prompts::Style;
         use larp_hle::modules::gameinput::mnk::{self, PromptMode};
+        let env_style = std::env::var("LARP_PROMPTS")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
         enum SelectedPrompts {
             Auto,
             Fixed(Style),
             Off,
         }
-        let selected = match PromptMode::from_env().unwrap_or_else(mnk::prompt_mode) {
-            PromptMode::Auto => SelectedPrompts::Auto,
-            PromptMode::Keys => SelectedPrompts::Fixed(Style::KeyCaps),
-            PromptMode::PlayStation => SelectedPrompts::Fixed(Style::PlayStation),
-            PromptMode::Xbox => SelectedPrompts::Off,
+        let selected = match env_style.as_deref() {
+            Some("0" | "off" | "xbox" | "none") => SelectedPrompts::Off,
+            Some("playstation" | "ps" | "dualsense") => SelectedPrompts::Fixed(Style::PlayStation),
+            Some("keys" | "keycaps" | "keyboard" | "kb") => SelectedPrompts::Fixed(Style::KeyCaps),
+            Some("auto") => SelectedPrompts::Auto,
+            _ => match mnk::prompt_mode() {
+                PromptMode::Auto => SelectedPrompts::Auto,
+                PromptMode::Keys => SelectedPrompts::Fixed(Style::KeyCaps),
+                PromptMode::PlayStation => SelectedPrompts::Fixed(Style::PlayStation),
+                PromptMode::Xbox => SelectedPrompts::Off,
+            },
         };
         if mnk::enabled() {
             larp_game::prompts::use_bound_keys(mnk::bound_keys());
@@ -276,12 +312,23 @@ pub fn run(
         if let Some(b) = larp_game::identify(&hash) {
             match selected {
                 SelectedPrompts::Auto => {
-                    use larp_hle::modules::gameinput::{LastInput, auto_prompt_input};
-                    let input = auto_prompt_input();
-                    let pick: larp_game::prompts::hook::Pick = Box::new(move || match input() {
-                        LastInput::KeyboardMouse => Some(Style::KeyCaps),
-                        LastInput::PlayStationPad => Some(Style::PlayStation),
-                        LastInput::Pad => None,
+                    let at_start = if larp_hle::modules::gameinput::playstation::connected() {
+                        Some(Style::PlayStation)
+                    } else if larp_hle::modules::gameinput::xinput_connected() {
+                        None
+                    } else if mnk::enabled() {
+                        Some(Style::KeyCaps)
+                    } else {
+                        None
+                    };
+                    let pick: larp_game::prompts::hook::Pick = Box::new(move || {
+                        use larp_hle::modules::gameinput::LastInput;
+                        match larp_hle::modules::gameinput::last_input() {
+                            None => at_start,
+                            Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+                            Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+                            Some(LastInput::Pad) => None,
+                        }
                     });
                     // SAFETY: image is mapped and no title threads run yet.
                     match unsafe {
@@ -314,24 +361,20 @@ pub fn run(
             }
         }
     }
+    // M-A stage (b1): the PC renderer's queue provider, before anything makes the host device. Nothing without
+    // LARP_PC_QUEUES=1 (`docs/PC_QUEUES.md`).
+    hustler_pc::install_queues();
     // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
     // USB haptics (ported from larpcity/larp #1525/#1380/#1672): hooks into
     // the title before it runs, and their release when `run` returns.
-    larp_hle::modules::gameinput::install_dualsense_triggers(&hash);
-    struct PadReleaseGuard;
-    impl Drop for PadReleaseGuard {
-        fn drop(&mut self) {
-            larp_hle::modules::gameinput::shutdown();
-        }
+    if !own_system {
+        larp_hle::modules::gameinput::install_dualsense_triggers();
     }
-    let _pad_release = PadReleaseGuard;
+    let pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
-    let settings = larp_hle::runtime::title().settings_file();
-    let evidence = crate::evidence::begin(&settings, false)?;
-    larp_hle::settings::load(settings);
-    larp_gpu::windowplace::remember_in(larp_hle::runtime::title().window_file());
+    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
@@ -340,114 +383,131 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
-    // On unless 0. The handler only counts; the stall observer's thread asks for what to log.
-    if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|value| value.trim() == "0") {
-        tracing::info!("script guard off");
-    } else if larp_loader::enable_script_guard(&hash, image.base()) {
-        larp_hle::modules::d3d12x::notices_from(larp_loader::script_guard_notice);
-        tracing::info!("script guard on");
-    } else {
-        tracing::info!("script guard off: not the title image it knows");
-    }
-    larp_loader::report_script_faults(&hash, image.base(), larp_gpu::list::dstorage_backlog);
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();
     larp_hle::runtime::use_console_timers();
-    // Whether the card was being waited for when a fault ends the run.
-    larp_loader::card_wait_from(larp_hle::modules::d3d12x::card_wait_standing);
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
-    bvh_builder(&image, &hash)?;
-    crate::hooks::constant_uploads(&hash, image.base());
+    // Under `LARP_PC_RENDER=1` (`docs/PC_RENDER.md`) the engine's graphics functions are the PC renderer's: what would aim its buffers, copies,
+    // lists and structures for rays at this layer's own books stays out.
+    let pc_render = hustler_pc::render::wanted();
+    if pc_render {
+        // The card and its device, before anything asks for one.
+        hustler_pc::render::card().map_err(anyhow::Error::msg)?;
+    } else {
+        bvh_builder(&image, &hash)?;
+    }
+    // 12-22. How much of the output the title draws itself. Nothing without LARP_PC_SCALE.
+    if larp_game::hooks::hooks(&hash).is_some_and(|h| h.upscaler_mode.is_some()) {
+        // SAFETY: this is the mapped image for this hash, before the title runs.
+        unsafe { hustler_pc::scale::install(image.base()) }.map_err(anyhow::Error::msg)?;
+    }
+    if !pc_render {
+        crate::hooks::constant_uploads(&hash, image.base(), image.info().size_of_image as usize);
+    }
     crate::hooks::fence_wait(&hash, image.base());
-    crate::hooks::spatial_audio_init(&hash, image.base());
-    // SAFETY: the image matches the original hash and the title has not started.
-    unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };
-    crate::hooks::capacities(&hash, image.base());
+    if own_system {
+        // The sound's waves, streams and reverb are ours, and so are the two changes the other sound needs.
+        // SAFETY: the image matches the original hash and the title has not started.
+        unsafe { hustler_sound::install(image.base(), hustler_sound::Host::from_env()) }.map_err(anyhow::Error::msg)?;
+        crate::hooks::back_buffers(&hash, image.base());
+    } else {
+        crate::hooks::spatial_audio_init(&hash, image.base());
+        // SAFETY: as above.
+        unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };
+        crate::hooks::capacities(&hash, image.base());
+    }
     // SAFETY: this is the mapped image for this hash, before the title runs.
     unsafe { crate::hooks::range_allocator(&hash, image.base()) };
-    crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    if pc_render {
+        // (The engine's own lists stay empty then: no threads of the old layer's to translate them.)
+        // SAFETY: Windows orders the reads and writes of a process's environment itself.
+        unsafe { std::env::set_var("LARP_DEFER_LISTS", "0") };
+    } else {
+        crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    }
+    if !own_system {
+        crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    }
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::streamed_final(&hash, image.base());
-    larp_hle::mouselook::install_for(&hash, image.base());
-    larp_hle::mapmark::install_for(&hash, image.base());
-    larp_hle::vehicle::install_for(&hash, image.base());
-    larp_hle::native_actions::install_for(&hash, image.base());
+    if !own_system {
+        crate::hooks::streamed_final(&hash, image.base());
+    }
+    if !own_system {
+        larp_hle::mouselook::install_for(&hash, image.base());
+        larp_hle::vehicle::install_for(&hash, image.base());
+        larp_hle::native_actions::install_for(&hash, image.base());
+    }
     crate::hooks::render_phases(&hash, image.base());
-    crate::hooks::render_phases_create(&hash, image.base());
+    if !pc_render {
+        crate::hooks::render_phases_create(&hash, image.base());
+    }
     crate::hooks::reflex(&hash, image.base());
-    // Polar 0.2.2: PSO L1, CAS->lock add, div4, tanf e varredura AVX2 do larp-more-better (cada uma confere os bytes antes).
-    crate::title_opt::install(&hash, image.base(), image.info());
-    // SAFETY: imagem mapeada; nenhuma thread do jogo roda ainda.
-    unsafe { crate::occlusion::install(image.base(), image.info().size_of_image as usize) };
-    // Polar 0.2.3: wake sleeping job workers at the main thread's task-graph joins (larp-more-better joinwake).
-    unsafe { larp_hle::joinwake::install(&hash, image.base(), None) };
-    // Polar 0.2.3: SysDependency workers sleep/wake on WaitOnAddress (larp-more-better futex).
-    crate::sysdep::install(image.base());
     crate::hooks::global_tables(&hash, image.base());
-    crate::hooks::descriptor_tables(&hash, image.base());
-    crate::hooks::wcheap_final(&hash, image.base());
+    if !pc_render {
+        crate::hooks::descriptor_tables(&hash, image.base());
+    }
+    if !pc_render {
+        crate::hooks::wcheap_final(&hash, image.base());
+    }
     let rr_at_start = dlss(&hash, &image)?;
     // The upscaler is optional. The GPU is required for CPU-addressed
     // textures, including the first water readback. Stop before spawn_main
     // with the original initialization error instead of aborting there.
     larp_gpu::require_gameplay_device().map_err(anyhow::Error::msg)?;
-    if let Some(launch) = evidence {
-        launch.device_ready()?;
-    }
-    crate::translate::activate_startup_journal(temp.with_file_name("crashes.log"))?;
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
-    apply_level_patches(&hash, image.base());
-    crate::hooks::view_pool_free(&hash, image.base());
-    crate::hooks::reflection_tiles(&hash, image.base());
+    if !pc_render {
+        // (Ours gives the places back by its own frames: `render/given_back.rs`.)
+        crate::hooks::view_pool_free(&hash, image.base());
+    }
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
-    if larp_game::identify(&hash).is_some() {
-        // SAFETY: the retail image for this hash, before any title thread starts.
-        unsafe { larp_hle::beer::arm_at_boot(image.base(), rr_at_start) }.map_err(anyhow::Error::msg)?;
-    } else {
-        larp_gpu::rrraw::decline();
-    }
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
-    // SAFETY: this image is mapped for the original hash, before any title thread starts.
-    unsafe { crate::batch_contexts::install(&hash, image.base()) };
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
-    // SAFETY: this image is mapped for the original hash, before any title thread starts.
-    unsafe { gi_ultra::full_reflections(&hash, image.base()) };
-    crate::light_rays::install(&hash, image.base());
-    crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
-    crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
-    crate::record_room::install(&hash, image.base());
-    crate::poolfull::install(&hash, image.base());
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::crashguard::install(&hash, image.base()) };
-    {
-        let size = image.info().size_of_image as usize;
-        let known = larp_game::hooks::hooks(&hash).is_some();
-        // SAFETY: mapped title image of `size` bytes; no title thread runs yet.
-        unsafe { larp_hle::recguard::install(image.base(), size, known) };
-        crate::hair::install(image.base(), size);
-    }
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
-    crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    if pc_render {
+        // The whole frame (it brings the passes below along).
+        hustler_pc::render::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    } else {
+        crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+        // M-B: the water query step on the native PC module. Nothing without
+        // LARP_PC_WATER=1 or LARP_PC_WATER_CHECK=1 (`docs/PC_WATER.md`).
+        hustler_pc::install(&hash, image.base());
+        // M-B2: the sky transmittance LUT pass (LARP_PC_SKYLUT, LARP_PC_SKYLUT_CHECK).
+        hustler_pc::install_skylut(&hash, image.base());
+    }
     crate::hooks::mip_counts(&hash, image.base());
+    // 12-20. The test harness's scenes (`LARP_SCENE=<file>`): nothing is done without it.
+    crate::scene::install(&hash, image.base(), image.info(), &temp);
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
-    crate::hooks::video_planes(&hash, image.base());
-    crate::heap_events::heap_events(&hash, image.base());
-    // SAFETY: imagem mapeada, nenhuma thread do jogo roda ainda; por último, porque
-    // `range_allocator` confere os bytes do cadeado.
-    unsafe { crate::spinfix::install(&hash, image.base()) };
+    if !pc_render {
+        crate::hooks::video_planes(&hash, image.base());
+        crate::heap_events::heap_events(&hash, image.base());
+    }
+    if own_system {
+        system(&hash, image.base(), stream_budget, [title_dir, &temp, &unpacked, &images])?;
+        let host = hustler_input::Host {
+            image: image.clone(),
+            frame: larp_gpu::frame::current,
+            world_drawn: larp_gpu::frame::world_drawn,
+            held_out: larp_hle::modules::gameinput::hands_are_off,
+        };
+        // SAFETY: the image matches the original hash and the title has not started.
+        unsafe { hustler_input::install(image.base(), host) }.map_err(anyhow::Error::msg)?;
+    }
+    // What the game asks of the system is counted: nothing without LARP_PC_CENSUS=<file>.
+    let programs: Vec<_> = std::iter::once((&*exe_name, &image)).chain(dlls.iter().map(|(name, dll)| (&**name, dll))).collect();
+    hustler_pc::system::census::install(&programs).map_err(anyhow::Error::msg)?;
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -459,20 +519,39 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
-    // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_main_thread)? };
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    // A direct entry-point return bypasses the CRT exit hook. Drain before
-    // the loader's atexit handler ends the other threads.
-    larp_hle::modules::lifecycle::drain_saves();
-    larp_gpu::dlss::nr::clean_exit(code);
-    if code == 0 {
-        crate::evidence::end();
-    }
-    println!("title exited with {code}");
-    Ok(())
+    Ok(Some(Ready { image, dlls, held: (sleep_guard, pad_release) }))
+}
+
+/// How many bytes of unpacked textures are kept (`LARP_DSTORAGE_CACHE_GB`, 20 of them unless it is set); 0: none.
+fn unpacked_bytes() -> u64 {
+    std::env::var("LARP_DSTORAGE_CACHE_GB").ok().and_then(|gb| gb.trim().parse::<u64>().ok()).unwrap_or(20).saturating_mul(1 << 30)
+}
+
+/// The game's side of the system (docs/PC_SYSTEM.md): its services (saves, the player, work in the background, what the game and the machine
+/// are), its memory and its files.
+fn system(hash: &str, base: usize, stream_budget: Option<u64>, folders: [&Path; 4]) -> Result<()> {
+    use hustler_pc::system;
+    let title = larp_hle::runtime::title();
+    let owned = std::env::var("LARP_OWNED").or_else(|_| std::env::var("LARP_XSTORE_LOCAL_DURABLE_IDS")).unwrap_or_default();
+    let game = system::Game {
+        id: title.id,
+        folder: folders[0].to_owned(),
+        temporary: folders[1].to_owned(),
+        unpacked: Some((folders[2].to_owned(), unpacked_bytes())).filter(|&(_, bytes)| bytes != 0),
+        saves: title.saves(),
+        storage: title.storage.clone(),
+        storage_bytes: title.storage_bytes,
+        model: larp_hle::console::current().name(),
+        owned: owned.split(',').map(|id| id.trim().to_owned()).filter(|id| !id.is_empty()).collect(),
+        copies: folders[3].to_owned(),
+        answers: hustler_input::imports().into_iter().chain(hustler_sound::imports()).collect(),
+        messages: |window, message, wparam, lparam| hustler_input::window_message(window as isize, message, wparam, lparam),
+        stop: hustler_input::shut_down,
+        says: hustler_sound::line,
+        stream_budget: stream_budget.map(|mb| mb << 20),
+    };
+    // SAFETY: the program mapped there, by the hash of its file; nothing of it runs yet.
+    unsafe { system::install(hash, base, game) }.map_err(anyhow::Error::msg)
 }
 
 /// The title's calls into the console's ray-tracing structure builder
@@ -625,20 +704,6 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     }
 }
 
-/// A quality level costs the same after another level as from the start.
-fn apply_level_patches(hash: &str, base: usize) {
-    let Some(build) = larp_game::identify(hash) else {
-        return;
-    };
-    for p in build.level_leftovers {
-        // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
-        match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
-            Ok(()) => tracing::info!(patch = p.name, "quality levels: title code patched"),
-            Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "quality levels: patch skipped: {e}"),
-        }
-    }
-}
-
 /// The debugging aids (README): scheduled stack dumps.
 #[cfg(feature = "diagnostics")]
 fn diagnostics() {
@@ -768,233 +833,5 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    const ID: u32 = 0x7952_987A;
-
-    struct Fixture(PathBuf);
-
-    impl Fixture {
-        fn new() -> Self {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("polar-title-{}-{nonce}", std::process::id()));
-            fs::create_dir(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn write(&self, name: &str, value: &str) {
-            let file = self.0.join(name);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, value).unwrap();
-        }
-
-        fn read(&self, name: &str) -> String {
-            fs::read_to_string(self.0.join(name)).unwrap()
-        }
-
-        fn legacy() -> Self {
-            let f = Self::new();
-            f.write("00000000/saves/user/slot", "progress");
-            f.write("00000000/storage/folder/file", "data");
-            f.write("00000000/settings.ini", "original");
-            f
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-
-    #[test]
-    fn config_precedes_text_fallback_regardless_of_case() {
-        let f = Fixture::new();
-        f.write("MicrosoftGame.Config.txt", "<Game><TitleId>1234</TitleId></Game>");
-        assert_eq!(load_title(&f.0, || None).id, 0x1234);
-        f.write("mICROSOFTgAME.Config", "<Game><TitleId>abcd</TitleId></Game>");
-        assert_eq!(load_title(&f.0, || panic!("valid ID needs no fallback")).id, 0xabcd);
-    }
-
-    #[test]
-    fn the_window_file_is_known_before_the_title_is_set() {
-        let f = Fixture::new();
-        let data = f.0.join("data");
-        assert_eq!(window_file(&data, &f.0), None);
-        f.write("MicrosoftGame.config", "<Game><StoreId>abc</StoreId></Game>");
-        assert_eq!(window_file(&data, &f.0), None);
-        f.write("MicrosoftGame.config", "<Game><TitleId>7952987a</TitleId></Game>");
-        // The same file `run` finds through the title's storage folder.
-        let storage = data.join(format!("{ID:08X}/storage"));
-        let title = Title { storage, ..load_title(&f.0, || None) };
-        assert_eq!(window_file(&data, &f.0), Some(title.window_file()));
-        assert!(!data.exists());
-    }
-
-    #[test]
-    fn directory_is_not_a_manifest() {
-        let f = Fixture::new();
-        fs::create_dir(f.0.join("MicrosoftGame.config")).unwrap();
-        assert_eq!(find_title_manifest(&f.0), None);
-        f.write("MICROSOFTGAME.CONFIG.TXT", "<Game><TitleId>1234</TitleId></Game>");
-        assert_eq!(load_title(&f.0, || None).id, 0x1234);
-    }
-
-    #[test]
-    fn only_known_builds_supply_a_missing_id_and_keep_other_manifest_fields() {
-        let f = Fixture::new();
-        let known = || larp_game::identify(larp_game::KNOWN_BUILDS[0].blake3);
-        assert_eq!(load_title(&f.0, known).id, ID);
-        assert_eq!(load_title(&f.0, || larp_game::identify("unknown")).id, 0);
-        f.write("MicrosoftGame.config", "<Game><StoreId>abc</StoreId></Game>");
-        let title = load_title(&f.0, known);
-        assert_eq!(title.id, ID);
-        assert_eq!(title.store_id, "abc");
-    }
-
-    #[test]
-    fn empty_profile_recovers_saves_and_storage_but_keeps_launcher_settings() {
-        let f = Fixture::legacy();
-        fs::create_dir_all(f.0.join("7952987A/saves/user")).unwrap();
-        f.write("7952987A/settings.ini", "launcher");
-        preserve_zero_title_data(&f.0, ID);
-        assert_eq!(f.read("7952987A/saves/user/slot"), "progress");
-        assert_eq!(f.read("7952987A/storage/folder/file"), "data");
-        assert_eq!(f.read("7952987A/settings.ini"), "launcher");
-        assert_eq!(f.read("00000000/saves/user/slot"), "progress");
-        assert_eq!(f.read("00000000/storage/folder/file"), "data");
-        assert_eq!(f.read("00000000/settings.ini"), "original");
-    }
-
-    #[test]
-    fn missing_profile_recovers_settings_once() {
-        let f = Fixture::legacy();
-        preserve_zero_title_data(&f.0, ID);
-        assert_eq!(f.read("7952987A/settings.ini"), "original");
-        assert_eq!(f.read("7952987A/saves/user/slot"), "progress");
-        f.write("7952987A/saves/user/slot", "new progress");
-        f.write("00000000/saves/extra", "old");
-        preserve_zero_title_data(&f.0, ID);
-        assert_eq!(f.read("7952987A/saves/user/slot"), "new progress");
-        assert!(!f.0.join("7952987A/saves/extra").exists());
-    }
-
-    #[test]
-    fn any_nested_destination_save_blocks_the_entire_recovery() {
-        let f = Fixture::legacy();
-        f.write("7952987A/saves/other/nested/data", "new");
-        preserve_zero_title_data(&f.0, ID);
-        assert_eq!(f.read("7952987A/saves/other/nested/data"), "new");
-        for name in ["saves/user/slot", "storage", "settings.ini"] {
-            assert!(!f.0.join("7952987A").join(name).exists());
-        }
-    }
-
-    #[test]
-    fn populated_storage_is_never_merged() {
-        let f = Fixture::legacy();
-        f.write("7952987A/storage/other/file", "new");
-        preserve_zero_title_data(&f.0, ID);
-        assert_eq!(f.read("7952987A/saves/user/slot"), "progress");
-        assert_eq!(f.read("7952987A/storage/other/file"), "new");
-        assert!(!f.0.join("7952987A/storage/folder").exists());
-    }
-
-    #[test]
-    fn empty_legacy_saves_do_not_trigger_migration() {
-        let f = Fixture::new();
-        fs::create_dir_all(f.0.join("00000000/saves/empty")).unwrap();
-        f.write("00000000/settings.ini", "legacy");
-        preserve_zero_title_data(&f.0, ID);
-        assert!(!f.0.join("7952987A").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn recovery_skips_links_in_both_trees() {
-        use std::os::unix::fs::symlink;
-        let f = Fixture::legacy();
-        f.write("outside/source", "unrelated");
-        f.write("00000000/saves/blocked/slot", "old");
-        fs::create_dir_all(f.0.join("7952987A/saves")).unwrap();
-        symlink(f.0.join("outside"), f.0.join("00000000/saves/link")).unwrap();
-        symlink(f.0.join("outside"), f.0.join("7952987A/saves/blocked")).unwrap();
-        preserve_zero_title_data(&f.0, ID);
-        assert_eq!(f.read("7952987A/saves/user/slot"), "progress");
-        assert!(!f.0.join("7952987A/saves/link").exists());
-        assert!(!f.0.join("outside/slot").exists());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn locked_save_leaves_no_placeholder_and_can_be_retried() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let f = Fixture::legacy();
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(f.0.join("00000000/saves/user/slot"))
-            .unwrap();
-        preserve_zero_title_data(&f.0, ID);
-        assert!(!f.0.join("7952987A/saves/user/slot").exists());
-        assert!(!f.0.join("7952987A/settings.ini").exists());
-        drop(lock);
-        preserve_zero_title_data(&f.0, ID);
-        assert_eq!(f.read("7952987A/saves/user/slot"), "progress");
-    }
-
-    #[test]
-    fn recovery_remaps_zero_scid_containers_from_legacy_and_already_copied_trees() {
-        let f = Fixture::new();
-        f.write(
-            "00000000/saves/0009000000000001/00000000-0000-0000-0000-000000000000/SARC0001/v1/0",
-            "story-slot",
-        );
-        preserve_zero_title_data(&f.0, ID);
-        assert_eq!(
-            f.read(
-                "7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0001/v1/0"
-            ),
-            "story-slot"
-        );
-        assert!(
-            !f.0.join("7952987A/saves/0009000000000001/00000000-0000-0000-0000-000000000000")
-                .exists()
-        );
-
-        let manual = Fixture::new();
-        manual.write(
-            "7952987A/saves/0009000000000001/00000000-0000-0000-0000-000000000000/SARC0002/v1/0",
-            "manual-copy",
-        );
-        preserve_zero_title_data(&manual.0, ID);
-        assert_eq!(
-            manual.read(
-                "7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0002/v1/0"
-            ),
-            "manual-copy"
-        );
-        // Never overwrite an already populated target SCID.
-        manual.write(
-            "7952987A/saves/0009000000000001/00000000-0000-0000-0000-000000000000/SARC0003/v1/0",
-            "extra",
-        );
-        preserve_zero_title_data(&manual.0, ID);
-        assert!(
-            !manual
-                .0
-                .join(
-                    "7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0003/v1/0"
-                )
-                .exists()
-        );
     }
 }

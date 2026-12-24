@@ -10,6 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod loops;
 pub mod opt;
+pub(crate) mod heap_root;
 mod pairs;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
@@ -92,6 +93,7 @@ enum TypeDef {
     Void,
     Int(u32),
     Float,
+    Half,
     Double,
     /// Pointee and address space.
     Ptr(Ty, u32),
@@ -133,7 +135,7 @@ enum Const {
 }
 
 /// LLVM binary opcodes (the same codes serve the float forms).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Bin {
     Add = 0,
     Sub = 1,
@@ -165,7 +167,7 @@ impl Bin {
 }
 
 /// `atomicrmw` operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rmw {
     Xchg = 0,
     Add = 1,
@@ -179,7 +181,7 @@ pub(crate) enum Rmw {
     UMin = 10,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cast {
     Trunc = 0,
     ZExt = 1,
@@ -228,7 +230,7 @@ pub(crate) mod pred {
     pub const SLE: u8 = 41;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
@@ -254,7 +256,7 @@ struct Inst {
     op: Op,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Term {
     Br(usize),
     CondBr(V, usize, usize),
@@ -341,9 +343,6 @@ pub(crate) struct Module {
     /// A pixel program ([`Self::set_pixel_stage`]): what the passes of
     /// `LARP_GFX_REG_OPT` are for.
     pixel_stage: bool,
-    /// A compute program for a Radeon card, whose repeated values are placed
-    /// once (`opt::values`; `LARP_PLACE_VALUES`).
-    pub(crate) place_shared: bool,
     /// `LARP_ABI_WIDE_LOADS` and `LARP_GFX_REG_OPT` as this module takes
     /// them (`None`: as the environment says); tests set both ways.
     abi_wide: Option<bool>,
@@ -408,6 +407,10 @@ impl Module {
         }
         self.ty(TypeDef::Int(bits))
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
+
     pub fn float(&mut self) -> Ty {
         if let Some(t) = self.ty_f32 {
             return t;
@@ -1458,52 +1461,6 @@ impl Module {
         live
     }
 
-    /// VGLALALA, vodka-rdna #164 (cool_fox): bypass empty join edges
-    /// before repairing latches. A second edge from the same block could
-    /// carry a different phi value, so leave that triangle intact.
-    pub fn skip_empty_edges(&mut self) {
-        if self.blocks.is_empty() {
-            return;
-        }
-        let (rpo, mut preds) = self.reachable_graph();
-        for edge in rpo.into_iter().skip(1) {
-            let block = &self.blocks[edge];
-            if !block.phis.is_empty() || !block.body.is_empty() {
-                continue;
-            }
-            let Some(Term::Br(target)) = block.term else { continue };
-            let [from] = preds[edge][..] else { continue };
-            if target == edge || from == edge || target == from || preds[target].contains(&from) {
-                continue;
-            }
-            let term = match self.blocks[from].term {
-                Some(Term::Br(t)) => {
-                    debug_assert_eq!(t, edge);
-                    Term::Br(target)
-                }
-                Some(Term::CondBr(c, t, f)) => {
-                    debug_assert_ne!(t == edge, f == edge);
-                    if t == edge { Term::CondBr(c, target, f) } else { Term::CondBr(c, t, target) }
-                }
-                Some(Term::Ret) | None => unreachable!("predecessor must branch"),
-            };
-            self.blocks[from].term = Some(term);
-            for &id in &self.blocks[target].phis {
-                let Op::Phi(incoming) = &mut self.insts[id as usize].op else { unreachable!() };
-                for (_, source) in incoming {
-                    if *source == edge {
-                        *source = from;
-                    }
-                }
-            }
-            let source = preds[target].iter_mut().find(|q| **q == edge).expect("edge into target");
-            *source = from;
-            preds[edge].clear();
-            debug_assert!(!successors(self.blocks[from].term).contains(&edge));
-            self.blocks[edge].term = Some(Term::Ret);
-        }
-    }
-
     /// Gives every loop one latch ([`Self::split_shared_latches`],
     /// [`Self::unify_latches`]) and changes nothing else: no value is
     /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
@@ -1617,7 +1574,9 @@ impl Module {
         }
     }
 
-    fn reachable_graph(&self) -> (Vec<usize>, Vec<Vec<usize>>) {
+    /// Reverse postorder from the entry, predecessors, immediate dominators
+    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
+    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         let mut seen = vec![false; n];
@@ -1641,23 +1600,15 @@ impl Module {
         }
         post.reverse();
         let rpo = post;
+        let mut order = vec![usize::MAX; n];
+        for (i, &b) in rpo.iter().enumerate() {
+            order[b] = i;
+        }
         let mut preds = vec![Vec::new(); n];
         for &b in &rpo {
             for &s in succs(b).iter() {
                 preds[s].push(b);
             }
-        }
-        (rpo, preds)
-    }
-
-    /// Reverse postorder from the entry, predecessors, immediate dominators
-    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
-    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
-        let n = self.blocks.len();
-        let (rpo, preds) = self.reachable_graph();
-        let mut order = vec![usize::MAX; n];
-        for (i, &b) in rpo.iter().enumerate() {
-            order[b] = i;
         }
         let mut idom = vec![usize::MAX; n];
         idom[0] = 0;
@@ -1826,8 +1777,7 @@ impl Module {
                                     false
                                 }
                                 Op::Call(f, _) => {
-                                    // ReadOnly loads may observe writes ordered by the anchor barrier.
-                                    matches!(self.funcs[*f as usize].attr, Some(Attr::ReadNone))
+                                    matches!(self.funcs[*f as usize].attr, Some(Attr::ReadNone | Attr::ReadOnly))
                                         || self.dx_code(id).is_some_and(|code| {
                                             matches!(code, 1..=46 | 59 | 82..=102 | 111..=122 | 131 | 132 | 216..=218)
                                         })
@@ -1979,6 +1929,289 @@ impl Module {
         }
     }
 
+    /// `LARP_MESH_LS32`: folds a formally-proven-safe `32 * passes`-thread mesh shader
+    /// (`passes in 2..=4`) into a single 32-lane warp (`[32, 1, 1]`) executing `passes`
+    /// iterations (`flat = lane + iter * 32`), hoisting `setMeshOutputCounts`, `lane`, and
+    /// loop-invariant pure setup/handles out of the loop into block `0`.
+    ///
+    /// Safety preconditions verified strictly before mutating anything:
+    /// - Zero uninitialized globals (no LDS / TGSM).
+    /// - Entry block `0` has no phis and no predecessors.
+    /// - Reachable blocks contain zero `Store` / `AtomicRmw` / `CmpXchg`, zero `dx.op.barrier`,
+    ///   zero UAV stores or atomics, zero non-mesh-output `Effect::Writes` intrinsics
+    ///   (strict whitelist: `setMeshOutputCounts`, `emitIndices`, `storeVertexOutput*`,
+    ///   `storePrimitiveOutput*`), zero `quad*` ops, zero cross-lane `wave*` ops other than
+    ///   `waveReadLaneFirst` (already per-32-lane-warp on Wave32 hardware), zero `threadId`
+    ///   (93), and zero non-x `threadIdInGroup` (95).
+    /// - Exactly one `dx.op.setMeshOutputCounts` (168) call, in entry block `0`, with constant
+    ///   vertex and primitive counts.
+    /// - At least one reachable `Term::Ret`.
+    ///
+    /// Returns `true` iff the module was transformed; otherwise leaves `self` untouched.
+    pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
+        use std::collections::HashSet;
+
+        if !(2..=4).contains(&passes) || self.blocks.is_empty() {
+            return false;
+        }
+        // Zero LDS / uninitialized globals.
+        if self.globals.iter().any(|g| g.init.is_none()) {
+            return false;
+        }
+        if !self.blocks[0].phis.is_empty() {
+            return false;
+        }
+        let old_n = self.blocks.len();
+        let reached = self.reached();
+        // Entry block 0 must have no predecessors.
+        for b in (0..old_n).filter(|&b| reached[b]) {
+            if successors(self.blocks[b].term).contains(&0) {
+                return false;
+            }
+        }
+
+        let effects = self.effects();
+        let mut counts_inst: Option<u32> = None;
+        let mut tid_insts: HashSet<u32> = HashSet::new();
+        let mut ret_count = 0usize;
+
+        for b in (0..old_n).filter(|&b| reached[b]) {
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                ret_count += 1;
+            }
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                match &self.insts[i as usize].op {
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return false,
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                        let code = self.dx_code(i);
+                        // Disallow barriers, UAV stores/atomics, discard.
+                        if code == Some(80)
+                            || short == "barrier"
+                            || short == "discard"
+                            || short.starts_with("bufferStore")
+                            || short.starts_with("rawBufferStore")
+                            || short.starts_with("textureStore")
+                            || short.starts_with("atomic")
+                        {
+                            return false;
+                        }
+                        // Disallow all quad ops and any wave op other than waveReadLaneFirst (118).
+                        if short.starts_with("quad")
+                            || (short.starts_with("wave") && code != Some(118))
+                        {
+                            return false;
+                        }
+                        // Strict Effect::Writes whitelist: only standard mesh output intrinsics
+                        // (setMeshOutputCounts, emitIndices, storeVertexOutput*, storePrimitiveOutput*)
+                        // are permitted; rejects allocateRayQuery (178), rayQuery_* (179/180/182),
+                        // UAV stores/atomics, barriers, discard, or any other stateful intrinsic.
+                        if self.class(&effects, i) == opt::Effect::Writes {
+                            let allowed_mesh_write = code == Some(168)
+                                || code == Some(169)
+                                || short.starts_with("storeVertexOutput")
+                                || short.starts_with("storePrimitiveOutput");
+                            if !allowed_mesh_write {
+                                return false;
+                            }
+                        }
+                        // Disallow threadId (93) and non-x threadIdInGroup (95).
+                        if code == Some(93) {
+                            return false;
+                        }
+                        if code == Some(95) {
+                            let comp = args.get(1).and_then(|&a| self.int_value(a));
+                            if comp != Some(0) {
+                                return false;
+                            }
+                            tid_insts.insert(i);
+                        } else if code == Some(96) {
+                            tid_insts.insert(i);
+                        } else if code == Some(168) {
+                            // setMeshOutputCounts must appear once in entry block 0 with constant counts.
+                            if b != 0 || counts_inst.is_some() {
+                                return false;
+                            }
+                            let v_const = args.get(1).is_some_and(|a| matches!(a, V::Const(_)));
+                            let p_const = args.get(2).is_some_and(|a| matches!(a, V::Const(_)));
+                            if !v_const || !p_const {
+                                return false;
+                            }
+                            counts_inst = Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let Some(counts_inst) = counts_inst else {
+            return false;
+        };
+        if ret_count == 0 || tid_insts.is_empty() {
+            return false;
+        }
+
+        // --- All preconditions verified. Perform exact SSA/CFG transform. ---
+        // 1. Move original block 0's body/term out and allocate `old_entry`.
+        let old_body = std::mem::take(&mut self.blocks[0].body);
+        let old_term = self.blocks[0].term.take();
+        let old_entry = self.new_block();
+
+        // 2. Rewrite original phis referencing predecessor block 0 to reference `old_entry`
+        //    (must happen BEFORE creating `loop_header`'s `iter` phi that references block 0).
+        for b in (1..old_n).filter(|&b| reached[b]) {
+            for &pid in &self.blocks[b].phis {
+                if let Op::Phi(inc) = &mut self.insts[pid as usize].op {
+                    for (_, from) in inc.iter_mut() {
+                        if *from == 0 {
+                            *from = old_entry;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Populate block 0 (`outer_entry`): `setMeshOutputCounts`, single `lane` read,
+        //    and hoisted loop-invariant pure instructions from original block 0.
+        self.blocks[0].body.push(counts_inst);
+        let fty = self.func_ty(i32t, vec![i32t]);
+        self.ptr(fty);
+        let flat_fn = self.function(
+            "dx.op.flattenedThreadIdInGroup.i32",
+            fty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let op96 = self.i32(96);
+        let lane = self.call(0, flat_fn, vec![op96]);
+
+        let mut hoisted: HashSet<u32> = HashSet::new();
+        let mut old_entry_body: Vec<u32> = Vec::with_capacity(old_body.len());
+        for inst_id in old_body {
+            if inst_id == counts_inst || tid_insts.contains(&inst_id) {
+                continue;
+            }
+            let pure = self.class(&effects, inst_id) == opt::Effect::Pure;
+            let mut deps_ok = pure;
+            if deps_ok {
+                for_each_operand(&self.insts[inst_id as usize].op, |v| {
+                    if let V::Inst(dep) = v
+                        && (tid_insts.contains(&dep) || !hoisted.contains(&dep))
+                    {
+                        deps_ok = false;
+                    }
+                });
+            }
+            if deps_ok {
+                self.blocks[0].body.push(inst_id);
+                hoisted.insert(inst_id);
+            } else {
+                old_entry_body.push(inst_id);
+            }
+        }
+        self.blocks[old_entry].body = old_entry_body;
+        self.blocks[old_entry].term = old_term;
+
+        // 4. Create outer single-warp loop: outer_entry(0) -> loop_header -> old_entry -> ... -> loop_latch -> exit_block.
+        let loop_header = self.new_block();
+        let loop_latch = self.new_block();
+        let exit_block = self.new_block();
+
+        self.terminate(0, Term::Br(loop_header));
+
+        let iter = self.phi(loop_header, i32t);
+        let five = self.i32(5);
+        let base = self.bin(loop_header, Bin::Shl, iter, five);
+        let flat = self.bin(loop_header, Bin::Add, lane, base);
+        self.terminate(loop_header, Term::Br(old_entry));
+
+        let one = self.i32(1);
+        let next_iter = self.bin(loop_latch, Bin::Add, iter, one);
+        let limit = self.i32(passes);
+        let cont = self.cmp(loop_latch, pred::IULT, next_iter, limit);
+        self.terminate(loop_latch, Term::CondBr(cont, loop_header, exit_block));
+
+        self.terminate(exit_block, Term::Ret);
+
+        let zero = self.i32(0);
+        self.set_phi(iter, vec![(zero, 0), (next_iter, loop_latch)]);
+
+        // 5. Remove original tid calls from body blocks, rewrite all uses to `flat`,
+        //    redirect all original `Term::Ret` to `Term::Br(loop_latch)`, and clean
+        //    any unreachable legacy blocks.
+        for b in 1..old_n {
+            if !reached[b] {
+                self.blocks[b].phis.clear();
+                self.blocks[b].body.clear();
+                self.blocks[b].term = Some(Term::Ret);
+                continue;
+            }
+            self.blocks[b].body.retain(|id| !tid_insts.contains(id));
+        }
+        for b in (1..old_n)
+            .filter(|&b| reached[b])
+            .chain(std::iter::once(old_entry))
+        {
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                self.blocks[b].term = Some(Term::Br(loop_latch));
+            }
+            if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term
+                && let V::Inst(id) = *c
+                && tid_insts.contains(&id)
+            {
+                *c = flat;
+            }
+            let ids: Vec<u32> = self.blocks[b]
+                .phis
+                .iter()
+                .chain(&self.blocks[b].body)
+                .copied()
+                .collect();
+            for id in ids {
+                map_operands(&mut self.insts[id as usize].op, |v| {
+                    if let V::Inst(orig) = *v
+                        && tid_insts.contains(&orig)
+                    {
+                        *v = flat;
+                    }
+                });
+            }
+        }
+        true
+    }
+
+    /// Test-only counts for mesh LocalSize=32 folding verification:
+    /// `(set_mesh_counts_in_block0, total_set_mesh_counts, flat_tid_calls, reached_blocks)`.
+    #[cfg(test)]
+    pub(crate) fn mesh_fold_summary(&self) -> (usize, usize, usize, usize) {
+        let reached = self.reached();
+        let mut counts_b0 = 0;
+        let mut counts_all = 0;
+        let mut flat_calls = 0;
+        let mut n_reached = 0;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            n_reached += 1;
+            for &i in &blk.body {
+                match self.dx_code(i) {
+                    Some(168) => {
+                        counts_all += 1;
+                        if b == 0 {
+                            counts_b0 += 1;
+                        }
+                    }
+                    Some(96) => flat_calls += 1,
+                    _ => {}
+                }
+            }
+        }
+        (counts_b0, counts_all, flat_calls, n_reached)
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let est_words = self
             .insts
@@ -2022,6 +2255,7 @@ impl Module {
             match t {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
@@ -2429,7 +2663,7 @@ fn successors(term: Option<Term>) -> Succs {
     match term {
         Some(Term::Br(t)) => Succs { to: [t, 0], len: 1 },
         Some(Term::CondBr(_, t, f)) => Succs { to: [t, f], len: 2 },
-        Some(Term::Ret) | None => Succs { to: [0, 0], len: 0 },
+        _ => Succs { to: [0, 0], len: 0 },
     }
 }
 
@@ -2557,65 +2791,143 @@ impl Writer {
     }
 }
 
+/// (12-19, M5 step 3) A value of [`Module::evaluate`].
+#[cfg(test)]
+#[derive(Clone)]
+enum Evaluated {
+    Int(u64),
+    Handle(u32),
+    /// What a raw buffer load returns: its four dwords (and the status).
+    Loaded([u32; 5]),
+}
+
+#[cfg(test)]
+impl Module {
+    /// The integer value of `v` for a program of straight-line code (no
+    /// phis, loads or stores): the arithmetic, compares and selects, handles
+    /// from the view heap, and raw buffer loads, which read `memory(heap
+    /// slot, byte)` as the dword there (a test's stand-in for a view, which
+    /// answers zero past its end). Tests of what the emitters write.
+    pub(crate) fn evaluate(&self, v: V, memory: &dyn Fn(u32, u32) -> u32) -> u64 {
+        let mut seen = HashMap::new();
+        match self.evaluated(v, memory, &mut seen) {
+            Evaluated::Int(x) => x,
+            _ => panic!("not an integer"),
+        }
+    }
+
+    fn evaluated(&self, v: V, memory: &dyn Fn(u32, u32) -> u32, seen: &mut HashMap<u32, Evaluated>) -> Evaluated {
+        let bits = |t: Ty| match self.types[t.0 as usize] {
+            TypeDef::Int(b) => b,
+            ref other => panic!("not an integer type: {other:?}"),
+        };
+        let fit = |b: u32, x: u64| if b >= 64 { x } else { x & ((1u64 << b) - 1) };
+        let i = match v {
+            V::Const(c) => {
+                let (ty, k) = &self.consts[c as usize];
+                return match k {
+                    Const::Int(x) => Evaluated::Int(fit(bits(*ty), *x as u64)),
+                    Const::Undef => Evaluated::Int(0),
+                    other => panic!("constant {other:?}"),
+                };
+            }
+            V::Inst(i) => i,
+            other => panic!("operand {other:?}"),
+        };
+        if let Some(done) = seen.get(&i) {
+            return done.clone();
+        }
+        let int = |m: &Self, v: V, seen: &mut HashMap<u32, Evaluated>| match m.evaluated(v, memory, seen) {
+            Evaluated::Int(x) => x,
+            _ => panic!("not an integer"),
+        };
+        let inst = &self.insts[i as usize];
+        let done = match &inst.op {
+            &Op::Bin(op, a, b) => {
+                let (a, b) = (int(self, a, seen), int(self, b, seen));
+                let width = bits(inst.ty);
+                Evaluated::Int(fit(
+                    width,
+                    match op {
+                        Bin::Add => a.wrapping_add(b),
+                        Bin::Sub => a.wrapping_sub(b),
+                        Bin::Mul => a.wrapping_mul(b),
+                        Bin::And => a & b,
+                        Bin::Or => a | b,
+                        Bin::Xor => a ^ b,
+                        Bin::Shl => a << b,
+                        Bin::LShr => a >> b,
+                        other => panic!("binary operation {other:?}"),
+                    },
+                ))
+            }
+            &Op::Cast(op, x) => {
+                let x = int(self, x, seen);
+                match op {
+                    Cast::ZExt => Evaluated::Int(x),
+                    Cast::Trunc => Evaluated::Int(fit(bits(inst.ty), x)),
+                    other => panic!("cast {other:?}"),
+                }
+            }
+            &Op::Cmp(p, a, b) => {
+                let (a, b) = (int(self, a, seen), int(self, b, seen));
+                Evaluated::Int(u64::from(match p {
+                    pred::EQ => a == b,
+                    pred::NE => a != b,
+                    pred::IUGT => a > b,
+                    pred::IUGE => a >= b,
+                    pred::IULT => a < b,
+                    pred::IULE => a <= b,
+                    other => panic!("compare {other}"),
+                }))
+            }
+            &Op::Select(c, a, b) => {
+                let c = int(self, c, seen);
+                self.evaluated(if c != 0 { a } else { b }, memory, seen)
+            }
+            &Op::Extract(agg, lane) => match self.evaluated(agg, memory, seen) {
+                Evaluated::Loaded(dwords) => Evaluated::Int(u64::from(dwords[lane as usize])),
+                _ => panic!("extract from no load"),
+            },
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                match name {
+                    "dx.op.createHandleFromHeap" => Evaluated::Handle(int(self, args[1], seen) as u32),
+                    "dx.op.annotateHandle" => self.evaluated(args[1], memory, seen),
+                    "dx.op.binary.i32" => {
+                        let (code, a, b) = (int(self, args[0], seen), int(self, args[1], seen), int(self, args[2], seen));
+                        match code {
+                            39 => Evaluated::Int(a.max(b)),
+                            40 => Evaluated::Int(a.min(b)),
+                            other => panic!("binary opcode {other}"),
+                        }
+                    }
+                    "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32" => {
+                        let Evaluated::Handle(slot) = self.evaluated(args[1], memory, seen) else {
+                            panic!("a load through no handle");
+                        };
+                        let (at, mask) = (int(self, args[2], seen) as u32, int(self, args[4], seen));
+                        let mut dwords = [0u32; 5];
+                        for (lane, dword) in dwords.iter_mut().enumerate().take(4) {
+                            if mask >> lane & 1 != 0 {
+                                *dword = memory(slot, at.wrapping_add(4 * lane as u32));
+                            }
+                        }
+                        Evaluated::Loaded(dwords)
+                    }
+                    other => panic!("call {other}"),
+                }
+            }
+            other => panic!("instruction {other:?}"),
+        };
+        seen.insert(i, done.clone());
+        done
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn coalesce_exchanges_keeps_readonly_buffer_load_after_barrier() {
-        use crate::emit::shader::Shader;
-
-        let mut s = Shader::new(false);
-        let b = s.entry;
-        let zero = s.m.i32(0);
-        let mode = s.m.i32(9);
-        let lds = s.lds();
-        let exchange = |s: &mut Shader, value| {
-            let base = s.m.bin(b, Bin::Add, zero, zero);
-            let ptr = s.m.element(b, lds, base);
-            let store = s.m.store_id(b, ptr, value);
-            let sync = s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode]);
-            s.m.load(b, ptr);
-            let trail = s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode]);
-            let (V::Inst(bank_add), V::Inst(raw_sync), V::Inst(trailing_sync)) =
-                (base, sync, trail)
-            else {
-                unreachable!()
-            };
-            ExchangeSite {
-                block: b,
-                bank_add,
-                stores: [store, 0],
-                store_count: 1,
-                raw_sync,
-                trailing_sync,
-                pairs: 1,
-            }
-        };
-        let anchor = exchange(&mut s, zero);
-        let handle = s.m.undef(s.t.handle);
-        let offset = s.m.undef(s.t.i32);
-        let ret = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
-        let load = s.op(
-            b,
-            "bufferLoad.i32",
-            Attr::ReadOnly,
-            ret,
-            68,
-            &[handle, zero, offset],
-        );
-        let value = s.m.extract(b, load, 0);
-        let candidate = exchange(&mut s, value);
-        let sites = [anchor, candidate];
-        let mut banks = HashSet::from(sites.map(|site| site.bank_add));
-        let mut trailing = HashSet::from(sites.map(|site| site.trailing_sync));
-        let before = s.m.blocks[b].body.clone();
-
-        s.m.coalesce_exchanges(2, &sites, &mut banks, &mut trailing);
-
-        assert_eq!(s.m.blocks[b].body, before);
-        assert!(banks.contains(&candidate.bank_add));
-    }
 
     fn is_strict(strict: &[bool], value: V) -> bool {
         let V::Inst(i) = value else { unreachable!() };
@@ -2677,163 +2989,6 @@ mod tests {
             assert!(is_strict(&local, output));
             assert!(!is_strict(&local, denominator));
             assert!(!is_strict(&local, scale));
-        }
-    }
-
-    // A real compute shader with a skipped lane, a Proceed loop and a UAV
-    // sink for every committed field. No device or acceleration structure needed.
-    fn committed_query_fixture(bary: bool, end: f32) -> crate::emit::shader::Shader {
-        use crate::emit::shader::Shader;
-
-        let mut s = Shader::new(false);
-        s.threads = Some([64, 1, 1]);
-        let start = s.entry;
-        let (trace, walk, entry) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
-        let (scene, output) = (s.rtas_handle(0), s.root_uav_handle(0));
-        let (zero, flags, mask) = (s.m.i32(0), s.m.i32(0x200), s.m.i32(255));
-        let (z, one, tmax) = (s.m.f32(0), s.m.f32(1.0f32.to_bits()), s.m.f32(end.to_bits()));
-        let lane = s.op(start, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[zero]);
-        let run = s.m.cmp(start, pred::NE, lane, zero);
-        let rq = s.op(start, "allocateRayQuery", Attr::NoUnwind, s.t.i32, 178, &[flags]);
-        s.m.terminate(start, Term::CondBr(run, trace, entry));
-        s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, s.t.void, 179,
-            &[rq, scene, flags, mask, z, z, z, z, z, z, one, tmax]);
-        s.m.terminate(trace, Term::Br(walk));
-        let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, s.t.i1, 180, &[rq]);
-        s.m.terminate(walk, Term::CondBr(more, walk, entry));
-        let (join, values) = s.committed_record(entry, run, rq, bary);
-        // Keep every field live, including the unshifted diagnostic geometry index.
-        let (undef, x, align) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
-        for (i, &v) in values.iter().enumerate() {
-            let data = match s.m.type_of(v) {
-                t if t == s.t.i1 => s.m.cast(join, Cast::ZExt, v, s.t.i32),
-                t if t == s.t.f32 => s.m.cast(join, Cast::Bitcast, v, s.t.i32),
-                _ => v,
-            };
-            let at = s.m.i32(i as u32 * 4);
-            s.op(join, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140,
-                &[output, at, undef, data, undef, undef, undef, x, align]);
-        }
-        s.m.terminate(join, Term::Ret);
-        s
-    }
-
-    fn check_committed_query(m: &Module, start: usize, bary: bool) {
-        let Some(Term::CondBr(run, trace, entry)) = m.term(start) else { panic!() };
-        let rq = m.blocks[trace].body.iter().find_map(|&id| {
-            let Op::Call(_, args) = &m.insts[id as usize].op else { return None };
-            (m.int_value(args[0]) == Some(179)).then(|| args[1])
-        }).expect("trace before committed reads");
-        let Some(Term::CondBr(gate, test, join)) = m.term(entry) else { panic!() };
-        assert_eq!(gate, run);
-        let Some(Term::CondBr(V::Inst(cond), read, miss)) = m.term(test) else { panic!() };
-        assert_eq!(miss, join);
-        let Op::Cmp(pred::EQ, V::Inst(status), one) = m.insts[cond as usize].op else { panic!() };
-        assert_eq!(m.int_value(one), Some(1));
-        let Op::Call(_, args) = &m.insts[status as usize].op else { panic!() };
-        assert_eq!(m.int_value(args[0]), Some(184));
-        assert_eq!(args[1], rq);
-
-        // Neither guarded block may have another way in, even if a pass
-        // duplicates or redirects an edge without moving the getter itself.
-        for (block, predecessor) in [(test, entry), (read, test)] {
-            for (i, b) in m.blocks.iter().enumerate() {
-                if successors(b.term).contains(&block) {
-                    assert_eq!(i, predecessor);
-                }
-            }
-        }
-        let phis = &m.blocks[join].phis;
-        assert_eq!(phis.len(), 9 + 2 * usize::from(bary));
-        for (index, &id) in phis.iter().enumerate() {
-            let Op::Phi(edges) = &m.insts[id as usize].op else { panic!() };
-            let from = |b| edges.iter().find(|e| e.1 == b).unwrap().0;
-            assert_eq!(edges.len(), 3);
-            let default = from(entry);
-            assert!(m.int_value(default) == Some(0) || m.f32_value(default).map(f32::to_bits) == Some(0));
-            if index == 0 {
-                assert_eq!(from(read), V::Inst(cond));
-            }
-            if index == 1 {
-                let V::Inst(t) = from(test) else { panic!() };
-                let Op::Call(_, args) = &m.insts[t as usize].op else { panic!() };
-                assert_eq!(m.int_value(args[0]), Some(200));
-                assert_eq!(from(test), from(read)); // RayT remains valid on a miss.
-            } else {
-                assert_eq!(from(test), default);
-            }
-        }
-
-        let mut reads = Vec::new();
-        for (block, body) in m.blocks.iter().enumerate() {
-            for &id in &body.body {
-                let Op::Call(f, args) = &m.insts[id as usize].op else { continue };
-                if !m.funcs[*f as usize].name.starts_with("dx.op.rayQuery_State") {
-                    continue;
-                }
-                let op = m.int_value(args[0]).unwrap();
-                assert_eq!(args[1], rq);
-                assert_eq!(block, if matches!(op, 184 | 200) { test } else { read }, "opcode {op}");
-                reads.push(op);
-            }
-        }
-        for op in [184, 192, 200, 207, 208, 209, 210, 215] {
-            assert!(reads.contains(&op), "missing opcode {op}");
-        }
-        assert_eq!(reads.iter().filter(|&&op| op == 194).count(), 2 * usize::from(bary));
-    }
-
-    #[test]
-    fn committed_triangle_reads_stay_behind_the_hit_branch() {
-        use crate::emit::{self, validator::Validator};
-
-        // The host selectors are process-wide. Exercise the release profiles
-        // without changing the settings of concurrently running tests.
-        const PROFILE: &str = "TEST_COMMITTED_QUERY_PROFILE";
-        let Ok(profile) = std::env::var(PROFILE) else {
-            let thread = std::thread::current();
-            let name = thread.name().unwrap();
-            for profile in emit::key::PROFILES {
-                let result = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", name])
-                    .env(PROFILE, profile)
-                    .env_remove("LARP_SHADER_OPT")
-                    .env_remove("LARP_AMD_FAST_FP")
-                    .output()
-                    .unwrap();
-                let output = String::from_utf8_lossy(&result.stdout);
-                assert!(
-                    result.status.success() && output.contains("1 passed"),
-                    "{profile}: {output}{}",
-                    String::from_utf8_lossy(&result.stderr)
-                );
-            }
-            return;
-        };
-        let amd = profile != "nvidia";
-        emit::set_host_nvidia(!amd);
-        emit::set_host_amd(amd);
-        emit::set_host_max_wave(if amd { 64 } else { 32 });
-        emit::set_host_rdna2(profile == "amd-rdna2");
-        emit::set_host_rx_9000(0x1002, if profile == "amd-rdna4" { 0x7550 } else { 0 });
-        emit::set_translator_facts(emit::TranslatorFacts { wine: profile == "amd-wine", ..Default::default() });
-        let mut validator = Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
-        for (bary, end) in [(false, 1.0f32), (true, 1.0), (false, 0.0), (true, 0.0)] {
-            let mut s = committed_query_fixture(bary, end);
-            check_committed_query(&s.m, s.entry, bary);
-            let m = &mut s.m;
-            let fast = emit::shader_opt() & emit::FAST_FP != 0;
-            m.set_fast_fp(fast);
-            m.set_allow_fmad_contract(fast);
-            m.optimise(emit::shader_opt() & opt::MODULE);
-            m.guard_material_work();
-            check_committed_query(m, s.entry, bary);
-
-            // Validate a fresh copy through the normal finish path.
-            let mut dxil = committed_query_fixture(bary, end).finish();
-            if let Some(v) = &mut validator {
-                v.validate(&mut dxil).unwrap();
-            }
         }
     }
 
@@ -2916,117 +3071,8 @@ mod tests {
         m.set_phi(p_outer, vec![(zero, entry), (next, latch)]);
         m.set_phi(p_inner, vec![(p_outer, outer), (next, latch)]);
 
-        m.skip_empty_edges();
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
-    }
-
-    #[test]
-    fn empty_edge_blocks_are_left_out() {
-        let mut m = Module::default();
-        let i32t = m.int(32);
-        let void = m.void();
-        let fty = m.func_ty(i32t, vec![i32t, i32t]);
-        let f = m.function("dx.op.synthetic", fty, Some(Attr::ReadNone), false);
-        let main_ty = m.func_ty(void, vec![]);
-        m.function("main", main_ty, None, true);
-        let (b0, e1, b2, e2, j, e3, k) = (
-            m.new_block(),
-            m.new_block(),
-            m.new_block(),
-            m.new_block(),
-            m.new_block(),
-            m.new_block(),
-            m.new_block(),
-        );
-        let (zero, one) = (m.i32(0), m.i32(1));
-        let c = m.cmp(b0, pred::EQ, zero, one);
-        m.terminate(b0, Term::CondBr(c, e1, b2));
-        m.terminate(e1, Term::Br(j));
-        let x = m.call(b2, f, vec![zero, one]);
-        m.terminate(b2, Term::Br(e2));
-        m.terminate(e2, Term::Br(j));
-        let p = m.phi(j, i32t);
-        m.set_phi(p, vec![(zero, e1), (x, e2)]);
-        // j also reaches k directly: its edge block on the other side stays
-        m.terminate(j, Term::CondBr(c, e3, k));
-        m.terminate(e3, Term::Br(k));
-        let q = m.phi(k, i32t);
-        m.set_phi(q, vec![(p, e3), (one, j)]);
-        let _ = m.call(k, f, vec![q, p]);
-        m.terminate(k, Term::Ret);
-        m.skip_empty_edges();
-        assert!(matches!(m.blocks[b0].term, Some(Term::CondBr(_, t, f)) if t == j && f == b2));
-        assert!(matches!(m.blocks[b2].term, Some(Term::Br(t)) if t == j));
-        let V::Inst(pi) = p else { unreachable!() };
-        let Op::Phi(inc) = &m.insts[pi as usize].op else { panic!() };
-        assert_eq!(inc.iter().map(|&(_, b)| b).collect::<Vec<_>>(), [b0, b2]);
-        assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
-        assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
-        let _ = m.write();
-    }
-
-    #[test]
-    fn empty_chains_keep_entry_phis_and_cycles() {
-        for (first, second) in [(1, 2), (2, 1)] {
-            let mut m = Module::default();
-            for _ in 0..5 { m.new_block(); }
-            m.terminate(0, Term::Br(first));
-            m.terminate(first, Term::Br(second));
-            m.terminate(second, Term::Br(3));
-            let ty = m.int(32);
-            let z = m.i32(0);
-            let phi = m.phi(3, ty);
-            m.set_phi(phi, vec![(z, second)]);
-            m.terminate(3, Term::Br(4));
-            m.terminate(4, Term::Br(4));
-            m.skip_empty_edges();
-            assert_eq!(m.reachable_graph().0, [0, 3, 4]);
-            assert!(matches!(m.blocks[1].term, Some(Term::Ret)));
-            assert!(matches!(m.blocks[2].term, Some(Term::Ret)));
-            let V::Inst(id) = phi else { unreachable!() };
-            assert!(matches!(&m.insts[id as usize].op, Op::Phi(v) if v == &[(z, 0)]));
-        }
-        let mut m = Module::default();
-        for _ in 0..3 { m.new_block(); }
-        let c = m.bool(true);
-        m.terminate(0, Term::CondBr(c, 1, 1));
-        m.terminate(1, Term::Br(2));
-        m.terminate(2, Term::Br(1));
-        m.skip_empty_edges();
-        assert_eq!(m.reachable_graph().0, [0, 1, 2]);
-    }
-
-    #[test]
-    fn bypassed_back_edge_is_repaired_before_loop_shaping() {
-        let mut m = Module::default();
-        for _ in 0..7 { m.new_block(); }
-        let c = m.bool(true);
-        let z = m.i32(0);
-        let one = m.i32(1);
-        let ty = m.int(32);
-        let phi = m.phi(1, ty);
-        m.set_phi(phi, vec![(z, 0), (z, 4), (one, 5)]);
-        m.terminate(0, Term::Br(1));
-        m.terminate(1, Term::CondBr(c, 2, 3));
-        m.terminate(2, Term::CondBr(c, 4, 6));
-        m.terminate(3, Term::CondBr(c, 6, 5));
-        m.terminate(4, Term::Br(1));
-        m.terminate(5, Term::Br(1));
-        m.terminate(6, Term::Ret);
-        m.skip_empty_edges();
-        assert_eq!(m.reachable_graph().1[1].len(), 3);
-        m.single_latches();
-        assert_eq!(m.reachable_graph().1[1].len(), 2);
-        m.shape_loops_now();
-        let (order, preds) = m.reachable_graph();
-        for b in order {
-            assert!(!matches!(b, 4 | 5));
-            for &id in &m.blocks[b].phis {
-                let Op::Phi(inputs) = &m.insts[id as usize].op else { unreachable!() };
-                assert!(inputs.iter().all(|(_, from)| preds[b].contains(from)));
-            }
-        }
     }
 }

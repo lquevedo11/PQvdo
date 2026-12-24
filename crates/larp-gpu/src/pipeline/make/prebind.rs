@@ -15,9 +15,47 @@ use super::{HostPipeline, Pending, startup_active};
 
 const SLOW: Duration = Duration::from_millis(1);
 
+/// Which kept pipelines the startup workers bind once (`LARP_PSO_PREBIND`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Which {
+    None,
+    /// `drawn`: the compute pipelines and those drawn in an earlier run. The
+    /// driver puts a bound pipeline's code on the card: all ~17,000 kept took
+    /// 444 MB there (RTX 5070, 15 December 2026), most of it never drawn.
+    Drawn,
+    /// `1`: every kept one.
+    All,
+}
+
+fn parse(asked: Option<&str>) -> Which {
+    match asked.map(str::trim) {
+        Some("1") => Which::All,
+        Some(v) if v.eq_ignore_ascii_case("drawn") => Which::Drawn,
+        _ => Which::None,
+    }
+}
+
+fn which() -> Which {
+    static WHICH: OnceLock<Which> = OnceLock::new();
+    *WHICH.get_or_init(|| parse(std::env::var("LARP_PSO_PREBIND").ok().as_deref()))
+}
+
 pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_PSO_PREBIND").is_some_and(|v| v == "1"))
+    which() != Which::None
+}
+
+/// Whether a kept pipeline is bound at the start: `used` for a compute
+/// pipeline or one drawn in an earlier run.
+pub(super) fn wants(used: bool) -> bool {
+    wanted(which(), used)
+}
+
+fn wanted(which: Which, used: bool) -> bool {
+    match which {
+        Which::None => false,
+        Which::Drawn => used,
+        Which::All => true,
+    }
 }
 
 fn eligible(pending: &Pending) -> bool {
@@ -64,14 +102,10 @@ fn exercise(
     };
     // A request may have arrived during setup. Close even an empty list.
     if eligible(pending) {
-        // This is the PSO's first bind, so it takes the same turn as a title
-        // list's (`FirstBind`). The time is the call's own, without the wait.
-        *elapsed = Some(p.first_bind.run(p.pso.as_raw() as usize, || {
-            let start = Instant::now();
-            // SAFETY: an open direct list and a live PSO of its device.
-            unsafe { scratch.list.SetPipelineState(&p.pso) };
-            start.elapsed()
-        }));
+        let start = Instant::now();
+        // SAFETY: an open direct list and a live PSO of its device.
+        unsafe { scratch.list.SetPipelineState(&p.pso) };
+        *elapsed = Some(start.elapsed());
     }
     // SAFETY: exactly one close per open. SetPipelineState returns void,
     // so count a successful warm only if Close also succeeded.
@@ -211,6 +245,21 @@ pub(super) fn finish() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_used_pipelines_are_bound_when_asked_for_the_drawn_ones() {
+        for (asked, which) in [
+            (None, Which::None),
+            (Some(""), Which::None),
+            (Some("0"), Which::None),
+            (Some("1"), Which::All),
+            (Some(" Drawn "), Which::Drawn),
+        ] {
+            assert_eq!(parse(asked), which, "{asked:?}");
+        }
+        assert_eq!([Which::None, Which::Drawn, Which::All].map(|w| wanted(w, true)), [false, true, true]);
+        assert_eq!([Which::None, Which::Drawn, Which::All].map(|w| wanted(w, false)), [false, false, true]);
+    }
 
     #[test]
     fn setup_failure_cancelled_bind_and_failed_close_have_distinct_counts() {

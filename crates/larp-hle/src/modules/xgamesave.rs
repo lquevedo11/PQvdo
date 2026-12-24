@@ -1562,9 +1562,15 @@ extern "system" fn submit_async(
     };
     // Cancellation ends the wait, not the accepted commit. A callback
     // entering the FIFO must already be behind this snapshot.
+    let asked = std::time::Instant::now();
     SAVES.schedule(
         || xasync::pending_status(block, identity),
-        move |turn| snapshot.apply(turn),
+        move |turn| {
+            let hr = snapshot.apply(turn);
+            let bytes: usize = snapshot.changes.iter().filter_map(|(_, data)| data.as_ref().map(Vec::len)).sum();
+            tracing::info!("game save: {} written ({} blobs, {bytes} bytes): {hr:#010x} after {} ms", snapshot.name, snapshot.changes.len(), asked.elapsed().as_millis());
+            hr
+        },
     )
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {

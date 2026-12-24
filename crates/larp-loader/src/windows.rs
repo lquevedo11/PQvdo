@@ -10,7 +10,10 @@ use std::sync::atomic::AtomicU64;
 use anyhow::{Context, Result, bail};
 use larp_pe::{ImageInfo, ImportSymbol};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleHandleExW, GetModuleHandleW, GetProcAddress, LoadLibraryExW,
+};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
@@ -94,6 +97,36 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     );
     crate::threads::mapped(&loaded);
     Ok(loaded)
+}
+
+/// The process's own program as a title image: Windows started it
+/// (`hustler-pc`, `system::program`), so it is mapped, has the first
+/// thread-local index and hears of threads from Windows itself. `info` tells
+/// what the original asks for; its slots are not bound yet. `path` is the
+/// original's file.
+pub fn own_program(info: ImageInfo, path: PathBuf) -> Result<LoadedImage> {
+    // SAFETY: the handle of the process's program; no reference is taken.
+    let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+    crate::tls::own_program();
+    let own = LoadedImage { module, path, info };
+    // SAFETY: mapped, and none of its code has run.
+    unsafe { crate::console_insn::patch_clzero_loops(own.base(), &own.info) }?;
+    Ok(own)
+}
+
+/// The module this code is in: our program, or our library beside the
+/// title's own.
+pub fn own_module() -> usize {
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: a lookup by an address of ours that takes no reference.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            own_module as *const () as *const u16,
+            &mut module,
+        )
+    };
+    module as usize
 }
 
 /// Maps the DLLs the title ships in `title_dir` that `main` imports,
@@ -189,8 +222,10 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
         return Ok(());
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
+    // (A virus scanner looks into a new library before anybody may rename it.)
+    let patience = larp_core::patience::Patience::of(std::time::Duration::from_secs(10));
+    patience.with(|| std::fs::write(&tmp, bytes)).with_context(|| format!("writing {}", tmp.display()))?;
+    patience.with(|| std::fs::rename(&tmp, path)).with_context(|| format!("renaming to {}", path.display()))?;
     Ok(())
 }
 
@@ -507,6 +542,25 @@ impl LoadedImage {
                 Ok(unsafe { entry(std::ptr::null_mut()) })
             })
             .context("spawning title main thread")
+    }
+
+    /// [`Self::spawn_main`] for the process's own program ([`own_program`]),
+    /// on the thread Windows started for its beginning: `on_start` runs,
+    /// `dlls` are attached in order, and the address of the title's own
+    /// beginning is returned, to go on at.
+    ///
+    /// # Safety
+    /// Runs title code. Imports of the image and of `dlls` must be bound.
+    pub unsafe fn enter(&self, dlls: &[(String, LoadedImage)], on_start: fn()) -> Result<usize> {
+        if self.info.entry_rva == 0 {
+            bail!("image has no entry point");
+        }
+        on_start();
+        for (name, dll) in dlls {
+            // SAFETY: forwarded from the caller.
+            unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
+        }
+        Ok(self.base() + self.info.entry_rva as usize)
     }
 
     /// Unmaps the image.

@@ -75,19 +75,24 @@ extern "system" fn launch_new_game(
     _user: *const c_void,
 ) {
     let (exe, args) = (text(exe).unwrap_or_default(), text(args).unwrap_or_default());
+    begin_anew(&exe, &args);
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Ends the title and starts it again as `exe` (none: as it is) with `args`; returns while it is suspended.
+pub fn begin_anew(exe: &str, args: &str) {
     tracing::info!(exe, args, "XLaunchNewGame: relaunching");
     let current = runtime::main_image()
         .and_then(runtime::image_path)
         .unwrap_or_default();
     let ours: Vec<_> = std::env::args_os().skip(1).collect();
-    let command = relaunch_args(ours, current.as_os_str(), &exe, &args);
+    let command = relaunch_args(ours, current.as_os_str(), exe, args);
     super::lifecycle::end_title(
         "XLaunchNewGame",
         Box::new(move || super::lifecycle::relaunch(command)),
     );
-    loop {
-        std::thread::park();
-    }
 }
 
 /// Our own arguments for the relaunch: the title's executable replaced by

@@ -4,7 +4,7 @@
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout) and `..\..\shader-replace` from it (the
-//! build tree: the executable is `target\<target>\<profile>\vodka.exe`,
+//! build tree: the executable is `target\<target>\<profile>\hustler.exe`,
 //! and the build compiles the replacements into `target\shader-replace`).
 //! `larp run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):
@@ -34,6 +34,14 @@
 //! view heap by index, which the layer shows in their slots (`crate::rt`
 //! "heap slots").
 //!
+//! `<hash>.<stage>.like` beside a container says the code was written against
+//! the translation as the layer itself makes it, with every binding it takes
+//! out of the tables (promoted) and the same registers. It holds the
+//! [`fingerprint`] of that interface. Such a program keeps the translation's
+//! [`HostShader`] whole; [`alike`] swaps the code alone, and only where the
+//! fingerprints agree. Other switches, another card or another version of the
+//! translator give another interface: then the translation runs.
+//!
 //! A program that does not translate has no interface to take. Its
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
@@ -44,6 +52,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use crate::native_pack::{Form, Pack};
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
@@ -51,8 +60,10 @@ use larp_shader::emit::{
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
-/// The stages a replacement can be for, as the layer names them.
-const STAGES: [(&str, ShaderKind); 4] = [
+/// The stages a replacement can be for, as the layer names them; `quad` is a pixel program's
+/// quad mask variant (`crate::pipeline::Shader::quad_translated`).
+const STAGES: [(&str, ShaderKind); 5] = [
+    ("quad", ShaderKind::Pixel),
     ("vertex", ShaderKind::Vertex),
     ("pixel", ShaderKind::Pixel),
     ("compute", ShaderKind::Compute),
@@ -353,84 +364,50 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
 
-/// The bundled pixel programs that read a road's normal maps without the
-/// title's upscaler bias (#4431, #5267), by the digest in their container.
-/// They hold the portable view heap's slots as constants (like most of the
-/// folder, see `view_heap_layout.hlsli`) and are right only where the material
-/// samplers carry that bias whole. A file of the player's own has another
-/// digest and is always used. `shipped_replacements` in
-/// `tests/v072_cache_compat.rs` fails when a built file has another digest than
-/// the one here.
-const ROADS: &[(ReplacementKey, [u8; 16])] = &[
-    ((ReplacementHash(0xd4f7_cbbb_f181_e452), "pixel"), [
-        0x36, 0xd5, 0xfa, 0x16, 0x4c, 0x68, 0xb0, 0x8f, 0x98, 0x6c, 0x51, 0xf0, 0x30, 0xb8, 0x62, 0x65,
-    ]),
-];
-
-fn packaged_road(key: ReplacementKey, bytes: &[u8]) -> bool {
-    ROADS.iter().any(|(road, digest)| *road == key && bytes.get(4..20) == Some(digest))
-}
-
-/// The slots are 0 and 1 in an offline translation told no layout: it keeps the
-/// translation. A lookup never asks the card (`larp translate` has none open).
-/// The game settles the slots before its first (`Shader::translated_slow`).
-fn road_supported(null: u32, heap_view: u32, whole_bias: bool) -> bool {
-    null == 999_999 && heap_view == 606_783 && whole_bias
-}
-
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
-// for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect,
-// updated for #3916 wide lighting tiles). load() validates the container and
-// recalculates this digest. Older packs, custom replacements and other compiler
-// outputs keep the guarded path.
+// for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect).
+// load() validates the container and recalculates this digest. Older packs,
+// custom replacements and other compiler outputs keep the guarded path.
 const STRUCTURED_SHADOW: [u8; 16] = [
-    0xaf, 0xb9, 0xf2, 0x64, 0x64, 0xb9, 0x07, 0xde, 0x1f, 0x59, 0x15, 0x91, 0xde, 0xbd, 0xa6, 0x0b,
+    0x81, 0xe6, 0xd9, 0xbc, 0xb4, 0xe0, 0x88, 0x58, 0x03, 0xea, 0x12, 0x92, 0xe8, 0x74, 0x84, 0xa3,
 ];
 
 fn structured_shadow(bytes: &[u8]) -> bool {
     bytes.len() == 40_636 && bytes[4..20] == STRUCTURED_SHADOW
 }
 
-// #4902: pre-v0.9.0 replacements share an 8-bit tile column with the old
-// translator. Refuse only known binaries, so custom wide-tile builds still
-// work. Size is a cheap filter, never evidence without the full BLAKE3 digest.
-// v0.8.1 writer, readers and both shadow variants, then two older writers.
-const LEGACY_TILE_DXIL: &[(usize, &str)] = &[
-    (300_020, "5fe06ae9c0a0377c5e9d692313bcf571d71ebe325af4b6150d550f23f230f17a"), // 1250dc0656b3c091
-    (40_456, "b25889e0dae4ea5b09da4c32b3a8eb015fda98d7c4005afdcf25750d08d9c86c"), // 17829ac71aab4e8d
-    (40_636, "03cea6971f8412b576b323b0c4b965f6e5ecf61cc73e3813fef27e65cd3347cb"), // 191ecaed66eea3b1
-    (289_836, "1c8aa6fe2cd28629dc37f747275d893654261acb493363c663e113e4abee5158"), // 221925bf9ed4e06e
-    (206_220, "0d4d4bde8430c2f8f64155a24fa78ed4834c77853af6610e9c63e4d4245cb4e5"), // 22f3f0f74693bff9
-    (200_448, "0ad8cf4981adeb2674a77f2f0956c93a53972cc02dec5276d2b7fda75f855528"), // 534b3645dd344ab2
-    (245_936, "90634740da783dd9c086d9894b7b5ed975f6578172e0dc5ee5c614bd60243a77"), // 693d1d787d4a22eb
-    (333_200, "e76243686274626c9c66bffeced1221ae5a1a80c4d8e3bbbb16120370f513144"), // 7ec122fc9eedf367
-    (219_156, "a41160ef01a098a5fdf4193136fae6da8cc9dbb6d5deb4193b6dd2ec2b52998b"), // 813783478ebb80e6
-    (30_476, "2d5934c1f54dc3d05342cbff557f9ec00a45808862f93ce0261cec921cd179fa"), // a1b20bc47e3c9597
-    (243_600, "0f3ee7c5a76226881e06a2c9b3eb5d86b2c3f08b6c66bade73cf3fa7c3ebf27a"), // a41f0b553a07e79d
-    (42_268, "b2324d3152a35aec70ce801bae34ffdb52feb93ebbac4b4113fe7d5946c22787"), // afeea48bbb9913ad
-    (12_556, "1aff90e87cb39848472d20bba7fd0a6dcb4b37c489a092626a3a2b4d4d9a614c"), // b8f3f7979d6bbc50
-    (31_552, "f9490cf2c43ba8e80336bd4de589f1d0d294c3cae8d115efe54c9b52817815b6"), // e8c962358d862e3f
-    (279_560, "d0b0f5d4e3003c24f989b831f47c7cf28bb7b8be35280ca871e4f6b3b1c343ab"), // fb515ca95d694c18
-    (327_640, "3ff0d9f8a2da491ad60b28ee50d1464c89e0e95e8d1817621178370996a4f918"), // ffd9788ba9fec033
-    (113_784, "c1c10edf3a19db0a4be9cf2f7dbe5873ebda73615196d6825b6da6119ecbef5d"), // nvidia-od/191ecaed66eea3b1
-    (12_584, "3a6e1934f002089ab1c246c7460138757cd4c3989649a34a595bba84046d8eed"), // b8f3f7979d6bbc50 (larp-60fps)
-    (12_540, "2327e32c3b4c18f732164daf305e0bdccce16985ef313505f31c81bcde8b61b5"), // heap-2097152/b8f3f7979d6bbc50 (LarpCity 1.3.1)
-];
-
-fn legacy_tile_dxil(bytes: &[u8]) -> bool {
-    LEGACY_TILE_DXIL.iter().any(|&(size, digest)| {
-        bytes.len() == size && blake3::hash(bytes).to_hex().as_str() == digest
+/// Called with the selected DXGI adapter, before preparation or gameplay workers start.
+pub(crate) fn needs_shadow_od(vendor: u32, wine: bool, name: &str, umd: impl FnOnce() -> Option<u64>) -> bool {
+    if vendor != 0x10de || wine {
+        return false;
+    }
+    let name = name.to_ascii_uppercase();
+    let mut words = name.split_ascii_whitespace();
+    let blackwell = words.clone().any(|word| word == "BLACKWELL")
+        || (!words.clone().any(|word| matches!(word, "ADA" | "QUADRO"))
+            && words.any(|word| word == "RTX")
+            && words.next().is_some_and(|model| {
+                let digits = model.strip_suffix("TI").or_else(|| model.strip_suffix('D')).unwrap_or(model);
+                matches!(digits.as_bytes(), [b'5', b'0', b'1'..=b'9', b'0'..=b'9'])
+            }));
+    if !blackwell {
+        return false;
+    }
+    // DXGI 32.0.16.1692 corresponds to NVIDIA 616.92.
+    umd().is_some_and(|version| {
+        let build = ((version >> 16) & 0xffff) as u32;
+        let revision = (version & 0xffff) as u32;
+        revision < 10_000 && (61600..62100).contains(&((build % 10) * 10_000 + revision))
     })
 }
 
-const SHADOW_OD_PATH: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
-
-/// `CS_GenerateMaterialMasks`, one of the five programs with a raw form (`crate::rrraw`).
-const RAW_MATERIAL: ReplacementKey = (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute");
-
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
-    // The folder opens before adapter selection. Only the affected host activates this file.
+    /// Code written against the translation's own interface, with that interface's fingerprint.
+    alike: HashMap<ReplacementKey, (String, File)>,
+    /// The native programs of the whole game, read one by one as they are needed (`native.pack`).
+    pack: Option<Pack>,
+    // The folder opens before adapter selection. Only the affected host reads this file.
     shadow_od: OnceLock<Option<File>>,
 }
 
@@ -516,13 +493,6 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
-        // rr-raw:begin
-        // The raw reflections run their own form of this program, made from the title's. Asked
-        // here: the folder is read before the settings are.
-        if key == RAW_MATERIAL && crate::rrraw::requested() {
-            return None;
-        }
-        // rr-raw:end
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
         }
@@ -532,13 +502,6 @@ impl Replacements {
             larp_shader::emit::host_max_wave(),
             larp_shader::emit::view_heap_limit(),
             larp_shader::emit::heap_view_slot(),
-        ) {
-            return None;
-        }
-        if packaged_road(key, &base.bytes) && !road_supported(
-            larp_shader::emit::view_heap_limit(),
-            larp_shader::emit::heap_view_slot(),
-            crate::sampler::upscaler_bias_is_whole(),
         ) {
             return None;
         }
@@ -564,6 +527,12 @@ impl Replacements {
                 }
             })
             .as_ref()
+    }
+
+    /// Whether a program written by hand for this card goes in the place of `key`'s in `form`: before a
+    /// native one of the pack, which is there for the cards and the forms it is not for.
+    fn by_hand(&self, key: ReplacementKey, form: Form) -> bool {
+        form.complete() && self.files.contains_key(&key) && self.active(key, crate::host::shadow_od()).is_some()
     }
 
     fn identity(&self, use_od: bool) -> [u8; 32] {
@@ -642,6 +611,21 @@ impl Replacements {
                 }
             }
         }
+        // (Nothing where there are none: the manifests of such folders stay good.)
+        let mut alike: Vec<_> = self.alike.iter().collect();
+        alike.sort_unstable_by_key(|(key, _)| (key.0.0, key.1));
+        for (key, (mark, file)) in alike {
+            hash.update(b"alike");
+            hash.update(&key.0.0.to_le_bytes());
+            hash.update(key.1.as_bytes());
+            hash.update(mark.as_bytes());
+            hash.update(&(file.bytes.len() as u64).to_le_bytes());
+            hash.update(&file.bytes);
+        }
+        if let Some(pack) = &self.pack {
+            hash.update(b"native.pack");
+            hash.update(pack.identity());
+        }
         *hash.finalize().as_bytes()
     }
 }
@@ -683,7 +667,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     for entry in entries {
         let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
         let path = entry.path();
-        if path.is_file() && !path.file_name().and_then(|n| n.to_str()).is_some_and(retired) {
+        if path.is_file() && !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| retired(n) || n == "native.pack") {
             paths.push(path);
         }
     }
@@ -700,13 +684,11 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "tuavs"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
-    let mut legacy = Vec::new();
+    let (likes, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "like"));
     for path in paths {
         match load_file(&path, bundled) {
             Ok((key, file)) => {
-                if key.1 == "compute" && legacy_tile_dxil(&file.bytes) {
-                    legacy.push(format!("{}.compute.dxil", key.0));
-                }
                 files.insert(key, file);
             }
             Err(why) => {
@@ -715,22 +697,29 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             }
         }
     }
-    // The guarded variant is normally loaded only after adapter selection.
-    // Check it here too, before either preparation or gameplay can start.
-    let od = dir.join(SHADOW_OD_PATH);
-    if od.metadata().is_ok_and(|meta| {
-        meta.is_file() && LEGACY_TILE_DXIL.iter().any(|&(size, _)| meta.len() == size as u64)
-    }) && std::fs::read(od).is_ok_and(|bytes| legacy_tile_dxil(&bytes)) {
-        legacy.push(SHADOW_OD_PATH.to_owned());
-    }
-    if !legacy.is_empty() {
-        return Err(format!(
-            "Incompatible lighting-tile shaders: older shaders use an 8-bit tile layout. \
-             This polar.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal \
-             shadow striping and broken lighting. Restore polar.exe and shader-replace/ together \
-             from the same complete Polar package. Folder {}. Affected files: {}",
-            dir.display(), legacy.join(", ")
-        ));
+    // Programs that keep the translation's interface leave the list of those that do not: what is
+    // replaced the old way is translated with nothing promoted (`shader_cache::replacement_abi`).
+    let mut alike = HashMap::new();
+    for path in likes {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let taken = key(name, ".like")
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<stage>.like".to_owned())
+            .and_then(|(hash, stage, _)| {
+                let key = (hash, stage);
+                let file = files
+                    .remove(&key)
+                    .ok_or_else(|| format!("a fingerprint with no usable {}.{}.dxil beside it", key.0, key.1))?;
+                let mark = std::fs::read_to_string(&path).map_err(|e| format!("unreadable: {e}"))?.trim().to_owned();
+                if mark.len() != 32 || !mark.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("not a fingerprint of 32 hex digits".to_owned());
+                }
+                alike.insert(key, (mark, file));
+                Ok(())
+            });
+        if let Err(why) = taken {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+        }
     }
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -902,20 +891,36 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         tracing::warn!(
             file = %file.path.display(),
             "shader replacement refused: {why}. \
-             Using the translation. Extract the whole Polar package again."
+             Using the translation. Extract the full Polar zip again."
         );
         false
     });
+    let pack = Pack::open(&dir.join("native.pack")).unwrap_or_else(|why| {
+        refused += 1;
+        tracing::warn!(folder = %dir.display(), "native.pack refused: {why}; the translations are used");
+        None
+    });
+    // A program the pack has is translated as any other, and its code put in place of the translation's: an
+    // older replacement for it would have it translated with nothing promoted (as above).
+    if let Some(pack) = &pack {
+        for (hash, stage) in pack.usual() {
+            if let Some((stage, _)) = STAGES.get(usize::from(stage)) {
+                files.remove(&(ReplacementHash(hash), *stage));
+            }
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
+        packed = pack.as_ref().map_or(0, Pack::len),
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        alike = alike.len(),
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new() })
+    Ok(Replacements { files, alike, pack, shadow_od: OnceLock::new() })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1248,12 +1253,8 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
-    // The guarded variant may have changed since open().
-    let (key, file) = load_file(path, path.parent().and_then(Path::parent).is_some_and(bundled_dir))?;
-    if legacy_tile_dxil(&file.bytes) {
-        return Err("incompatible pre-v0.9.0 lighting-tile shader".to_owned());
-    }
-    Ok((key, file))
+    // The guarded variant is loaded lazily after adapter selection.
+    load_file(path, path.parent().and_then(Path::parent).is_some_and(bundled_dir))
 }
 
 fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
@@ -1301,6 +1302,16 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         interface: None,
     };
     Ok(((hash, stage), file))
+}
+
+/// The registers of the root space that the program in container `code` reads (`t`) or writes (`u`).
+pub(crate) fn bound(code: &[u8], class: char) -> Result<Vec<u32>, String> {
+    let c = Container::parse(code).map_err(|e| e.to_string())?;
+    let kinds = match class {
+        't' => 3..=5,
+        _ => 6..=9,
+    };
+    Ok(bindings(&c)?.iter().filter(|b| b.space == ROOT_CBV_SPACE && kinds.contains(&b.kind)).flat_map(|b| b.lower..=b.upper).collect())
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1632,6 +1643,196 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     Some(&file.path)
 }
 
+/// What a program was bound with, as 32 hex digits: the BLAKE3 of everything
+/// in `host` but its code. The dump of the named programs writes the same
+/// (`larp_shader`, `the_named_programs_are_written_out`).
+pub fn fingerprint(host: &HostShader) -> String {
+    let mut binds = host.clone();
+    binds.dxil = Vec::new();
+    // (12-19, M5 step 3) The direct-form marker is left out of the text while
+    // it is false, so every fingerprint made before the field existed (and
+    // every packed one) stays what it was; a direct form's own text names it.
+    let text = format!("{binds:?}").replace(", direct_tables: false", "");
+    blake3::hash(text.as_bytes()).to_hex()[..32].to_owned()
+}
+
+/// Programs that run our code with the translation's interface, and those whose fingerprint did not fit.
+static ALIKE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Programs taken whole from `native.pack`: their code and their bindings, the translator not asked.
+static WHOLE: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static WITHOUT_OURS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` as if there were no native programs (neither `native.pack` nor loose ones beside a
+/// fingerprint) on this thread: for the translation a native program is measured against
+/// (`LARP_NATIVE_TURNS=pack`, `crate::pipeline::host`).
+pub(crate) fn without_ours<T>(f: impl FnOnce() -> T) -> T {
+    let before = WITHOUT_OURS.replace(true);
+    let out = f();
+    WITHOUT_OURS.set(before);
+    out
+}
+
+/// Whether a pipeline made so far runs our own code for program `hash` of `stage` ([`note_running`]).
+pub(crate) fn runs_own(hash: &str, stage: &'static str) -> bool {
+    let map = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().is_some_and(|map| map.get(&(hash.to_owned(), stage)).is_some_and(|seen| seen & 1 != 0))
+}
+
+/// The program of console container `container` in `form` from `native.pack`, with what the host binds for
+/// it, if it stands there with bindings `decode` takes: those of this translator and its settings. `quad`:
+/// a pixel program's quad mask variant.
+pub(crate) fn packed(
+    container: &[u8],
+    quad: bool,
+    form: Form,
+    decode: impl FnOnce(&[u8]) -> Option<HostShader>,
+) -> Option<HostShader> {
+    if WITHOUT_OURS.get() {
+        return None;
+    }
+    let folder = FOLDER.get()?.as_ref().ok()?;
+    let pack = folder.pack.as_ref()?;
+    let hash = ReplacementHash::parse(&blake3::hash(container).to_hex()[..16])?;
+    let key = STAGES
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| (s.0 == "quad") == quad)
+        // (A loose file is there to be tried out in its place.)
+        .filter(|(_, s)| !folder.alike.contains_key(&(hash, s.0)))
+        .filter(|(_, s)| !folder.by_hand((hash, s.0), form))
+        .map(|(place, _)| (hash.0, place as u8, form))
+        .find(|&key| pack.mark(key).is_some())?;
+    let face = pack.face(key)?;
+    let Some(mut host) = decode(&face) else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                here = crate::shader_cache::settings(),
+                "native.pack's bindings are for another translator or other settings: its programs are translated and \
+                 compared before they are used (said once)"
+            );
+        });
+        return None;
+    };
+    host.dxil = pack.code(key).ok()?;
+    let n = WHOLE.fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(programs = n, "programs taken whole from native.pack, without the translator");
+    }
+    Some(host)
+}
+
+/// Puts our own code written against the translation's interface (a file with a `.like` file beside
+/// it, or a program of `native.pack`) in place of `host`'s, if the folder has it for this `form` of
+/// program `hash` of `stage` and the interface is the one it was written against. Nothing else of
+/// `host` changes.
+pub(crate) fn alike(hash: &str, stage: &str, form: Form, host: &mut HostShader) -> bool {
+    let Some(folder) = FOLDER.get().and_then(|f| f.as_ref().ok()) else { return false };
+    if folder.alike.is_empty() && folder.pack.is_none() || WITHOUT_OURS.get() {
+        return false;
+    }
+    let Some((hash_, place)) = ReplacementHash::parse(hash).zip(STAGES.iter().position(|s| s.0 == stage)) else {
+        return false;
+    };
+    if folder.by_hand((hash_, STAGES[place].0), form) {
+        return false;
+    }
+    let packed = (hash_.0, place as u8, form);
+    // (Taken whole from the pack already.)
+    if folder.pack.as_ref().is_some_and(|pack| pack.is(packed, &host.dxil)) {
+        return true;
+    }
+    // (A loose file, if there is one, comes first: for trying a program out.)
+    let loose = folder.alike.get(&(hash_, STAGES[place].0)).filter(|_| form.usual());
+    let Some(mark) = loose
+        .map(|(mark, _)| mark.clone())
+        .or_else(|| folder.pack.as_ref().and_then(|pack| pack.mark(packed)))
+    else {
+        return false;
+    };
+    let now = fingerprint(host);
+    if now != mark {
+        ALIKE[1].fetch_add(1, Relaxed);
+        tracing::warn!(hash, stage, ?form, now, written_for = mark, "native program not used: the translation binds otherwise here");
+        return false;
+    }
+    host.dxil = match (loose, &folder.pack) {
+        (Some((_, file)), _) => file.bytes.clone(),
+        (None, Some(pack)) => match pack.code(packed) {
+            Ok(code) => code,
+            Err(why) => {
+                ALIKE[1].fetch_add(1, Relaxed);
+                tracing::warn!(hash, stage, ?form, %why, "native program not used: it cannot be read from native.pack");
+                return false;
+            }
+        },
+        (None, None) => return false,
+    };
+    let n = ALIKE[0].fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(programs = n, not_used = ALIKE[1].load(Relaxed), "native programs in place, with the translation's bindings");
+    }
+    true
+}
+
+/// What the pipelines made so far run, by program: bit 0 our own code, bit 1 the translation's.
+static RUNNING: std::sync::Mutex<Option<HashMap<(String, &'static str), u8>>> = std::sync::Mutex::new(None);
+
+/// Whether `code` is what the folder holds for program `hash` of `stage`: a replacement or a
+/// native program.
+fn ours(folder: &Replacements, hash: &str, stage: &str, code: &[u8]) -> bool {
+    let Some((hash, place)) = ReplacementHash::parse(hash).zip(STAGES.iter().position(|s| s.0 == stage)) else {
+        return false;
+    };
+    let key = (hash, STAGES[place].0);
+    folder.alike.get(&key).is_some_and(|(_, file)| file.bytes == code)
+        || folder.files.get(&key).is_some_and(|file| file.bytes == code)
+        || folder.pack.as_ref().is_some_and(|pack| pack.holds(hash.0, place as u8, code))
+}
+
+/// [`alike`] for the half `stage` of a mesh and pixel pair joined with each other; `key` is the pair's
+/// `larp_shader::emit::link_key` for the mesh half, nought for the pixel half. Whether it is ours goes
+/// into the report of [`note_running`].
+pub(crate) fn alike_joined(hash: &str, stage: &'static str, key: u64, lean: bool, host: &mut HostShader) -> bool {
+    let own = ReplacementHash::parse(hash)
+        .is_some_and(|program| alike(&ReplacementHash(program.0 ^ key).to_string(), stage, Form::joined(lean), host));
+    note(hash, stage, own, "joined with its pixel program");
+    own
+}
+
+/// Told of each stage of a finished pipeline with the code it really runs: a layout without room
+/// for the direct bindings, a refusal or a joined pair puts the translation in the place of a native
+/// program, and nothing else says so. Said once a program, and only with a folder of native programs.
+pub(crate) fn note_running(hash: &str, stage: &'static str, code: Option<&[u8]>, why: &'static str) {
+    let Some(folder) = FOLDER.get().and_then(|f| f.as_ref().ok()).filter(|f| !f.alike.is_empty() || f.pack.is_some())
+    else {
+        return;
+    };
+    note(hash, stage, code.is_some_and(|code| ours(folder, hash, stage, code)), why);
+}
+
+fn note(hash: &str, stage: &'static str, own: bool, why: &'static str) {
+    let bit = if own { 1 } else { 2 };
+    let mut map = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    let seen = map.entry((hash.to_owned(), stage)).or_insert(0);
+    if *seen & bit != 0 {
+        return;
+    }
+    *seen |= bit;
+    if !own {
+        tracing::info!(hash, stage, why, "runs the translation's code");
+    }
+    let [native, translated] = [1, 2].map(|bit| map.values().filter(|seen| **seen & bit != 0).count());
+    if (native + translated).is_multiple_of(25) {
+        tracing::info!(native, translated, "programs in the pipelines made so far");
+    }
+}
+
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
 pub fn has(hash: &str, stage: &str) -> bool {
     file(hash, stage).is_some()
@@ -1706,6 +1907,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         promoted_table_uavs: Vec::new(),
         raw_uav_shift_base: 0,
         packed_shifts: false,
+        direct_tables: false,
     };
     for p in &native.layout {
         match p.root {
@@ -1805,7 +2007,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{File, ReplacementHash, Replacements, SHADOW, key, retired};
+    use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired};
     use std::sync::OnceLock;
 
     #[test]
@@ -1826,204 +2028,28 @@ mod tests {
     }
 
     #[test]
-    fn packaged_road_needs_the_portable_heap_layout_and_the_whole_bias() {
-        assert!(super::road_supported(999_999, 606_783, true));
-        for (null, heap_view, whole) in [
-            (999_999, 606_783, false),
-            (2_097_151, 1_703_935, true),
-            (999_999, 606_782, true),
-            // Half published, and not told at all.
-            (999_999, 1, true),
-            (0, 1, true),
-        ] {
-            assert!(!super::road_supported(null, heap_view, whole));
+    fn shadow_guard_requires_native_blackwell_and_an_affected_driver() {
+        let name = "NVIDIA GeForce RTX 5070 Ti";
+        let umd = |revision: u64| (32u64 << 48) | (16u64 << 16) | revision;
+        for (revision, expected) in [(1599, false), (1600, true), (1692, true), (2099, true), (2100, false)] {
+            assert_eq!(needs_shadow_od(0x10de, false, name, || Some(umd(revision))), expected);
         }
-        for (key, digest) in super::ROADS {
-            let mut bytes = vec![0; 32];
-            assert!(!super::packaged_road(*key, &bytes[..8]));
-            assert!(!super::packaged_road(*key, &bytes));
-            bytes[4..20].copy_from_slice(digest);
-            assert!(super::packaged_road(*key, &bytes));
-            assert!(!super::packaged_road((key.0, "compute"), &bytes));
+        assert!(!needs_shadow_od(0x10de, false, name, || None));
+        assert!(!needs_shadow_od(0x10de, false, name, || Some((15 << 16) | 9144)));
+        assert!(!needs_shadow_od(0x10de, true, name, || panic!("Wine")));
+        assert!(!needs_shadow_od(0x1002, false, name, || panic!("AMD")));
+        for other in ["RTX 4090", "Quadro RTX 5000", "RTX 5000 Ada Generation", "RTX 500", "RTX 50000"] {
+            assert!(!needs_shadow_od(0x10de, false, other, || panic!("{other}")));
         }
-    }
-
-    /// The selection and the warm manifest agree in each configuration, and a
-    /// file of the player's own is always used. The layout and the sampler
-    /// options are the process's: each case in a child of its own.
-    #[test]
-    fn packaged_road_selection_and_identity_follow_the_host() {
-        const CHILD: &str = "LARP_TEST_PACKAGED_ROAD";
-        // The null slot, texture_sharpness, manual_mip_bias, LARP_MIP_BIAS, used.
-        let cases = [
-            (999_999, 0, None, None, true),
-            (2_097_151, 0, None, None, false),
-            (999_999, 1, None, None, false),
-            (999_999, 2, None, None, false),
-            (999_999, 0, Some(0.0), Some("auto"), true),
-            (999_999, 0, Some(-0.5), None, false),
-            (999_999, 0, None, Some("-0.5"), false),
-        ];
-        let Ok(case) = std::env::var(CHILD) else {
-            for (n, case) in cases.iter().enumerate() {
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-                child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
-                child.env(CHILD, n.to_string()).env_remove(crate::mip_bias::SWITCH);
-                if let Some(value) = case.3 {
-                    child.env(crate::mip_bias::SWITCH, value);
-                }
-                let output = child.output().unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                assert!(
-                    output.status.success() && stdout.contains("1 passed;"),
-                    "{case:?}: {stdout}{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            return;
-        };
-        let (null, sharpness, manual, _, used) = cases[case.parse::<usize>().unwrap()];
-        crate::descriptor::translate_as_host(null);
-        crate::sampler::ask_texture_sharpness(sharpness);
-        crate::sampler::ask_manual_mip_bias(manual);
-        for (key, digest) in super::ROADS {
-            let folder = |packaged: Option<bool>| {
-                let mut files = std::collections::HashMap::from([((ReplacementHash(42), "pixel"), test_file(4))]);
-                if let Some(packaged) = packaged {
-                    let mut file = test_file(0);
-                    file.bytes = vec![7; 32];
-                    if packaged {
-                        file.bytes[4..20].copy_from_slice(digest);
-                    }
-                    files.insert(*key, file);
-                }
-                Replacements { files, shadow_od: OnceLock::new() }
-            };
-            let without = folder(None).identity(false);
-            assert_eq!(folder(Some(true)).active(*key, false).is_some(), used);
-            assert_eq!(folder(Some(true)).identity(false) != without, used);
-            assert!(folder(Some(false)).active(*key, false).is_some());
-            assert_ne!(folder(Some(false)).identity(false), without);
-        }
-    }
-
-    /// `larp translate` without a device or a layout: looking a replacement up
-    /// opens no device and tells the translator nothing, whatever the folder
-    /// holds. The folder, the layout and the device are the process's: each
-    /// case in a child of its own.
-    #[test]
-    fn replacement_lookup_asks_no_device_and_changes_no_limit() {
-        const CHILD: &str = "LARP_TEST_REPLACEMENT_LOOKUP";
-        // The file for the road program (none, ours, the player's own), the layout told, used.
-        let cases = [
-            (None, None, false),
-            (Some(true), None, false),
-            (Some(false), None, true),
-            (Some(true), Some(999_999), true),
-            (Some(true), Some(2_097_151), false),
-        ];
-        let Ok(case) = std::env::var(CHILD) else {
-            for (n, case) in cases.iter().enumerate() {
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-                    .env(CHILD, n.to_string())
-                    .env_remove(crate::mip_bias::SWITCH)
-                    .output()
-                    .unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                assert!(
-                    output.status.success() && stdout.contains("1 passed;"),
-                    "{case:?}: {stdout}{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            return;
-        };
-        let (packaged, layout, used) = cases[case.parse::<usize>().unwrap()];
-        crate::sampler::ask_texture_sharpness(0);
-        if let Some(null) = layout {
-            crate::descriptor::translate_as_host(null);
-        }
-        let (key, digest) = super::ROADS[0];
-        let mut files = std::collections::HashMap::new();
-        if let Some(packaged) = packaged {
-            let mut file = test_file(0);
-            file.bytes = vec![7; 32];
-            if packaged {
-                file.bytes[4..20].copy_from_slice(&digest);
-            }
-            files.insert(key, file);
-        }
-        assert!(super::FOLDER.set(Ok(Replacements { files, shadow_od: OnceLock::new() })).is_ok());
-        let told = || {
-            use larp_shader::emit;
-            (emit::view_heap_limit(), emit::view_title_limit(), emit::settings_generation())
-        };
-        let before = told();
-        assert_eq!((before.0, before.1 != 0), (layout.unwrap_or(0), layout.is_some()));
-        let hash = key.0.to_string();
-        assert_eq!(super::has(&hash, key.1), used);
-        let mut host = larp_shader::emit::host::stub_ps();
-        super::apply(&hash, key.1, &mut host);
-        super::untranslated(&hash, key.1);
-        super::identity();
-        assert_eq!(told(), before);
-        assert!(!crate::host::hardware_host_attempted());
-        assert!(!crate::vendor::selected());
-    }
-
-    /// The game's first lookup of any program waits for the probe, before the
-    /// bindings are chosen: with it after, a thread could see one limit of the
-    /// two, choose the translation's bindings and get the replacement's code.
-    #[test]
-    fn the_game_settles_the_view_heap_before_the_first_lookup() {
-        let source = include_str!("pipeline.rs");
-        let body = source.split_once("fn translated_slow(").unwrap().1.split_once("\n    }").unwrap().0;
-        let at = |call: &str| body.find(call).unwrap_or_else(|| panic!("missing {call}"));
-        let probe = at("crate::descriptor::host::probe_view_limit();");
-        for lookup in ["replacement_abi(", "untranslated(", "replace("] {
-            assert!(probe < at(lookup), "{lookup}");
+        for model in ["RTX 5060 Ti", "RTX 5070TI", "RTX 5090 Laptop GPU", "RTX PRO 6000 Blackwell"] {
+            assert!(needs_shadow_od(0x10de, false, model, || Some(umd(1692))));
         }
     }
 
     fn packaged_dir() -> std::path::PathBuf {
         std::env::var_os("LARP_SHADER_REPLACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/polar/shader-replace")
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/vodka-win64/shader-replace")
         })
-    }
-
-    #[test]
-    fn legacy_tiles_require_an_exact_digest_even_for_same_size_shadows() {
-        for &(size, digest) in super::LEGACY_TILE_DXIL {
-            assert!(blake3::Hash::from_hex(digest).is_ok());
-            assert!(!super::legacy_tile_dxil(&vec![0; size]));
-        }
-    }
-
-    // Real release fixtures stay outside the source tree. Check every
-    // reader independently so a working writer check cannot mask a gap.
-    #[test]
-    #[ignore = "set POLAR_LEGACY_SHADER_REPLACE_DIR to the v0.8.1 shader-replace folder"]
-    fn legacy_tile_pack_is_rejected_even_for_an_explicit_override() {
-        let dir = std::path::PathBuf::from(std::env::var_os("POLAR_LEGACY_SHADER_REPLACE_DIR").unwrap());
-        for bundled in [true, false] {
-            let error = super::read(&dir, bundled).err().expect("legacy pack accepted");
-            assert!(error.contains(&dir.display().to_string()));
-            assert!(error.contains("8-bit") && error.contains("9-bit") && error.contains("polar.exe"));
-            assert!(error.contains("b8f3f7979d6bbc50.compute.dxil"));
-            assert!(error.contains(super::SHADOW_OD_PATH));
-            assert_eq!(error.matches(".compute.dxil").count(), 17, "{error}");
-        }
-    }
-
-    #[test]
-    #[ignore = "requires the unpacked v0.9.0 release or LARP_SHADER_REPLACE"]
-    fn wide_tile_pack_is_accepted() {
-        let dir = packaged_dir();
-        let pack = super::read(&dir, true).unwrap();
-        assert!(pack.files.contains_key(&super::SHADOW));
-        assert!(pack.files.contains_key(&(ReplacementHash(0xb8f3_f797_9d6b_bc50), "compute")));
-        assert!(!super::legacy_tile_dxil(&std::fs::read(dir.join(super::SHADOW_OD_PATH)).unwrap()));
     }
 
     // #1107: verify the actual DXIL and its fixed bindings even on a
@@ -2058,9 +2084,7 @@ mod tests {
         let replacements = super::read(&dir, true).expect("read packaged shader replacements");
         let selected = |revision| {
             let umd = (32u64 << 48) | (16u64 << 16) | revision;
-            crate::vendor::HostPolicy::defaults(
-                crate::vendor::Vendor::Nvidia, 0, "NVIDIA GeForce RTX 5060 Ti", false, || Some(umd),
-            ).shadow_od
+            needs_shadow_od(0x10de, false, "NVIDIA GeForce RTX 5060 Ti", || Some(umd))
         };
         let name = "191ecaed66eea3b1.compute.dxil";
         let guarded = replacements.active(SHADOW, selected(1692));
@@ -2070,7 +2094,7 @@ mod tests {
         // selection logic. A stale allowlist must fail the structured case.
         match normal.bytes.len() {
             40_636 => {
-                assert_eq!(normal.bytes[4..20], 0xafb9f26464b907de1f591591debda60bu128.to_be_bytes());
+                assert_eq!(normal.bytes[4..20], 0x81e6d9bcb4e0885803ea1292e87484a3u128.to_be_bytes());
                 assert_eq!(guarded.expect("structured shader").path, normal.path);
                 assert_eq!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
                 assert!(replacements.shadow_od.get().is_none());
@@ -2230,8 +2254,17 @@ mod tests {
         let other = (ReplacementHash(42), "compute");
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
+            alike: std::collections::HashMap::new(),
+            pack: None,
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
         };
+        // Code with the translation's own bindings counts, and so does what it was written against.
+        let mut native = folder(1, None);
+        let without = native.identity(false);
+        native.alike.insert(other, ("0".repeat(32), file(5)));
+        let with = native.identity(false);
+        native.alike.insert(other, ("1".repeat(32), file(5)));
+        assert!(with != without && native.identity(false) != with);
         let mut portable = folder(1, None);
         let without_face = portable.identity(false);
         portable.files.insert(super::FACE_RIG, file(9));
@@ -2242,7 +2275,7 @@ mod tests {
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
         base.bytes.resize(40_636, 0);
-        base.bytes[4..20].copy_from_slice(&super::STRUCTURED_SHADOW);
+        base.bytes[4..20].copy_from_slice(&0x81e6d9bcb4e0885803ea1292e87484a3u128.to_be_bytes());
         assert!(std::ptr::eq(
             structured.active(SHADOW, true).unwrap(),
             structured.active(SHADOW, false).unwrap()
@@ -2272,63 +2305,15 @@ mod tests {
     }
 
     #[test]
-    fn material_masks_are_left_out_only_where_raw_reflections_are_asked_for() {
-        const CASE: &str = "LARP_TEST_RAW_MATERIAL";
-        let Ok(case) = std::env::var(CASE) else {
-            // The switch, Ray Reconstruction, and whether the run has raw reflections.
-            for case in ["0 1 0", "1 0 0", "1 1 1", "1 1 ends 1"] {
-                let mut word = case.split(' ');
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-                    .env(CASE, case)
-                    .env("LARP_RR_RAW", word.next().unwrap())
-                    .env("LARP_RR", word.next().unwrap())
-                    .env_remove("LARP_UPSCALER")
-                    .output()
-                    .unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                assert!(output.status.success() && stdout.contains("1 passed;"), "{case}: {stdout}");
-            }
-            return;
-        };
-        let raw = case.ends_with('1');
-        let other = (ReplacementHash(42), "compute");
-        let with = Replacements {
-            files: [(super::RAW_MATERIAL, test_file(7)), (other, test_file(4))].into(),
-            shadow_od: OnceLock::new(),
-        };
-        let without = Replacements { files: [(other, test_file(4))].into(), shadow_od: OnceLock::new() };
-        assert_eq!(crate::rrraw::requested(), raw);
-        assert_eq!(with.active(super::RAW_MATERIAL, false).is_none(), raw);
-        assert_eq!(with.active(other, false).unwrap().bytes, [4]);
-        assert_eq!(with.identity(false) == without.identity(false), raw);
-        // One that was armed keeps its programs, and their keys, when raw reflections end in it:
-        // the title's own pipelines then run, made without the replacement from the start.
-        if raw && case.contains("ends") {
-            use crate::rrraw::{ArmReport, TitleMode, arm, armed, frame_reset};
-            assert!(arm(ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" }));
-            let before = with.identity(false);
-            crate::rrraw::state::stand_down("a test");
-            assert!(armed() && with.active(super::RAW_MATERIAL, false).is_none());
-            assert!(crate::rrraw::state::frame_begins(true) && frame_reset() && !armed());
-            assert!(crate::rrraw::requested() && with.active(super::RAW_MATERIAL, false).is_none());
-            assert_eq!(with.identity(false), before);
-            return;
-        }
-        // A run that could not be armed uses it again, and its key says so.
-        crate::rrraw::decline();
-        assert_eq!(with.active(super::RAW_MATERIAL, false).unwrap().bytes, [7]);
-        assert_ne!(with.identity(false), without.identity(false));
-    }
-
-    #[test]
     fn retired_replacements_match_whole_names_only() {
-        assert!(retired("adc5c689b0552cc2.mesh.dxil"));
-        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(retired("23f70fe3863757dc.vertex.dxil"));
+        assert!(retired("6697dff15287e544.compute.views"));
         assert!(retired("6697dff15287e544.compute.dxil"));
         assert!(!retired("6697dff15287e544.pixel.dxil"));
-        assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
-        assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
+        assert!(!retired("23f70fe3863757dc.vertexx.dxil"));
+        assert!(!retired("23f70fe3863757dc.pixel.dxil"));
+        assert!(!retired("adc5c689b0552cc2.mesh.dxil"), "the trees, native again");
+        assert!(!retired("b7a81f5b96f4ca93.mesh.dxil"), "ground plants, native again");
         assert!(!retired("0000caed66eea3b1.compute.dxil"));
     }
 
@@ -2391,6 +2376,7 @@ mod tests {
             promoted_table_uavs: vec![(0, 1, 16, 2), (2, 1, 18, 2)],
             raw_uav_shift_base: 0,
             packed_shifts: false,
+            direct_tables: false,
         };
         let binding = |kind, space| super::Binding { kind, space, lower: 0, upper: 0, resource_kind: Some(2) };
         let typed_uav = binding(6, PROMOTED_TABLE_SRV_SPACE);
@@ -2440,6 +2426,8 @@ mod tests {
 
         let folder = Replacements {
             files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
+            alike: std::collections::HashMap::new(),
+            pack: None,
             shadow_od: OnceLock::new(),
         };
         // With promotions disabled on this thread, the promoted replacement is cleanly

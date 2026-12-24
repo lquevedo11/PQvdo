@@ -36,29 +36,19 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
-        windows_properties();
     }
     replacements();
     build_id();
 }
 
-/// Embeds `POLAR_BUILD_ID` (`polar-0.2.5`; `dev` when unset) as `BUILD_ID` in
-/// `main.rs`: the text in the executable and its log that tells builds apart.
+/// Embeds `HUSTLER_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
+/// and a per-build nonce; `dev` otherwise) as `BUILD_ID` in `main.rs`. The
+/// release script looks for that exact text in the executable it packages,
+/// so it cannot ship an executable left over from an earlier build.
 fn build_id() {
-    println!("cargo:rerun-if-env-changed=POLAR_BUILD_ID");
-    let id = std::env::var("POLAR_BUILD_ID").ok().filter(|v| !v.is_empty());
-    println!("cargo:rustc-env=POLAR_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
-}
-
-/// The icon and the file properties (`windows/polar.rc`), refused when they name another version.
-fn windows_properties() {
-    println!("cargo:rerun-if-changed=windows/polar.res");
-    let res = Path::new(env!("CARGO_MANIFEST_DIR")).join("windows/polar.res");
-    let version = concat!("Polar ", env!("CARGO_PKG_VERSION"), "\0");
-    let wide: Vec<u8> = version.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let found = std::fs::read(&res).unwrap().windows(wide.len()).any(|w| w == wide);
-    assert!(found, "windows/polar.res is not of version {}: edit polar.rc and compile it again", env!("CARGO_PKG_VERSION"));
-    println!("cargo:rustc-link-arg-bins={}", res.display());
+    println!("cargo:rerun-if-env-changed=HUSTLER_BUILD_ID");
+    let id = std::env::var("HUSTLER_BUILD_ID").ok().filter(|v| !v.is_empty());
+    println!("cargo:rustc-env=HUSTLER_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
 }
 
 /// A replacement's stage names and dxc's target profiles.

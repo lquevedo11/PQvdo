@@ -493,12 +493,12 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         return Err("no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound".into());
     };
     let replacements: [(&str, &Function, usize); 6] = [
-        ("gbuf_create_resource", &p.create, create as *const () as usize),
-        ("tex_lock", &p.lock, lock as *const () as usize),
+        ("gbuf_create_resource", &p.create, hustler_pc::res::hook(hustler_pc::res::Which::Create, create as *const () as usize, base)),
+        ("tex_lock", &p.lock, hustler_pc::res::hook(hustler_pc::res::Which::Lock, lock as *const () as usize, base)),
         ("gctx_set_root_srv", &p.graphics_root_view, graphics_root_view as *const () as usize),
         ("cctx_set_root_srv", &p.compute_root_view, compute_root_view as *const () as usize),
         ("xmem_bvh_title_geometry_from_drawable_q", &p.bvh_geometry, bvh_geometry as *const () as usize),
-        ("gbuf_uav_alias_slot_create_q", &p.uav_alias, uav_alias as *const () as usize),
+        ("gbuf_uav_alias_slot_create_q", &p.uav_alias, hustler_pc::res::hook(hustler_pc::res::Which::Alias, uav_alias as *const () as usize, base)),
     ];
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
     let bytes = |rva: usize, n: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) };

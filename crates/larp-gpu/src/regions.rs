@@ -18,9 +18,9 @@
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 use std::collections::BTreeMap;
+use std::sync::RwLock;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, fence};
-use std::sync::{Mutex, OnceLock, RwLock};
 
 /// What is counted per reservation.
 #[derive(Clone, Copy)]
@@ -247,7 +247,6 @@ impl OwnedTable {
 
 #[derive(Clone, Copy)]
 struct OwnedSnapshot {
-    seq: u64,
     pool_count: usize,
     pool_min: usize,
     pool_max: usize,
@@ -315,7 +314,6 @@ impl OwnedFast {
             return None;
         }
         let snap = OwnedSnapshot {
-            seq: s1,
             pool_count: self.pool_count.load(Relaxed),
             pool_min: self.pool_min.load(Relaxed),
             pool_max: self.pool_max.load(Relaxed),
@@ -332,23 +330,6 @@ impl OwnedFast {
         }
         Some(snap)
     }
-}
-
-// In a disjoint table the last range starting before the query end
-// answers both containment and overlap. It stays the predecessor for
-// any end in (start, max(range_end, queried_end)], including the gap
-// already searched above it. No table references escape the read lock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Predecessor {
-    seq: u64,
-    start: usize,
-    end: usize,
-    through: usize,
-    owner: Owner,
-}
-
-thread_local! {
-    static LAST_OWNED: std::cell::Cell<Option<Predecessor>> = const { std::cell::Cell::new(None) };
 }
 
 struct OwnedIndex {
@@ -373,36 +354,6 @@ impl OwnedIndex {
     }
 
     #[inline]
-    fn predecessor(&self, seq: u64, end: usize) -> Option<Predecessor> {
-        // Only the process-wide table shares this TLS slot. Independent
-        // indexes can have the same generation, even at a reused address.
-        if std::ptr::eq(self, &OWNED) {
-            LAST_OWNED.with(|last| self.predecessor_with(seq, end, last))
-        } else {
-            self.predecessor_with(seq, end, &std::cell::Cell::new(None))
-        }
-    }
-
-    #[inline]
-    fn predecessor_with(&self, seq: u64, end: usize, last: &std::cell::Cell<Option<Predecessor>>) -> Option<Predecessor> {
-        if let Some(p) = last.get()
-            && p.seq == seq && p.start < end && end <= p.through
-        {
-            return Some(p);
-        }
-        let table = self.read();
-        // A writer could have published a non-disjoint table after the
-        // snapshot. Let the original exact lookup handle a changed epoch.
-        if self.fast.seq.load(Relaxed) != seq {
-            return None;
-        }
-        let (&start, &(range_end, owner)) = table.map.range(..end).next_back()?;
-        let p = Predecessor { seq, start, end: range_end, through: end.max(range_end), owner };
-        last.set(Some(p));
-        Some(p)
-    }
-
-    #[inline]
     fn owned(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
         if let Some(snap) = self.fast.snapshot() {
@@ -416,9 +367,6 @@ impl OwnedIndex {
             let maybe_taken = snap.taken_count > 1 && snap.taken_min <= at && end <= snap.taken_max;
             if !maybe_pool && !maybe_taken {
                 return false;
-            }
-            if let Some(p) = self.predecessor(snap.seq, end) {
-                return p.start <= at && end <= p.end;
             }
         }
         self.read().map.range(..=at).next_back().is_some_and(|(_, v)| end <= v.0)
@@ -439,9 +387,6 @@ impl OwnedIndex {
             if !maybe_pool && !maybe_taken {
                 return false;
             }
-            if let Some(p) = self.predecessor(snap.seq, end) {
-                return at < p.end;
-            }
         }
         meeting(&self.read().map, at, end).next().is_some()
     }
@@ -456,15 +401,6 @@ impl OwnedIndex {
             if snap.taken_count == 1 {
                 return true;
             }
-            if let Some(p) = self.predecessor(snap.seq, end) {
-                if p.owner == Owner::Taken {
-                    return at < p.end;
-                }
-                // A query starting below the pool may also touch a taken range.
-                if p.start <= at {
-                    return false;
-                }
-            }
         }
         meeting(&self.read().map, at, end).any(|r| r.2 == Owner::Taken)
     }
@@ -478,9 +414,6 @@ impl OwnedIndex {
             }
             if snap.taken_count == 1 {
                 return true;
-            }
-            if let Some(p) = self.predecessor(snap.seq, end) {
-                return p.owner == Owner::Taken && p.start <= at && end <= p.end;
             }
         }
         self.read()
@@ -552,34 +485,6 @@ impl OwnedIndex {
         Some((lo, hi))
     }
 
-    // Placement changes and cuts both happen under the table's write lock.
-    // Read the counter under the same guard as the range, even on a fast hit.
-    fn pool_at(&self, address: usize, placements: &AtomicU64) -> Option<(u64, (usize, usize))> {
-        if let Some(snap) = self.fast.snapshot()
-            && (snap.pool_count == 0 || !(snap.pool_min <= address && address < snap.pool_max))
-        {
-            return None;
-        }
-        let table = self.read();
-        if table.disjoint && table.pool_count == 1 {
-            return (table.pool_min <= address && address < table.pool_max)
-                .then(|| (placements.load(Relaxed), (table.pool_min, table.pool_max)));
-        }
-        let (&start, &(end, owner)) = table.map.range(..=address).next_back()?;
-        (owner == Owner::Pool && address < end).then(|| (placements.load(Relaxed), (start, end)))
-    }
-
-    fn pool_snapshot(&self, placements: &AtomicU64) -> (u64, Vec<(usize, usize)>) {
-        let table = self.read();
-        let placement = placements.load(Relaxed);
-        let ranges = match table.pool_count {
-            0 => Vec::new(),
-            1 => vec![(table.pool_min, table.pool_max)],
-            _ => table.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&s, v)| (s, v.0)).collect(),
-        };
-        (placement, ranges)
-    }
-
     fn pool_ranges(&self) -> Vec<(usize, usize)> {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 {
@@ -597,9 +502,22 @@ impl OwnedIndex {
             .collect()
     }
 
-    #[cfg(test)]
+    #[inline]
     fn pool_range_of(&self, address: usize) -> Option<(usize, usize)> {
-        self.pool_at(address, &POOL_PLACEMENTS).map(|(_, range)| range)
+        if let Some(snap) = self.fast.snapshot() {
+            if snap.pool_count == 0 || !(snap.pool_min <= address && address < snap.pool_max) {
+                return None;
+            }
+            if snap.pool_count == 1 {
+                return Some((snap.pool_min, snap.pool_max));
+            }
+        }
+        self.read()
+            .map
+            .range(..=address)
+            .next_back()
+            .filter(|(_, v)| v.1 == Owner::Pool && address < v.0)
+            .map(|(&s, v)| (s, v.0))
     }
 }
 
@@ -786,131 +704,53 @@ static EXEC_READ_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 /// Lock-free snapshot of merged [`GRAPHICS_HEAP`] address runs.
 static GRAPHICS_HEAP_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 
-struct Page<const N: usize> {
-    slots: [(AtomicUsize, AtomicUsize); N],
-    next: OnceLock<Box<Page<N>>>,
-}
-
-impl<const N: usize> Page<N> {
-    const fn new() -> Self {
-        assert!(N > 0);
-        Self {
-            slots: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; N],
-            next: OnceLock::new(),
-        }
-    }
-
-    fn published_next(&self) -> &Self {
-        self.next.get().expect("published reservation page missing")
-    }
-}
-
-/// Historical reservation labels only. Published slots and links never change,
-/// even if a later reservation in REGIONS relabels the same memory.
-struct RangeSet<const N: usize> {
-    writer: Mutex<()>,
-    published: AtomicUsize,
-    first: Page<N>,
-}
-
-impl<const N: usize> RangeSet<N> {
-    const fn new() -> Self {
-        Self { writer: Mutex::new(()), published: AtomicUsize::new(0), first: Page::new() }
-    }
-
-    /// Writers inherit the entire prefix through the mutex. Acquiring their
-    /// release count makes both endpoints and all links in that prefix visible.
-    /// A reader never visits a slot that a writer could still be filling.
-    #[inline]
-    fn ranges(&self) -> impl ExactSizeIterator<Item = (usize, usize)> + '_ {
-        let count = self.published.load(Acquire);
-        let mut page = &self.first;
-        (0..count).map(move |i| {
-            let index = i % N;
-            if index == 0 && i != 0 {
-                page = page.published_next();
-            }
-            let (base, end) = &page.slots[index];
-            (base.load(Relaxed), end.load(Relaxed))
-        })
-    }
-
-    fn add(&self, base: usize, len: usize) -> bool {
-        if len == 0 {
-            return false;
-        }
-        let Some(end) = base.checked_add(len) else {
-            return false;
-        };
-        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ranges = self.ranges();
-        let count = ranges.len();
-        if ranges.any(|(b, e)| b <= base && end <= e) {
-            return false;
-        }
-        let next = count.checked_add(1).expect("reservation count overflow");
-        let mut page = &self.first;
-        for _ in 0..count.saturating_sub(1) / N {
-            page = page.published_next();
-        }
-        let index = count % N;
-        if index == 0 && count != 0 {
-            page = page.next.get_or_init(|| Box::new(Page::new()));
-        }
-        // After an interrupted append we reuse the unpublished slot and
-        // overwrite both words before allowing readers to see either.
-        let slot = &page.slots[index];
-        slot.0.store(base, Relaxed);
-        slot.1.store(end, Relaxed);
-        self.published.store(next, Release);
-        true
-    }
-
-    #[inline]
-    fn contains(&self, at: usize, len: usize) -> bool {
-        let end = at.saturating_add(len.max(1));
-        self.ranges().any(|(b, e)| b <= at && end <= e)
-    }
-
-    #[inline]
-    fn meets(&self, at: usize, len: usize) -> bool {
-        let end = at.saturating_add(len.max(1));
-        self.ranges().any(|(b, e)| b < end && at < e)
-    }
-
-    #[cfg(any(feature = "diagnostics", test))]
-    fn parts(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
-        if from >= to {
-            return Vec::new();
-        }
-        let mut parts: Vec<_> = self
-            .ranges()
-            .filter(|&(b, e)| b < to && from < e)
-            .map(|(b, e)| (from.max(b), to.min(e)))
-            .collect();
-        parts.sort_unstable();
-        parts
-    }
-}
-
 /// The write-combined heap's reservations.
-static WC_HEAPS: RangeSet<HEAP_INLINE> = RangeSet::new();
+static WC_HEAPS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Whether [`WC_HEAPS`] holds any range.
+static ANY_WC_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether all of `[at, at + len)` lies in the write-combined heap's
 /// reservation; a `len` of 0 asks about the byte at `at`.
 pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
-    WC_HEAPS.contains(at, len)
+    if !ANY_WC_HEAP.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    WC_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(base, n)| base <= at && end <= base + n)
 }
 
 /// Whether any of `[at, at + len)` lies in the write-combined heap.
 pub(crate) fn meets_wc_heap(at: usize, len: usize) -> bool {
-    WC_HEAPS.meets(at, len)
+    if !ANY_WC_HEAP.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    WC_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(base, n)| base < end && at < base + n)
 }
 
 /// The parts of `[from, to)` in the write-combined heap, in order.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn wc_heap_parts(from: usize, to: usize) -> Vec<(usize, usize)> {
-    WC_HEAPS.parts(from, to)
+    if !ANY_WC_HEAP.load(Relaxed) || from >= to {
+        return Vec::new();
+    }
+    let mut parts: Vec<(usize, usize)> = WC_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|&&(base, n)| base < to && from < base + n)
+        .map(|&(base, n)| (from.max(base), to.min(base + n)))
+        .collect();
+    parts.sort_unstable();
+    parts
 }
 
 /// Whether these arguments of `XMemVirtualAlloc` are the write-combined
@@ -922,9 +762,15 @@ pub(crate) fn is_wc_heap(kind: u32, flags: u64, protect: u32) -> bool {
 /// A reservation of `[base, base + len)` with these arguments: noted if it
 /// is the write-combined heap's.
 fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
-    if !is_wc_heap(kind, flags, protect) || !WC_HEAPS.add(base, len) {
+    if (kind, flags, protect) != WC_HEAP {
         return;
     }
+    let mut heaps = WC_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+    if heaps.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
+        return;
+    }
+    heaps.push((base, len));
+    ANY_WC_HEAP.store(true, Relaxed);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{len:#x}"),
@@ -939,24 +785,36 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
 const GPU_COHERENT: u32 = 0x2_0000;
 
 /// The reservations whose protection carries [`GPU_COHERENT`].
-static COHERENT: RangeSet<HEAP_INLINE> = RangeSet::new();
+static COHERENT: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Whether [`COHERENT`] holds any range.
+static ANY_COHERENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether all of `[at, at + len)` lies in one reservation labelled GPU
 /// coherent; a `len` of 0 asks about the byte at `at`.
 pub(crate) fn in_coherent(at: usize, len: usize) -> bool {
-    COHERENT.contains(at, len)
-}
-
-fn is_coherent(protect: u32) -> bool {
-    protect & GPU_COHERENT != 0
+    if !ANY_COHERENT.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    COHERENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(base, n)| base <= at && end <= base + n)
 }
 
 /// A reservation of `[base, base + len)` with protection `protect`: noted
 /// if it is labelled GPU coherent.
 fn coherent(base: usize, len: usize, protect: u32) {
-    if is_coherent(protect) {
-        COHERENT.add(base, len);
+    if protect & GPU_COHERENT == 0 {
+        return;
     }
+    let mut all = COHERENT.write().unwrap_or_else(|e| e.into_inner());
+    if all.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
+        return;
+    }
+    all.push((base, len));
+    ANY_COHERENT.store(true, Relaxed);
 }
 
 /// The title's heaps committed at their reservation: the write-combined
@@ -1067,15 +925,6 @@ pub(crate) fn taken_ranges(at: usize, len: usize) -> Vec<(usize, usize)> {
     OWNED.taken_ranges(at, len)
 }
 
-/// Sample before looking up a [`taken_gap`], then compare on each reuse.
-/// Sampling only after lookup could tag an old gap with a newer generation.
-/// Every ownership change publishes through the same seqlock, including
-/// pool changes, which conservatively invalidate cached gaps too.
-#[inline]
-pub(crate) fn taken_epoch() -> u64 {
-    OWNED.fast.seq.load(Acquire)
-}
-
 /// The taken-free gap holding `[address, address + len)`, bounded by the
 /// taken buffers around it: `None` if the range itself touches a taken
 /// buffer.
@@ -1126,14 +975,17 @@ pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
 /// time it places the pool, the first and at every frame reset.
 static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
 
-/// The reservation containing this address and the placement it belongs to.
-pub(crate) fn pool_at(address: usize) -> Option<(u64, (usize, usize))> {
-    OWNED.pool_at(address, &POOL_PLACEMENTS)
+/// How many times the title has reserved its alias pool: a reservation at
+/// addresses an earlier one had is another placement, with other pages
+/// under them.
+pub(crate) fn pool_placements() -> u64 {
+    POOL_PLACEMENTS.load(Relaxed)
 }
 
-/// All remaining reservations of one placement, including fragments after cuts.
-pub(crate) fn pool_snapshot() -> (u64, Vec<(usize, usize)>) {
-    OWNED.pool_snapshot(&POOL_PLACEMENTS)
+/// The alias pool's reservation that holds `address`.
+#[inline]
+pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
+    OWNED.pool_range_of(address)
 }
 
 /// The pages of title memory in `[from, to)` that show a physical page now,
@@ -1479,6 +1331,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
         return;
     }
     RESERVED.fetch_add(1, Relaxed);
+    census(base, len, kind, flags, protect);
     own(base, len, kind, flags, protect, title_placed);
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
@@ -1498,6 +1351,8 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     }
     publish_exec_read(&EXEC_READ_FAST, &regions);
     publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+    // (12-20: `LARP_NATIVE_PHYS` no longer imports at a reservation, which is a
+    // placeholder: the physical pages mapped into it are, `crate::titleviews`.)
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -1539,6 +1394,62 @@ fn count(from: usize, to: usize, event: Count, bytes: Count) {
 /// memory.
 const GPU_EXECUTE_READ: u32 = 0x8000;
 
+/// 12-20, native memory step 0: the census line of one allocation, said once
+/// at the title's call, with no change of behaviour. What the host's own
+/// memory manager says about `[base, base + len)`: how many bytes are
+/// committed, of them how many are private (`MEM_PRIVATE`), mapped (a view of
+/// a file or a pagefile section) or of another kind, the run count, and the
+/// alignment of `base` (its lowest set bit). It tells which classes of title
+/// memory can be opened in place and which are views.
+fn census(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let end = base.saturating_add(len);
+    let (mut at, mut runs) = (base, 0u32);
+    let (mut committed, mut private, mut mapped, mut other) = (0usize, 0usize, 0usize, 0usize);
+    // A reservation of many views is cut short, said so by `runs`.
+    while at < end && runs < 256 {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own process's address space into a local.
+        let got = unsafe { VirtualQuery(at as *const std::ffi::c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 {
+            break;
+        }
+        let run_end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        if run_end <= at {
+            break;
+        }
+        let bytes = run_end - at;
+        if info.State == MEM_COMMIT {
+            committed += bytes;
+            if info.Type == MEM_PRIVATE {
+                private += bytes;
+            } else if info.Type == MEM_MAPPED {
+                mapped += bytes;
+            } else {
+                other += bytes;
+            }
+        }
+        at = run_end;
+        runs += 1;
+    }
+    let alignment = if base == 0 { 0 } else { 1usize << base.trailing_zeros() };
+    tracing::info!(
+        base = format_args!("{base:#x}"),
+        len = format_args!("{len:#x}"),
+        kind = format_args!("{kind:#x}"),
+        flags = format_args!("{flags:#x}"),
+        protect = format_args!("{protect:#x}"),
+        committed = format_args!("{committed:#x}"),
+        private = format_args!("{private:#x}"),
+        mapped = format_args!("{mapped:#x}"),
+        other,
+        runs,
+        cut_short = at < end,
+        alignment = format_args!("{alignment:#x}"),
+        "memory census: one allocation"
+    );
+}
+
 /// Whether all of `[at, at + len)` lies in one reservation labelled GPU
 /// execute-read that is the smallest holding each of its bytes (no
 /// reservation with labels of its own inside it meets the range).
@@ -1558,6 +1469,25 @@ fn in_execute_read_slow(regions: &[Region], at: usize, end: usize) -> bool {
     holder.protect & GPU_EXECUTE_READ != 0
         && end <= holder.base.saturating_add(holder.len)
         && !regions.iter().any(|r| r.base > at && r.base < end && r.len < holder.len)
+}
+
+/// The console's "write-combined" bit in a reservation's protection (the
+/// host's `PAGE_WRITECOMBINE`).
+const WRITE_COMBINED: u32 = 0x400;
+
+/// 12-20 (`LARP_NATIVE_MEM_HOT`): the smallest reservation holding `at` if it
+/// is the transient pool: of the graphics heap, labelled both GPU
+/// execute-read and write-combined. The title writes it and the card reads it,
+/// and nothing reads it back, so the memory behind it can be write-combined.
+pub(crate) fn hot_region(at: usize) -> Option<(usize, usize)> {
+    hot_in(&REGIONS.read().unwrap_or_else(|e| e.into_inner()), at)
+}
+
+/// [`hot_region`] over `regions`.
+fn hot_in(regions: &[Region], at: usize) -> Option<(usize, usize)> {
+    let r = smallest(regions, at)?;
+    let both = GPU_EXECUTE_READ | WRITE_COMBINED;
+    (r.flags == GRAPHICS_HEAP && r.protect & both == both).then_some((r.base, r.len))
 }
 
 /// The base of the smallest reservation that holds `address`, 0 if none does.
@@ -1645,7 +1575,7 @@ pub(crate) fn with_flags(flags: u64) -> Vec<(usize, usize)> {
 }
 
 /// The flags of the title's reservations that make up its graphics heap.
-const GRAPHICS_HEAP: u64 = 0x27;
+pub(crate) const GRAPHICS_HEAP: u64 = 0x27;
 
 /// Whether `[at, end)` lies in the title's graphics heap.
 #[inline]
@@ -2049,284 +1979,6 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier, mpsc};
-    use std::time::Duration;
-
-    const TIMEOUT: Duration = Duration::from_secs(10);
-
-    #[test]
-    fn reservation_labels_match_only_the_wc_tuple_and_coherent_bit() {
-        assert!(is_wc_heap(0x2000_3000, 0x283, 0x2404));
-        assert!(!is_wc_heap(0x2000_2000, 0x283, 0x2404));
-        assert!(!is_wc_heap(0x2000_3000, 0x183, 0x2404));
-        assert!(!is_wc_heap(0x2000_3000, 0x283, 0x2004));
-        assert!(!is_coherent(0x2404));
-        assert!(!is_coherent(!0x2_0000));
-        assert!(is_coherent(0x2_0000));
-        assert!(is_coherent(0x2_2004));
-        assert!(is_coherent(u32::MAX));
-    }
-
-    #[test]
-    fn range_set_matches_reservation_vector_after_each_insert() {
-        fn check<const N: usize>() {
-            let set = RangeSet::<N>::new();
-            let mut old = Vec::<(usize, usize)>::new();
-            let max = usize::MAX;
-            let inputs = [
-                (12, 0), (max - 1, 2), (16, 8), (16, 8), (18, 2), (24, 8),
-                (20, 8), (12, 8), (8, 32), (0, 4), (max - 8, 8), (max, 1),
-            ];
-            for (base, len) in inputs {
-                let insert = len != 0 && base.checked_add(len).is_some_and(|end| {
-                    !old.iter().any(|&(b, n)| b <= base && end <= b + n)
-                });
-                assert_eq!(set.add(base, len), insert, "add({base}, {len})");
-                if insert {
-                    old.push((base, len));
-                }
-                assert!(set.ranges().eq(old.iter().map(|&(b, n)| (b, b + n))));
-                for at in (0..=41).chain(max - 9..=max) {
-                    for len in [0, 1, 2, 4, 8, 9, 16, 32, max] {
-                        let end = at.saturating_add(len.max(1));
-                        let inside = old.iter().any(|&(b, n)| b <= at && end <= b + n);
-                        let meets = old.iter().any(|&(b, n)| b < end && at < b + n);
-                        assert_eq!(set.contains(at, len), inside, "contains({at}, {len})");
-                        assert_eq!(set.meets(at, len), meets, "meets({at}, {len})");
-                    }
-                }
-                let windows = [(0, max), (14, 30), (21, 23), (24, 24), (32, 16), (max - 4, max)];
-                for (from, to) in windows {
-                    let mut expected = Vec::new();
-                    for &(b, n) in &old {
-                        let clipped = (from.max(b), to.min(b + n));
-                        if clipped.0 < clipped.1 {
-                            expected.push(clipped);
-                        }
-                    }
-                    expected.sort_unstable();
-                    assert_eq!(set.parts(from, to), expected);
-                }
-            }
-        }
-        check::<1>();
-        check::<2>();
-        check::<8>();
-    }
-
-    #[test]
-    fn range_set_allocates_only_on_new_page_boundaries() {
-        let set = RangeSet::<8>::new();
-        for count in 1..=17 {
-            let base = count * 16;
-            assert!(set.add(base, 8));
-            assert!(!set.add(base + 1, 7));
-            assert_eq!(set.ranges().len(), count);
-            assert!(set.contains(16, 8));
-            assert!(set.contains(base, 8));
-            assert!(!set.meets(base + 8, 8));
-            let mut page = &set.first;
-            for _ in 0..(count - 1) / 8 {
-                page = page.next.get().unwrap();
-            }
-            assert!(page.next.get().is_none(), "extra page at {count}");
-            assert!(set.ranges().eq((1..=count).map(|i| (16 * i, 16 * i + 8))));
-        }
-    }
-
-    #[test]
-    fn range_set_readers_ignore_unpublished_page_and_partial_pair() {
-        let set = Arc::new(RangeSet::<1>::new());
-        assert!(set.add(10, 10));
-        let before = set.ranges();
-        let writer = set.writer.lock().unwrap();
-        let page = set.first.next.get_or_init(|| Box::new(Page::new()));
-        let slot = &page.slots[0];
-        let check_reader = |published: bool| {
-            let start = Arc::new(Barrier::new(2));
-            let (ready, reader) = (start.clone(), set.clone());
-            let (tx, rx) = mpsc::sync_channel(1);
-            let thread = std::thread::spawn(move || {
-                ready.wait();
-                assert!(reader.contains(10, 10));
-                assert_eq!(reader.meets(20, 30), published);
-                assert_eq!(reader.contains(40, 10), published);
-                assert!(!reader.contains(60, 1));
-                tx.send(reader.parts(0, 100)).unwrap();
-            });
-            start.wait();
-            let expected = if published { &[(10, 20), (40, 50)][..] } else { &[(10, 20)][..] };
-            assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), expected);
-            thread.join().unwrap();
-        };
-        check_reader(false); // The link alone cannot extend the prefix.
-        // Simulate a stale end left by an interrupted append. Combining it
-        // with the new base would incorrectly cover address 60.
-        slot.1.store(100, Relaxed);
-        slot.0.store(40, Relaxed);
-        check_reader(false);
-        slot.1.store(50, Relaxed);
-        check_reader(false);
-        set.published.store(2, Release);
-        drop(writer);
-        assert!(before.eq([(10, 20)]));
-        check_reader(true);
-    }
-
-    #[test]
-    fn range_set_recovers_from_poison_before_publication() {
-        let set = RangeSet::<1>::new();
-        assert!(set.add(10, 10));
-        let interrupted = std::panic::catch_unwind(|| {
-            let _writer = set.writer.lock().unwrap();
-            let page = set.first.next.get_or_init(|| Box::new(Page::new()));
-            page.slots[0].0.store(30, Relaxed);
-            page.slots[0].1.store(100, Relaxed);
-            panic!("interrupted before publishing");
-        });
-        assert!(interrupted.is_err() && set.writer.is_poisoned());
-        assert!(set.ranges().eq([(10, 20)]));
-        assert!(set.add(50, 10));
-        assert!(!set.add(51, 1));
-        assert!(set.ranges().eq([(10, 20), (50, 60)]));
-        assert!(!set.meets(60, 40));
-    }
-
-    #[test]
-    fn range_set_concurrent_prefixes_are_complete_and_monotonic() {
-        const READERS: usize = 4;
-        const ROUNDS: usize = 128;
-        let set = Arc::new(RangeSet::<2>::new());
-        let start = Arc::new(Barrier::new(READERS + 2));
-        let (tx, rx) = mpsc::sync_channel(READERS + 2);
-        let mut threads = Vec::new();
-        // Each round both writers try the same interval, then add distinct
-        // partial overlaps. All intervals have equal length, so only identical
-        // attempts can be rejected, regardless of the order of the two lanes.
-        let mut oracle = Vec::new();
-        for i in 1..=ROUNDS {
-            for offset in [0, 4, 8] {
-                let base = i * 32 + offset;
-                oracle.push((base, base + 16));
-            }
-        }
-        for lane in [4, 8] {
-            let (set, start, tx) = (set.clone(), start.clone(), tx.clone());
-            threads.push(std::thread::spawn(move || {
-                start.wait();
-                let mut wins = 0;
-                for i in 1..=ROUNDS {
-                    let base = i * 32;
-                    wins += usize::from(set.add(base, 16));
-                    if i == 1 {
-                        start.wait();
-                    }
-                    assert!(set.add(base + lane, 16));
-                }
-                tx.send(wins).unwrap();
-            }));
-        }
-        for _ in 0..READERS {
-            let (set, start, tx) = (set.clone(), start.clone(), tx.clone());
-            let oracle = oracle.clone();
-            threads.push(std::thread::spawn(move || {
-                let mut prior = Vec::new();
-                let mut seen = vec![false; oracle.len()];
-                let deadline = std::time::Instant::now() + TIMEOUT;
-                start.wait();
-                // Capture an initial prefix before either writer can proceed
-                // beyond the first identical insert.
-                let first = set.ranges();
-                start.wait();
-                let mut prefix: Vec<_> = first.collect();
-                assert!(prefix.len() <= 1);
-                loop {
-                    assert!(prefix.starts_with(&prior));
-                    for pair in &prefix[prior.len()..] {
-                        let index = oracle.binary_search(pair).expect("torn or missing pair");
-                        assert!(!seen[index], "duplicate reservation");
-                        seen[index] = true;
-                        if index % 3 != 0 {
-                            assert!(seen[index - index % 3], "missing shared interval");
-                            if index >= 3 {
-                                assert!(seen[index - 3], "missing predecessor");
-                            }
-                        }
-                    }
-                    if prefix.len() == oracle.len() {
-                        break;
-                    }
-                    prior = prefix;
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::yield_now();
-                    prefix = set.ranges().collect();
-                }
-                tx.send(0).unwrap();
-            }));
-        }
-        drop(tx);
-        let wins: usize = (0..threads.len()).map(|_| rx.recv_timeout(TIMEOUT).unwrap()).sum();
-        for thread in threads {
-            thread.join().unwrap();
-        }
-        assert_eq!(wins, ROUNDS);
-        assert_eq!(set.parts(0, usize::MAX), oracle);
-    }
-
-    #[test]
-    fn taken_epoch_advances_on_take_and_release() {
-        let base = usize::MAX - 0x40_0000;
-        let mut epoch = taken_epoch();
-        for start in [base, base + 0x2000, base + 0x1000] {
-            assert!(take(start, 0x100));
-            assert_ne!(taken_epoch(), epoch);
-            epoch = taken_epoch();
-        }
-        // Removing the interior range leaves both outer bounds unchanged.
-        // Releasing the last one clears the taken span.
-        for start in [base + 0x1000, base, base + 0x2000] {
-            assert!(untake(start));
-            assert_ne!(taken_epoch(), epoch);
-            epoch = taken_epoch();
-        }
-    }
-
-    #[test]
-    fn cached_predecessor_reuses_only_proven_ends_and_expires_on_interior_changes() {
-        let idx = OwnedIndex::new();
-        let last = std::cell::Cell::new(None);
-        let query = |end| idx.predecessor_with(idx.fast.snapshot().unwrap().seq, end, &last);
-        {
-            let mut table = idx.write();
-            assert!(table.insert_taken(10, 20));
-            assert!(table.insert_taken(40, 50));
-            idx.fast.publish(&table);
-        }
-        let first = query(35).unwrap();
-        assert_eq!((first.start, first.end, first.through), (10, 20, 35));
-        // A fresh lookup at 11 would only prove the interval through 20.
-        for end in [11, 20, 21, 35] {
-            assert_eq!(query(end), Some(first));
-        }
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let mut table = idx.write();
-                assert!(table.insert_taken(25, 30));
-                idx.fast.publish(&table);
-            });
-        });
-        assert_eq!(query(35).unwrap().start, 25);
-        assert_eq!(query(25).unwrap().start, 10);
-        assert_eq!(query(41).unwrap().start, 40);
-        assert_eq!(query(40).unwrap().start, 25);
-        assert_eq!(query(10), None);
-        {
-            let mut table = idx.write();
-            assert_eq!(table.remove_taken(25), Some(30));
-            idx.fast.publish(&table);
-        }
-        assert_eq!(query(30).unwrap().start, 10);
-    }
 
     #[test]
     fn owned_index_pool_taken_and_bounds_exactness() {
@@ -2485,27 +2137,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_changes_the_pool_snapshot_without_a_new_placement() {
-        let idx = OwnedIndex::new();
-        let placements = AtomicU64::new(1);
-        let set = |ranges: &[(usize, usize)]| {
-            let mut table = idx.write();
-            table.map.clear();
-            table.map.extend(ranges.iter().map(|&(a, b)| (a, (b, Owner::Pool))));
-            table.recompute_bounds();
-            idx.fast.publish(&table);
-        };
-        set(&[(10, 50)]);
-        assert_eq!(idx.pool_at(15, &placements), Some((1, (10, 50))));
-        set(&[(10, 20), (30, 50)]);
-        assert_eq!(idx.pool_at(15, &placements), Some((1, (10, 20))));
-        assert_eq!(idx.pool_at(20, &placements), None);
-        assert_eq!(idx.pool_snapshot(&placements), (1, vec![(10, 20), (30, 50)]));
-        placements.store(2, Relaxed);
-        assert_eq!(idx.pool_at(30, &placements), Some((2, (30, 50))));
-    }
-
-    #[test]
     fn owned_index_concurrent_seqlock_stress() {
         use std::sync::Barrier;
         use std::sync::atomic::AtomicBool;
@@ -2576,6 +2207,32 @@ mod tests {
                 done_ref.store(true, Release);
             });
         });
+    }
+
+    #[test]
+    fn only_the_write_combined_execute_read_graphics_reservation_is_hot() {
+        let make = |base: usize, len: usize, flags: u64, protect: u32| Region {
+            base,
+            len,
+            kind: 0,
+            flags,
+            protect,
+            counts: [const { AtomicU64::new(0) }; COUNTS],
+        };
+        let regions = vec![
+            make(0x1000_0000, 0x1000_0000, GRAPHICS_HEAP, 0x2004),
+            // The pool: nested in the first, execute-read and write-combined.
+            make(0x1200_0000, 0x0100_0000, GRAPHICS_HEAP, GPU_EXECUTE_READ | 0x404),
+            // Execute-read alone, or write-combined alone, or not of the graphics heap.
+            make(0x2000_0000, 0x0100_0000, GRAPHICS_HEAP, GPU_EXECUTE_READ | 0x4),
+            make(0x2100_0000, 0x0100_0000, GRAPHICS_HEAP, 0x2404),
+            make(0x2200_0000, 0x0100_0000, 0x183, GPU_EXECUTE_READ | 0x404),
+        ];
+        assert_eq!(hot_in(&regions, 0x1200_0000), Some((0x1200_0000, 0x0100_0000)));
+        assert_eq!(hot_in(&regions, 0x12FF_FFFF), Some((0x1200_0000, 0x0100_0000)));
+        for at in [0x1000_0000, 0x11FF_FFFF, 0x1300_0000, 0x2000_0000, 0x2100_0000, 0x2200_0000, 0x5000_0000] {
+            assert_eq!(hot_in(&regions, at), None, "{at:#x}");
+        }
     }
 
     #[test]

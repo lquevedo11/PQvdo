@@ -75,7 +75,7 @@ matches_hash() {
 # HadesX23 (VODKA #1103) recommends GE-Proton 11-16 or newer. Compare
 # versions across all Steam installs before choosing a fallback.
 find_proton() {
-    local steam candidate name major minor patch best_major=-1 best_minor=-1 best_patch=0
+    local steam candidate name major minor best_major=-1 best_minor=-1
     local best='' experimental='' unversioned=''
     if [[ -n ${PROTONPATH:-} ]]; then
         [[ -f $PROTONPATH/proton && -x $PROTONPATH/proton ]] ||
@@ -88,18 +88,13 @@ find_proton() {
         for candidate in "$steam"/compatibilitytools.d/GE-Proton*; do
             [[ -f $candidate/proton && -x $candidate/proton ]] || continue
             name=${candidate##*/}
-            # Only a trailing .N identifies a patch. Keep other suffixes tied.
-            if [[ $name =~ ^GE-Proton([0-9]+)-([0-9]+)($|[.]([0-9]+)$|[-.]) ]]; then
+            if [[ $name =~ ^GE-Proton([0-9]+)-([0-9]+)($|[-.]) ]]; then
                 major=$((10#${BASH_REMATCH[1]}))
                 minor=$((10#${BASH_REMATCH[2]}))
-                patch=$((10#${BASH_REMATCH[4]:-0}))
-                if ((major > best_major ||
-                     (major == best_major && minor > best_minor) ||
-                     (major == best_major && minor == best_minor && patch > best_patch))); then
+                if ((major > best_major || (major == best_major && minor > best_minor))); then
                     best=$candidate
                     best_major=$major
                     best_minor=$minor
-                    best_patch=$patch
                 fi
             elif [[ -z $unversioned ]]; then
                 unversioned=$candidate
@@ -113,11 +108,10 @@ find_proton() {
     if ((best_major > 11 || (best_major == 11 && best_minor >= 16))); then
         linux_path "$best"
     elif [[ -n $experimental ]]; then
-        printf 'VODKA: Using Proton - Experimental. If launch hangs, install GE-Proton 11-16 or later or set PROTONPATH.\n' >&2
         linux_path "$experimental"
     elif [[ -n $best || -n $unversioned ]]; then
         candidate=${best:-$unversioned}
-        printf 'VODKA: Using %s. Prefer GE-Proton 11-16 or later.\n' "${candidate##*/}" >&2
+        printf 'VODKA: Using %s. Prefer GE-Proton 11-16 or later, or Proton Experimental.\n' "${candidate##*/}" >&2
         linux_path "$candidate"
     else
         die 'Install GE-Proton or Proton Experimental and set PROTONPATH to its directory.'

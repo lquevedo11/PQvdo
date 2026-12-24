@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::policy::ensure_outside_repo;
+use crate::policy::{PolicyError, ensure_outside_repo};
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
@@ -78,7 +78,9 @@ fn default_dir_from(name: &str, var: impl Fn(&str) -> Option<OsString>) -> Resul
 /// A build run from the repository never picks up a folder inside it.
 fn portable_dir(dir: &Path, name: &str) -> Option<PathBuf> {
     let candidate = dir.join(name);
-    (candidate.is_dir() && ensure_outside_repo(&candidate).is_ok()).then_some(candidate)
+    // (Whatever else is wrong with it is said when it is used: another folder in its place would have other saves.)
+    let ours = matches!(ensure_outside_repo(&candidate), Err(PolicyError::InsideRepo { .. }));
+    (candidate.is_dir() && !ours).then_some(candidate)
 }
 
 #[cfg(test)]

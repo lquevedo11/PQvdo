@@ -16,8 +16,6 @@ larp-formats.workspace = true
 larp-game.workspace = true
 larp-deflate.workspace = true
 larp-opus.workspace = true
-# Not in the workspace's Cargo.toml: that file is part of the shader cache's identity.
-larp-overlay = { path = "../larp-overlay" }
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
@@ -35,7 +33,6 @@ windows = { workspace = true, features = [
 windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
-    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
@@ -57,9 +54,6 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-iced-x86.workspace = true
 
 [features]
 # Debugging switches (scripted keys and the like).

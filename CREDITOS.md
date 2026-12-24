@@ -1,50 +1,64 @@
 # Créditos e licença
 
-A Polar é uma versão modificada, em dezembro de 2026, destes dois projetos. Ela sai sob a mesma licença deles, a **GPL-3.0-or-later** (arquivo `LICENSE`), e o código completo acompanha cada versão.
+A Polar 0.4.0 é uma versão modificada, em dezembro de 2026, dos projetos abaixo. Ela sai sob a mesma licença deles, a **GPL-3.0-or-later** (arquivo `LICENSE`), e o código completo acompanha cada versão.
 
-- **[VODKA](https://git.gtahub.st/skuza/vodka)** 0.9.2 (`330ec304`), de skuza e colaboradores: a base inteira.
-- **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** 0.8.1 (`82a3657`), sobre o [larp-frontier](https://git.gtahub.st/cuddlyblanket/larp-frontier) de CuddlyBlanket: `hair.rs`, `weather.rs`, `poolfull.rs`, `crashguard.rs`, `recguard.rs`, `insertq_thunk.rs`, a memória sob demanda, `spinfix.rs` (esperas curtas) e `occlusion.rs` (o teste de visibilidade em AVX2).
-- **davemathews12** (larp-more-better #740): `reserve.rs`, a memória da placa pedida como mínimo ao Windows, ideia do [clancy-larp](https://github.com/ka1qux/clancy-larp) 1.10.
-- **[LarpSandwich Native](https://git.gtahub.st/MochaMishu/LarpSandwich_Native)** 0.1.7-beta: `driver_threads.rs`, que deixa o trabalho de fundo do driver em um núcleo só.
-- **[Beddie](https://github.com/faernn/beddie-port)** 2.0 (`29333c1`), de faernn: a regra dos quatro tradutores para processadores 4P+4E e os blocos de memória da placa feitos antes da hora, esta uma ideia do [larp-dilih](https://github.com/RicerBoy/DropItLikeItsHot).
-- **[AMER](https://github.com/MorizBrasco/amer)** 5.2.7, de MorizBrasco, por meio da Beddie: os valores do ray tracing leve (`light_rays.rs`).
+- **[LarpSandwich Native](https://git.gtahub.st/MochaMishu/LarpSandwich_Native)** 0.1.7-beta (`8f9599c`), de MochaMishu, sobre o **Hustler**, de CoinTosser: a base inteira, o motor nativo.
+- **[VODKA](https://git.gtahub.st/skuza/vodka)** 0.9.2 (`330ec304`), de skuza e colaboradores: `title_opt.rs`, os trechos do jogo trocados por outros mais baratos.
+- **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** 0.8.1 (`82a3657`): `spinfix.rs` (esperas curtas), `occlusion.rs` (teste de visibilidade em AVX2) e `reserve.rs` (memória da placa pedida como mínimo), este de davemathews12, ideia do [clancy-larp](https://github.com/ka1qux/clancy-larp) 1.10.
+- **[AMER](https://github.com/MorizBrasco/amer)** 5.2.7, de MorizBrasco, por meio da **[Beddie](https://github.com/faernn/beddie-port)** 2.0, de faernn: os valores do ray tracing leve (`light_rays.rs`).
 
-O que a Polar mudou: painéis F9 e F10 em português e com as cores da bandeira do Rio Grande do Sul, ícone, nomes, valores padrão para os PCs em que ela roda, a versão de medição do PGO e a junção das peças acima.
+O que a Polar mudou: a junção das peças acima, painéis F9 e F10 em português e com as cores da bandeira do Rio Grande do Sul, nomes, ajustes de fábrica para os PCs em que ela roda e os iniciadores `PREPARAR.cmd` e `JOGAR.cmd`.
 
 A bandeira dos painéis é de Srfortes, em domínio público: [Bandeira do Rio Grande do Sul.svg](https://commons.wikimedia.org/wiki/File:Bandeira_do_Rio_Grande_do_Sul.svg), no Wikimedia Commons.
 
 ## Créditos da base
 
-Texto original da VODKA 0.9.2, em inglês.
+Texto original do LarpSandwich Native 0.1.7-beta, em inglês.
 
-- **VIctory**, by Marvisak and contributors, provides the original Xbox Series compatibility layer. [VIctory](https://github.com/Marvisak/VIctory).
-- **XCL**, by ivall and contributors, served as a reference for title behavior. The resulting fixes were written in VIctory's code. [XCL](https://github.com/ivall/xcl).
-- **[@frizzynero](https://github.com/nerofrizzy)** (GitHub nerofrizzy) contributed the ideas and implementation behind the shader cache write fallback and opt-in sun-shadow tile packing adapted from [Whiskey v0.1.1](https://github.com/nerofrizzy/Whiskey/releases/tag/v0.1.1).
-- **[oVolkra](https://github.com/skuza-oss/vodka/pull/991)** corrected the layout of 3D texture mip levels across depth blocks in VODKA and [LarpCity](https://github.com/larpcity/larp/pull/4123).
-- **[wh0am-i](https://github.com/skuza-oss/vodka/pull/1314)** contributed the design for retaining warm pipeline lists across configurations.
-- **[borxR](https://github.com/skuza-oss/vodka/pull/1324)** contributed save read size checks.
-- **[YCX81](https://github.com/skuza-oss/vodka/pull/1327)** contributed launcher diagnostics for fatal missing imports.
-- **[CreativeNa](https://github.com/skuza-oss/vodka/issues/1323)** reported a compiler compatibility problem in two replacement shaders.
-- **[VGLALALA](https://github.com/VGLALALA/vodka-rdna/pull/63)** identified five pixel shaders for the optional Radeon discard workaround.
-- **[joshdude/PengVIn](https://git.gtahub.st/joshdude/PengVIn)** (GPL-3.0-or-later) provided the basis for Linux PCIe and Resizable BAR diagnostics, log search that ignores ANSI escape sequences, and the sharded texture layout cache.
-- **[larp-more-better](https://github.com/larp-more-better/larp-more-better)** (GPL-3.0-or-later): **EmanuelErnesto** provided single-pass mip-0 detiling and direct plain-file DirectStorage reads (larp-more-better PR #219). VODKA also adapted v0.6.3's small-buffer packing, streaming category floors and graphics presets (the latter also from recompdev/tequila v0.3.0, `49973e7`). Later ports include resource cleanup, frame timing and descriptor waits from v0.8.0.
-- **[larpalpatin/LarpCeption](https://github.com/larpalpatin/LarpCeption)** v2 (REA's `super4-gpu-only`, `35bfab6`, GPL-3.0-or-later) originated dynamic LPT scheduling with ready-phase hoisting, the lighting splits and the phase 11 scene/water/SSR split. VODKA adapted this work via **[cuddlyblanket/larp-frontier](https://git.gtahub.st/cuddlyblanket/larp-frontier)** and larp-more-better. See [Frontier's credits](https://git.gtahub.st/cuddlyblanket/larp-frontier/src/commit/2d1a38811dfb9806b04db75a51a4eaf5ba389fcc/CREDITS.md).
-- **[mythical](https://git.gtahub.st/cuddlyblanket/larp-frontier/commit/96e6ddc141e05df91d8282e8d45e2327834d3d66)** wrote the screen-space reflection ray pre-pass and idle LDS read rules in larpcity/larp #4059 (GPL-3.0-or-later). VODKA adapted the rules in `whole.rs` and `idle_lds_reads.rs` via Frontier, SousaTrashBin/larp (`959b4f0`) and [VGLALALA/vodka-rdna #39](https://github.com/VGLALALA/vodka-rdna/pull/39).
-- **[MrEikka/jaxe](https://git.gtahub.st/MrEikka/jaxe)** provided the XeSS frame generation port's source (`crates/jaxe-gpu/src/xefg.rs`, GPL-3.0), cube range checks via ByBogdy and half-float rounding and tests (`735b23a27d`, ported by @notgoodatstocks in #4879).
-- **[ka1qux/Clancy](https://github.com/ka1qux/clancy-larp)** provided the translation manifest framework, per-profile output digests and script frame layout. **LinkoArts** contributed the entity search recovery used by the script guard.
-- **[megafist-dragon](https://github.com/skuza-oss/vodka/pull/468)** contributed local shadow rules via recompdev/tequila. [Frontier credits affluentlizard](https://git.gtahub.st/cuddlyblanket/larp-frontier/commit/d46b4937e5addbca2390cfe41917d8e7376a2a9c) for its related plain-visibility shadow atlas fix. VODKA packs visibility and class together and uses the filter normalization from [Zedjones](https://github.com/skuza-oss/vodka/pull/4057).
-- **[iws322112](https://github.com/larpcity/larp/pull/183)** contributed the facial animation shader adapted via lucasreis1 and vodka-rdna #51.
-- **[geektechniquestudios](https://github.com/larpcity/larp/pull/2998)** developed the fog tile bounds fix, ported to VODKA by **[rinsrevenge](https://github.com/skuza-oss/vodka/pull/404)**.
-- **Darner**, by TrustNo1 and contributors, provided mouse and keyboard bindings, 1:1 mouse look, map and menu hooks, and post-processing shader/hook strips (`depth_of_field`, `vignette`, `aim_vignette`, `dark_edges`, originally by way of VIda and ZiZc3's VI-Patch) ported from `v2026.12.04.01`. Darner also provided the benchmark baseline. [Darner](https://git.gtahub.st/TrustNo1/Darner).
-- **larp (CNF build)** and its contributors provided the direct source base for this fork. Upstream author [roystonfernz21](https://github.com/roystonfernz21).
-- **Community Enhanced larp** (`gamingwithhomie/larp`) and its contributors provided several ported correctness, stability, performance, and screen-effect toggles (save recovery, indirect-record validation, BC7 dictionary decoding, GPU buffer sync/readback, `Wait32BitValueX` mask, Chapter 1 hang fix, upload deduplication, VRAM/RT/query optimizations, and PR #591 screen-effect wiring). [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
-- **VI-Ultrawide**, by outcome, provides ultrawide and any-resolution support with a scaled HUD (v0.1.9, built in as `crates/larp-ultrawide`). [outcome/VI-Ultrawide](https://github.com/outcome/VI-Ultrawide).
-- **Universal MFG-Unlocker** (`dashdogy/MFG-Unlocker`), downloaded on demand with pinned SHA-256 verification by the launcher and `scripts/get-runtimes.ps1`, unlocks native Streamline DLSS Frame Generation on RTX 20/30/40 GPUs. [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).
-- **OceanDrive**, by SpaYco and contributors (GPL-3.0), provided async depth-tested geometry / depth-only / shadow / quad-mask PSO compilation, slow PSO stall diagnostics, Series S native TAAU upscaler fallback, and automatic NVIDIA shader-heap profile setup. [OceanDrive](https://oceanport.site/SpaYco/OceanDrive).
-- **Upstream `larpcity/larp`** contributors (GPL-3.0-or-later) provided dozens of ported CPU/GPU/DXR/shader/correctness improvements integrated across `v0.3.0`–`v0.4.0` (including `#930`, `#1017`, `#1092`, `#1127`, `#1140`, `#1400`, `#1403`, `#1418`, `#1432`, `#1436`, `#1437`, `#1444`, `#1447`, `#1459`, `#1465`, `#1477`, `#1526`, `#1549`, `#1585`, `#1640`, `#1679`, `#1684`, `#1700`, `#1712`, `#1713`, `#1716`, `#1717`, `#1719`, `#1735`, `#1755`, `#1769`, `#1774`, `#1818`, `#1820`, `#1837`, `#1860`, `#1864`, `#1874`, `#1965`, `#2458`, `#3096`, `#3121`, `#3145`, `#3251`, `#3531`). [larpcity/larp](https://github.com/larpcity/larp).
-- **GIMZZY** (`GimzzyLarpSrcV3.0.0`, GPL-3.0-or-later) provided the audio crackling fix suite (MMCSS `"Pro Audio"` + `THREAD_PRIORITY_TIME_CRITICAL`, x86_64 MXCSR FTZ+DAZ denormal flushing, 60 ms XMA decoded-ahead lead buffer, pooled XMA/Opus buffers, non-blocking refill, 50 ms dry-hold), RAM/VRAM leak & settle-hitch cures (`drivercache` NVIDIA DXCache working-set trimmer, `sweepfree`, `cardwait`, placed-view shape ring & descriptor normalization), GPU overlap/RT improvements (`sendprep`, `placeline`, `LARP_RT_FAST_TRACE`), and `larp-shader` passes (`meshexact`, `interphigh`, `f16native`).
-- **DropItLikeItsHot** (DILIH, `RicerBoy/DropItLikeItsHot`, GPL-3.0-or-later) provided `LARP_FILLED_LEVELS` (`#764`) and `DILIH_CULL_FIRST` (`cullwatch`), ported as `cullfirst` (`LARP_CULL_FIRST`) to wait for depth-pyramid and culling pipelines.
-- **MiniXS** (`Androtim/MiniXS`, GPL-3.0-or-later) and **Boxon** (`CaullenOmdahl/Boxon`, GPL-3.0-or-later) provided the `descriptor::remake` / `with_host_or_pending` fixes (`#469`/`#471`) and 64-way address-striped `watch.rs` + 4 KiB dirty tracking + 2 MiB `cold_skip` + hybrid `frame.rs` spin-sleep + dynamic MMCSS `"Games"` worker boost (`MiniXS #482`).
-- **[Chris346logo/dualsense-ps5-parity](https://github.com/Chris346logo/dualsense-ps5-parity)** 1.3 (GPL-3.0-or-later) provided the DualSense haptics, controller speaker, engine haptics, rumble and trigger work.
-- **twinsticks** integrated and extended it for VODKA: Bluetooth haptics, touchpad, light bar, button remapping, prompts that follow the device in use and the low-memory reservation.
-- **lobomfz** documented the light bar's effect target and the haptics mix group (VIctory-xmem #273). **vingt-2/dualsense-companion** (MIT), **egormanga/SAxense** and **Nielk1's TriggerEffectGenerator** informed the Bluetooth audio and trigger formats.
+### The engine
+
+**Hustler was made by CoinTosser. All credit for it goes to them.** This project starts from version d137 (their commit `a053b8d5b`), uploaded by skodar at [git.gtahub.st/skodar/CoinTosser](https://git.gtahub.st/skodar/CoinTosser), GPL-3.0-or-later. Its own README is kept in [docs/README-HUSTLER.md](docs/README-HUSTLER.md).
+
+Hustler began as a fork of these projects, all GPL-3.0-or-later:
+
+- **[VODKA](https://git.gtahub.st/skuza/vodka)** by skuza and its contributors (from v0.7.0). Its README, with its own long list of credits, is kept in [README-VODKA.md](README-VODKA.md).
+- **larp**, the Xbox Series compatibility layer VODKA is a fork of, and [larp-frontier](https://git.gtahub.st/cuddlyblanket/larp-frontier) by CuddlyBlanket and contributors.
+
+Source files keep their notices, and comments that name where a change came from are left as they were.
+
+### Made for LarpSandwich Native
+
+- The tool that makes the graphics pack from the player's own game (`tools/pack`)
+- Bringing DLSS, Ray Reconstruction, frame generation, Reflex, DLSS 5 and HDR into Hustler's renderer
+- Keeping the graphics driver's shader compiling out of the game's way (`driver_threads.rs`)
+- The launcher, and the F9 and F10 overlays on this engine
+
+### From other builds and projects
+
+| Source | What it gave | Where |
+|---|---|---|
+| **larp and VODKA** | How DLSS and DLSS Frame Generation are set up and fed | `render/upscaler/ngx.rs`, `render/generate.rs` |
+| **Beer 0.13.0 (Foxhound)** | Ray Reconstruction guides, raw reflections, full-size reflections | `render/upscaler/rays.rs`, `engine/reflections.rs`, `by_hash/raw_reflections.rs` |
+| **[Fidelity](https://git.gtahub.st/808squigg/Fidelity) (808squigg)** | Raw reflections, and the port of Foxhound's work | the same files |
+| **rickestrickster (larp fork)** | Ray Reconstruction inputs | `render/upscaler/rays.rs` |
+| **larp-rt-ultra** | Reflection tracing | `engine/reflections.rs` |
+| **[jaxe](https://git.gtahub.st/MrEikka/jaxe) (MrEikka)**, GPL-3.0 | XeSS Frame Generation started from it | `render/xess.rs` |
+| **[openNR](https://github.com/clshortfuse/openNR) (clshortfuse)**, by way of VODKA | How DLSS 5 is set up and fed | `render/neural.rs` |
+| **[VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) v0.1.9 (outcome)** | Ultrawide and 16:10 resolutions | `engine/wide.rs` |
+| **[RenoDX](https://github.com/clshortfuse/renodx) (clshortfuse and contributors)**, MIT | HDR tone mapping and grading | `shaders/hdr/` |
+| **[RHI](https://github.com/RankFTW/RHI) (RankFTW)**, GPL-3.0 | Switching Windows HDR on for the game and off again | `render/hdr.rs` |
+| **crsN (Nightlight Fix)**, GPL-3.0-or-later | Only some rooms lit at night | `render/night.rs`, `emit/window_rooms.rs` |
+| **[KetcappDev](https://github.com/KetcappDev/Larp-Universal-Rain-Fix)**, MIT, with Enlil and kGierek | Rain fix | `engine/rain.rs` |
+| **[sov87](https://github.com/sov87/larp-weather-fix)**, GPL-3.0-or-later | Weather fix | `engine/weather.rs` |
+| **LarpCeption** | The first design of the performance overlay and the settings menu | `panels/`, `launcher/` |
+| **[Darner](https://git.gtahub.st/TrustNo1/Darner)** | The overlay's painter, ported from a panel in a Darner branch | `panels/canvas.rs` |
+| **Feroz** | The PS5 Pro preset (V2) | `launcher/` |
+
+Paths under `render/`, `engine/` and `panels/` are in `crates/hustler-pc/src/`; `emit/` and `by_hash/` are in `crates/larp-shader/src/`.
+
+Something of yours is here and not credited, or credited wrongly? Open an issue and it will be fixed.
+
+### Libraries
+
+See [THIRD-PARTY.txt](THIRD-PARTY.txt).
+

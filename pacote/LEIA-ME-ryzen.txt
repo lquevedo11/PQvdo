@@ -1,0 +1,76 @@
+POLAR 0.4.0 for Padre Quevedo
+=============================
+
+Versão para Ryzen 7 5700X. Motor novo: o jogo roda como programa do Windows, direto no DirectX 12.
+Esta é uma versão de teste. Deixe a 0.2.6 ou a 0.3.0 instalada ao lado.
+
+
+INSTALAR
+--------
+1. Clique com o direito no zip, "Extrair tudo", numa pasta comum do disco (C:\Jogos, por exemplo).
+   Não use o OneDrive nem a Área de Trabalho. Reserve uns 30 GB nesse disco.
+2. Abra o PREPARAR.cmd e diga a pasta do jogo. Ele:
+   - baixa as bibliotecas da Microsoft, da NVIDIA e da Intel, direto delas, e confere cada uma;
+   - faz o programa e o pacote gráfico a partir da sua cópia do jogo (5 a 15 minutos, só na primeira vez);
+   - pergunta se prepara os shaders da sua placa. Vale a pena dizer S: o jogo engasga menos.
+3. Abra o JOGAR.cmd.
+
+O jogo precisa ser a versão 1.0.2.1 para Xbox Series. O PREPARAR confere.
+O que ele faz (bin\polar.exe, bin\render.pack e bin\render.pipelines) sai do seu jogo: não passe esses arquivos a ninguém.
+
+
+SAVES
+-----
+Para continuar de onde parou, COPIE a pasta "7952987A" de dentro da pasta "data" da Polar que você usa
+para dentro da pasta "data" daqui, com o jogo fechado. Faça isso antes do PREPARAR ou apague depois o
+settings.ini copiado, para valerem os ajustes de fábrica desta versão. Copie, nunca recorte.
+
+
+TECLAS
+------
+F10 ajustes, F9 desempenho, F7 primeira pessoa.
+
+
+AJUSTES DE FÁBRICA
+------------------
+Os que o LarpSandwich recomenda para placas de 12 GB: DLSS Qualidade, com geração de quadros 2x.
+A RTX 3060 não tem a geração de quadros da NVIDIA; nela entra sozinha a da Intel (XeSS).
+
+
+O QUE ELA TEM
+-------------
+- Motor nativo: quem fez mediu cerca de 15% mais FPS que a versão comum dele, no PC dele, e menos quadros lentos.
+- Da Vodka: trechos pesados do jogo trocados por outros mais baratos.
+- Da LMB: esperas curtas sem martelar a memória, visibilidade em AVX2 e memória da placa pedida como mínimo.
+- Ray tracing leve, no F10.
+- Chuva corrigida, telas ultralargas e 16:10, DualSense.
+- F9 e F10 em português, com a bandeira do Rio Grande do Sul.
+
+
+SE ALGO PIORAR
+--------------
+Crie o arquivo larp-ambiente.ini ao lado do JOGAR.cmd, com uma linha para cada peça a desligar:
+
+  LARP_OCCLUSION=0           teste de visibilidade do próprio jogo
+  LARP_SPINFIX=0             esperas do próprio jogo
+  LARP_CAS_TO_LOCK_ADD=0     trechos trocados, um por um
+  LARP_DIV4_PATCH=0
+  LARP_FAST_TANF=0
+  LARP_FAST_SCAN_4DA9EC0=0
+  LARP_CARD_RESERVE=0        sem memória pedida como mínimo
+  LARP_DRIVER_THREADS=0      trabalho do driver onde o Windows quiser
+  LARP_RESOLUTION=1920x1080  outra resolução
+
+O registro de cada partida fica em logs\play.log.
+
+
+BOM SABER
+---------
+- O programa foi compilado e testado sem o jogo. No jogo, quem confirma é você.
+- Os shaders prontos das outras versões não servem aqui.
+
+
+LICENÇA
+-------
+Software livre, GPL-3.0-or-later, sem garantia. A licença está em LICENSE, os autores em
+licenses\CREDITOS.md e o código em https://github.com/lquevedo11/PQvdo, no ramo polar-0.4.0.

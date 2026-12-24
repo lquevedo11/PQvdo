@@ -107,10 +107,8 @@ const LEFT_TRIGGER: u32 = 0x3009;
 const RIGHT_TRIGGER: u32 = 0x300c;
 const HASH_SCRIPT_LT: u32 = joaat("INPUT_SCRIPT_LT");
 const HASH_SCRIPT_RT: u32 = joaat("INPUT_SCRIPT_RT");
-// Drill-specific controls identified by @Strykus in PR #1084.
-const DEFAULT_DRILL_SIGNATURE: [u32; 3] = [0x296A_FCEA, 0xB291_5FE0, 0x597C_337F];
 
-/// Button copy sources (`0x1020..=0x102b`) and analog combo sources (`0x2200..=0x220b`).
+/// Button copy sources (`0x1020..=0x1028`) and analog combo sources (`0x2200..=0x2208`).
 /// Never overlaps `0x1040`/`0x1041` (cursor buttons).
 const BUTTON_SRC_BASE: u32 = 0x1020;
 const COMBO_SRC_BASE: u32 = 0x2200;
@@ -293,13 +291,10 @@ const SLOT_QUICK_THROW: usize = 5;
 const SLOT_SWITCH_SHOULDER: usize = 6;
 const SLOT_DIVE: usize = 7;
 const SLOT_VEHICLE_AIM: usize = 8;
-const SLOT_AIRCRAFT_YAW_LEFT: usize = 9;
-const SLOT_AIRCRAFT_YAW_RIGHT: usize = 10;
-const SLOT_AIRCRAFT_FIRE: usize = 11;
-const SLOT_COUNT: usize = 12;
+const SLOT_COUNT: usize = 9;
 
 /// Existing-mapping actions to patch: `(control_hash, slot, label)`.
-const PATCH_TARGETS: [(u32, usize, &str); 15] = [
+const PATCH_TARGETS: [(u32, usize, &str); 9] = [
     (HASH_HUD_QUICK_SELECT_NEXT_ITEM, SLOT_WHEEL_NEXT_HUD, "INPUT_HUD_QUICK_SELECT_NEXT_ITEM"),
     (HASH_HUD_QUICK_SELECT_PREV_ITEM, SLOT_WHEEL_PREV_HUD, "INPUT_HUD_QUICK_SELECT_PREV_ITEM"),
     (HASH_VEH_HEADLIGHT_NEXT, SLOT_HEADLIGHTS, "INPUT_VEH_HEADLIGHT_NEXT"),
@@ -309,12 +304,6 @@ const PATCH_TARGETS: [(u32, usize, &str); 15] = [
     (HASH_SWITCH_SHOULDER, SLOT_SWITCH_SHOULDER, "INPUT_SWITCH_SHOULDER"),
     (HASH_DIVE, SLOT_DIVE, "INPUT_DIVE"),
     (HASH_VEH_CAR_AIM, SLOT_VEHICLE_AIM, "INPUT_VEH_CAR_AIM"),
-    (joaat("INPUT_VEH_FLY_YAW_LEFT"), SLOT_AIRCRAFT_YAW_LEFT, "INPUT_VEH_FLY_YAW_LEFT"),
-    (joaat("INPUT_VEH_FLY_YAW_RIGHT"), SLOT_AIRCRAFT_YAW_RIGHT, "INPUT_VEH_FLY_YAW_RIGHT"),
-    (joaat("INPUT_VEH_PLANE_YAW_LEFT"), SLOT_AIRCRAFT_YAW_LEFT, "INPUT_VEH_PLANE_YAW_LEFT"),
-    (joaat("INPUT_VEH_PLANE_YAW_RIGHT"), SLOT_AIRCRAFT_YAW_RIGHT, "INPUT_VEH_PLANE_YAW_RIGHT"),
-    (joaat("INPUT_VEH_FLY_ATTACK"), SLOT_AIRCRAFT_FIRE, "INPUT_VEH_FLY_ATTACK"),
-    (joaat("INPUT_VEH_PLANE_ATTACK"), SLOT_AIRCRAFT_FIRE, "INPUT_VEH_PLANE_ATTACK"),
 ];
 
 /// Boat aim shares `SLOT_VEHICLE_AIM` with car aim.
@@ -460,9 +449,7 @@ impl WheelPulse {
                 return Some(dir);
             }
             self.active = None;
-            // A long frame sees the release itself: the next notch waits for
-            // a later frame, or the slot would see one press for both.
-            self.free_at = (until + WHEEL_GAP_MS).max(now_ms + 1);
+            self.free_at = until + WHEEL_GAP_MS;
         }
         if now_ms >= self.free_at
             && let Some(dir) = self.queue.pop_front()
@@ -510,7 +497,7 @@ pub(crate) fn clear_wheel() {
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static KBM_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
-static TRIGGER_CONTEXT: AtomicU8 = AtomicU8::new(TriggerContext::Idle as u8);
+static SCRIPT_TRIGGERS: AtomicBool = AtomicBool::new(false);
 static STICK_CONTEXT: AtomicU8 = AtomicU8::new(StickContext::Idle as u8);
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static FORCE_RESCAN: AtomicBool = AtomicBool::new(false);
@@ -519,12 +506,6 @@ static SLOT_USES_COMBO: [AtomicBool; SLOT_COUNT] = [const { AtomicBool::new(fals
 static SLOT_BTN_STATE: [AtomicU32; SLOT_COUNT] = [const { AtomicU32::new(0) }; SLOT_COUNT];
 static SLOT_COMBO_STATE: [AtomicU32; SLOT_COUNT] = [const { AtomicU32::new(0) }; SLOT_COUNT];
 static LAYOUT: AtomicU64 = AtomicU64::new(0);
-static AIRCRAFT_YAW_READY: AtomicBool = AtomicBool::new(false);
-static AIRCRAFT_FIRE_READY: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn aircraft_fire_ready() -> bool {
-    AIRCRAFT_FIRE_READY.load(Ordering::Acquire)
-}
 
 /// Created PC-only mapping entry `(control_hash, slot, mapping_ptr)`.
 struct CreatedMap {
@@ -541,12 +522,9 @@ struct EngineState {
     /// Cached control indices populated once controls exist.
     controls_ptr: u64,
     layout_seat: Option<Seat>,
-    // Unlike controls_ptr and wanted, this survives an unreadable header.
-    layout_table: Option<(usize, u64)>,
     logged_layouts: [Option<PadLayout>; 3],
     minigame_ctls: Vec<u16>,
     camera_look_ctls: Vec<u16>,
-    aircraft_ctls: Vec<(usize, u16)>,
     jump_ctl: Option<u16>,
     // Indexed by control id, refreshed only when the array or seat changes.
     layout_targets: Vec<Option<LayoutTarget>>,
@@ -563,20 +541,6 @@ struct EngineState {
     created: Vec<CreatedMap>,
     /// Whether all KBM source records (`0x1020..`, `0x2200..`) have been pre-registered.
     sources_registered: bool,
-}
-
-impl EngineState {
-    fn observe_layout_table(&mut self, world: bool, header: Option<(usize, u64)>) {
-        if !world {
-            self.layout_table = None;
-            self.logged_layouts = [None; 3];
-        } else if let Some(table) = header
-            && self.layout_table != Some(table)
-        {
-            self.layout_table = Some(table);
-            self.logged_layouts = [None; 3];
-        }
-    }
 }
 
 fn engine_state() -> std::sync::MutexGuard<'static, EngineState> {
@@ -615,21 +579,8 @@ pub(crate) fn right_stick_context(seat: impl FnOnce() -> crate::vehicle::Seat) -
     StickContext::resolve(STICK_CONTEXT.load(Ordering::Acquire), seat)
 }
 
-/// Publish literal routing and pressure together so a poll cannot mix two frames.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum TriggerContext {
-    Idle,
-    Digital,
-    Drill,
-}
-
-pub(crate) fn trigger_context() -> TriggerContext {
-    match TRIGGER_CONTEXT.load(Ordering::Acquire) {
-        c if c == TriggerContext::Digital as u8 => TriggerContext::Digital,
-        c if c == TriggerContext::Drill as u8 => TriggerContext::Drill,
-        _ => TriggerContext::Idle,
-    }
+pub(crate) fn minigame_triggers_active() -> bool {
+    SCRIPT_TRIGGERS.load(Ordering::Acquire)
 }
 
 /// One coherent snapshot for the polling thread. Each nibble stores the
@@ -680,12 +631,6 @@ pub(crate) fn shoulder_bound() -> bool {
     KBM_SUBSCRIBED.load(Ordering::Acquire)
         && (SLOT_USES_BUTTON[SLOT_SWITCH_SHOULDER].load(Ordering::Acquire)
             || SLOT_USES_COMBO[SLOT_SWITCH_SHOULDER].load(Ordering::Acquire))
-}
-
-/// Suppress virtual X/B only after BOTH dedicated yaw directions can be fed.
-/// X/B also serve phone/UI actions; separate KBM sources must never target them.
-pub(crate) fn aircraft_yaw_bound() -> bool {
-    KBM_SUBSCRIBED.load(Ordering::Acquire) && AIRCRAFT_YAW_READY.load(Ordering::Acquire)
 }
 
 /// Installs the surgical native-action and active-context hook when `mnk` is active
@@ -752,13 +697,9 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
     let _ = std::panic::catch_unwind(|| {
         let cfg = mnk::native_action_settings().unwrap_or_default();
         let frame = FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
-        let world = crate::vehicle::in_world();
-        let paused = crate::mouselook::menu_or_paused().is_some();
-        let in_world = world && !paused;
-        let world_seat = if world { crate::vehicle::seat() } else { Seat::None };
-        let seat = if in_world { world_seat } else { Seat::None };
+        let in_world = crate::vehicle::in_world() && crate::mouselook::menu_or_paused().is_none();
+        let seat = if in_world { crate::vehicle::seat() } else { Seat::None };
         let on_foot = in_world && seat == Seat::None;
-        let on_foot_in_world = world && world_seat == Seat::None;
         let layout_seat = (on_foot || (crate::vehicle::keyboard_driving()
             && matches!(seat, Seat::Driver | Seat::BoatDriver))).then_some(seat);
         let vehicle_aim_seat = (cfg.enabled
@@ -780,16 +721,12 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             let unlock: extern "win64" fn(usize) = std::mem::transmute(base + UNLOCK_FN);
             lock(base + SYSTEM_LOCK);
             let mut st = engine_state();
-            let header = controls_header(base as u64);
-            st.observe_layout_table(world, header);
-            let changed = update_control_indices(header, &mut st, layout_seat);
+            let changed = update_control_indices(base as u64, &mut st, layout_seat);
             let scan = scan_minigame_active(base as u64, &st.minigame_ctls, &st.camera_look_ctls);
             let (context, matched_ctl) = scan.stick;
-            let previous = trigger_context();
-            let triggers = scan.triggers(on_foot_in_world, paused || mnk::menu_open(), previous);
-            if triggers != previous {
-                TRIGGER_CONTEXT.store(triggers as u8, Ordering::Release);
-                tracing::info!(?triggers, "native actions: trigger minigame context switched");
+            let triggers = on_foot && scan.trigger_pair;
+            if SCRIPT_TRIGGERS.swap(triggers, Ordering::Release) != triggers {
+                tracing::info!(active = triggers, "native actions: trigger minigame context switched");
             }
             if due_scan {
                 log_new_right_stick_controls(base as u64, &mut st.seen_right_stick_hashes);
@@ -808,25 +745,21 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 );
             }
             let patch_native = cfg.enabled && subscribed;
-            if changed && layout_seat.is_none() {
+            if changed {
                 LAYOUT.store(0, Ordering::Release);
             }
             if (due_scan || changed) && (layout_seat.is_some() || patch_native) {
-                if let Some((count, cptr)) = header {
+                if let Some((count, cptr)) = controls_header(base as u64) {
                     let candidates = collect_target_mappings(base as u64, count, cptr, &st);
-                    if let Some(seat) = layout_seat
-                        && let Some(slot) = layout_slot(seat)
-                    {
-                        // Only the foot scan resolves from `prev`; vehicle scans
-                        // stay plain, so don't hand them a remembered layout.
-                        let prev = if seat == Seat::None {
-                            st.logged_layouts[slot].unwrap_or_default()
-                        } else {
-                            PadLayout::default()
-                        };
-                        let layout = read_layout(base as u64, count, cptr, &st, &candidates, prev);
+                    if let Some(seat) = layout_seat {
+                        let layout = read_layout(base as u64, count, cptr, &st, &candidates);
                         let packed = PadLayout::tag(seat) | layout.0;
                         LAYOUT.store(packed, Ordering::Release);
+                        let slot = match seat {
+                            Seat::Driver => 1,
+                            Seat::BoatDriver => 2,
+                            _ => 0,
+                        };
                         if st.logged_layouts[slot] != Some(layout) {
                             st.logged_layouts[slot] = Some(layout);
                             tracing::info!(
@@ -837,12 +770,8 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                         }
                     }
                     if patch_native {
-                        bind_actions(base, &mut st, count, cptr, &candidates, cfg.aircraft_bumper_yaw);
+                        bind_actions(base, &mut st, count, cptr, &candidates);
                     }
-                } else if layout_seat == Some(Seat::None) {
-                    // A temporarily unavailable control table is also an incomplete scan.
-                    let foot = st.logged_layouts[0].unwrap_or_default();
-                    LAYOUT.store(PadLayout::tag(Seat::None) | foot.0, Ordering::Release);
                 } else {
                     LAYOUT.store(0, Ordering::Release);
                 }
@@ -850,32 +779,18 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             if patch_native {
                 sync_created_mappings(base, &st);
             }
-            // Validate both yaw directions under the control lock every update.
-            // A patched source may have lost its active listing since the last scan.
-            let aircraft = patch_native && seat == Seat::AircraftPilot;
-            let header = aircraft.then(|| controls_header(base as u64)).flatten();
-            let ready = |slot| header.is_some_and(|(count, cptr)| {
-                active_aircraft_mapping(cptr, count, &st, slot, |mapping, set| {
-                    ensure_aircraft_dispatch(base, mapping, set, slot)
-                })
-            });
-            AIRCRAFT_YAW_READY.store(aircraft_yaw_ready(ready), Ordering::Release);
-            let fire_ready = cfg.aircraft_bumper_yaw && ready(SLOT_AIRCRAFT_FIRE);
-            if AIRCRAFT_FIRE_READY.swap(fire_ready, Ordering::AcqRel) != fire_ready {
-                tracing::info!(active = fire_ready, "native actions: aircraft fire route changed");
-            }
             drop(st);
             unlock(base + SYSTEM_LOCK);
         }
 
         if subscribed {
-            let cfg = if seat.is_aircraft() {
-                mnk::pilot_native_actions(cfg, seat, vk_down)
+            let cfg = if seat == Seat::AircraftPilot {
+                mnk::pilot_native_actions(cfg, vk_down)
             } else {
                 cfg
             };
             // SAFETY: verified `KBM_SET_SOURCE` & `KBM_DEVICE` on input-update thread.
-            unsafe { feed_slots(base, cfg, in_world, seat, vehicle_aim_seat.is_some()) };
+            unsafe { feed_slots(base, cfg, in_world, vehicle_aim_seat.is_some()) };
         }
     });
 }
@@ -947,8 +862,8 @@ unsafe fn control_enabled(cptr: u64, count: usize, ctl: u16) -> bool {
 
 /// Slot and layout membership is constant while the control table and context
 /// stay the same. Only mapping activation needs to be polled after that.
-unsafe fn update_control_indices(header: Option<(usize, u64)>, st: &mut EngineState, seat: Option<Seat>) -> bool {
-    let (count, cptr) = header.unwrap_or_default();
+unsafe fn update_control_indices(base: u64, st: &mut EngineState, seat: Option<Seat>) -> bool {
+    let (count, cptr) = unsafe { controls_header(base) }.unwrap_or_default();
     if st.controls_ptr == cptr && st.wanted.len() == count && st.layout_seat == seat {
         return false;
     }
@@ -959,7 +874,6 @@ unsafe fn update_control_indices(header: Option<(usize, u64)>, st: &mut EngineSt
     st.target_indices.clear();
     st.minigame_ctls.clear();
     st.camera_look_ctls.clear();
-    st.aircraft_ctls.clear();
     st.jump_ctl = None;
     for i in 0..count {
         let h = unsafe { control_hash(cptr, i) };
@@ -967,17 +881,11 @@ unsafe fn update_control_indices(header: Option<(usize, u64)>, st: &mut EngineSt
             st.jump_ctl = u16::try_from(i).ok();
         }
         let target = layout_target(seat, h);
-        let slot = slot_for_hash(h);
-        let wanted = target.is_some() || slot.is_some();
+        let wanted = target.is_some() || slot_for_hash(h).is_some();
         st.layout_targets.push(target);
         st.wanted.push(wanted);
         if wanted {
             st.target_indices.push(i);
-        }
-        if let Some(slot @ (SLOT_AIRCRAFT_YAW_LEFT | SLOT_AIRCRAFT_YAW_RIGHT | SLOT_AIRCRAFT_FIRE)) = slot
-            && let Ok(idx) = u16::try_from(i)
-        {
-            st.aircraft_ctls.push((slot, idx));
         }
         if MINIGAME_RIGHT_STICK_HASHES.contains(&h)
             && let Ok(idx) = u16::try_from(i)
@@ -991,42 +899,6 @@ unsafe fn update_control_indices(header: Option<(usize, u64)>, st: &mut EngineSt
         }
     }
     true
-}
-
-fn aircraft_yaw_ready(ready: impl Fn(usize) -> bool) -> bool {
-    ready(SLOT_AIRCRAFT_YAW_LEFT) && ready(SLOT_AIRCRAFT_YAW_RIGHT)
-}
-
-/// Aircraft actions must be active and registered to receive our source events.
-unsafe fn active_aircraft_mapping(
-    cptr: u64, count: usize, st: &EngineState, slot: usize, mut dispatch_ready: impl FnMut(u64, u64) -> bool,
-) -> bool {
-    for &(candidate, ctl) in &st.aircraft_ctls {
-        if candidate != slot || usize::from(ctl) >= count
-            || !unsafe { control_enabled(cptr, count, ctl) }
-        {
-            continue;
-        }
-        let obj = cptr + usize::from(ctl) as u64 * CONTROL_SIZE as u64;
-        let number = unsafe { ((obj + 4) as *const u32).read_unaligned() };
-        let list = unsafe { ((obj + 8) as *const u64).read_unaligned() };
-        if number == 0 || number > 16 || !ptr_ok(list) {
-            continue;
-        }
-        for i in 0..u64::from(number) {
-            let mapping = unsafe { ((list + i * 8) as *const u64).read_unaligned() };
-            let Some(&installed_set) = st.patched.get(&mapping).filter(|_| ptr_ok(mapping)) else {
-                continue;
-            };
-            let active = unsafe { ((mapping + 0x41) as *const u8).read() } == 1;
-            let live_ctl = unsafe { ((mapping + 0x18) as *const u16).read_unaligned() };
-            let live_set = unsafe { ((mapping + 0x10) as *const u64).read_unaligned() };
-            if active && live_ctl == ctl && live_set == installed_set && dispatch_ready(mapping, live_set) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Reads the currently active single-button alternatives for a mapping. A source
@@ -1088,22 +960,7 @@ impl LayoutMasks {
         masks[usize::from(target.source)] |= mask;
     }
 
-    #[cfg(test)]
     fn resolve(&self, seat: Option<Seat>) -> PadLayout {
-        self.resolve_from(seat, PadLayout::default())
-    }
-
-    /// The layout this scan reads, starting from `prev`, the last layout used
-    /// for this seat. On foot, an action this scan cannot read (no active or
-    /// usable mapping) keeps its route from `prev`, and a scan that does not
-    /// resolve to one button per action keeps all of `prev`. Interaction
-    /// prompts switch sprint, jump and crouch mappings off and on, and falling
-    /// back to Classic then swaps keys and prompt labels mid-game (#1304).
-    /// With `prev` Classic, this is the plain scan. Deliberately, an action
-    /// the player genuinely unbound also keeps its `prev` route until a clear
-    /// scan reads it again: unreadable and unbound look the same here, and
-    /// guessing Classic is the bug being fixed.
-    fn resolve_from(&self, seat: Option<Seat>, prev: PadLayout) -> PadLayout {
         let foot = seat == Some(Seat::None);
         // Standard moves sprint A -> LS, crouch LS -> B and jump X -> A.
         // X is the only remaining destination for reload, even if the scene
@@ -1119,9 +976,7 @@ impl LayoutMasks {
             } else if let Some(to) = choose_pad_source(mask, from as u8) {
                 layout.set(from as u8, to);
             } else if foot && mask != 0 {
-                return prev;
-            } else if foot {
-                layout.set(from as u8, prev.source(from as u8));
+                return PadLayout::default();
             }
         }
         // Include literal sources too. A permutation of all 16 inputs is
@@ -1129,34 +984,15 @@ impl LayoutMasks {
         if foot {
             let destinations = (0..16).fold(0u16, |bits, from| bits | (1 << layout.source(from)));
             if destinations != u16::MAX {
-                return prev;
+                return PadLayout::default();
             }
         }
         layout
     }
 }
 
-/// Remembered-layout slot per seat. Slot 0 is the foot layout only:
-/// passenger and aircraft seats never scan a layout, so they get no slot
-/// and can neither read nor overwrite the foot `prev`.
-fn layout_slot(seat: Seat) -> Option<usize> {
-    match seat {
-        Seat::None => Some(0),
-        Seat::Driver => Some(1),
-        Seat::BoatDriver => Some(2),
-        Seat::AircraftPilot | Seat::DronePilot | Seat::Passenger => None,
-    }
-}
-
 /// Read only. The game's save and physical controller mappings stay intact.
-unsafe fn read_layout(
-    base: u64,
-    count: usize,
-    cptr: u64,
-    st: &EngineState,
-    candidates: &[u64],
-    prev: PadLayout,
-) -> PadLayout {
+unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, candidates: &[u64]) -> PadLayout {
     let mut masks = LayoutMasks::default();
     for &mapping in candidates {
         let ctl = unsafe { ((mapping + 0x18) as *const u16).read_unaligned() };
@@ -1166,34 +1002,16 @@ unsafe fn read_layout(
             masks.include(target, mask);
         }
     }
-    masks.resolve_from(st.layout_seat, prev)
+    masks.resolve(st.layout_seat)
 }
 
 struct MinigameScan {
     stick: (StickContext, Option<u16>),
     trigger_pair: bool,
-    drill_marker: bool,
 }
 
 impl MinigameScan {
-    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false, drill_marker: false };
-
-    fn triggers(&self, on_foot: bool, overlay_paused: bool, previous: TriggerContext) -> TriggerContext {
-        // The drill marker can disappear during a squeeze. Keep confirmation alive
-        // across transient F10/pause overlays and while the pair remains uninterrupted;
-        // workouts expose the pair alone.
-        if !on_foot {
-            TriggerContext::Idle
-        } else if overlay_paused {
-            previous
-        } else if !self.trigger_pair {
-            TriggerContext::Idle
-        } else if self.drill_marker || previous == TriggerContext::Drill {
-            TriggerContext::Drill
-        } else {
-            TriggerContext::Digital
-        }
-    }
+    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false };
 }
 
 /// Return the active right-stick context, control index and scripted trigger pair. A known
@@ -1246,12 +1064,11 @@ unsafe fn scan_minigame_active_in_map(
     }
     let mut script_lt = false;
     let mut script_rt = false;
-    let mut drill_marker = false;
     let mut known = None;
     let mut any_camera_look = false;
     let mut radio = None;
     let mut first_active_non_camera: Option<u16> = None;
-    for g in 0..groups {
+    'groups: for g in 0..groups {
         let blk = gptr + (g * 0x790) as u64;
         for j in 0..16u64 {
             let ctrl = unsafe { ((blk + j) as *const u8).read() };
@@ -1260,11 +1077,11 @@ unsafe fn scan_minigame_active_in_map(
             }
             let rec = blk + 0x10 + j * 0x78;
             let key = unsafe { (rec as *const u32).read_unaligned() };
-            let trigger_source = match key {
-                LEFT_TRIGGER | RIGHT_TRIGGER | LEFT_X | LEFT_Y => true,
-                RIGHT_X | RIGHT_Y if scan_sticks => false,
+            match key {
+                LEFT_TRIGGER | RIGHT_TRIGGER => {}
+                RIGHT_X | RIGHT_Y if scan_sticks => {}
                 _ => continue,
-            };
+            }
             for (cnt_off, ptr_off) in [(0x0cu64, 0x10u64), (0x1cu64, 0x20u64)] {
                 let n = unsafe { ((rec + cnt_off) as *const u32).read_unaligned() } as usize;
                 let p = unsafe { ((rec + ptr_off) as *const u64).read_unaligned() };
@@ -1284,13 +1101,16 @@ unsafe fn scan_minigame_active_in_map(
                     if !unsafe { control_enabled(controls_ptr, controls_count, ctl) } {
                         continue;
                     }
-                    // A marker can follow both triggers, including on the left stick.
-                    if trigger_source {
+                    // The drill exposes both scripted triggers. A single scripted
+                    // prompt must still respond immediately to a digital press.
+                    if matches!(key, LEFT_TRIGGER | RIGHT_TRIGGER) {
                         if controls_ptr != 0 && usize::from(ctl) < controls_count {
                             let hash = unsafe { control_hash(controls_ptr, usize::from(ctl)) };
                             script_lt |= key == LEFT_TRIGGER && hash == HASH_SCRIPT_LT;
                             script_rt |= key == RIGHT_TRIGGER && hash == HASH_SCRIPT_RT;
-                            drill_marker |= DEFAULT_DRILL_SIGNATURE.contains(&hash);
+                            if !scan_sticks && script_lt && script_rt {
+                                break 'groups;
+                            }
                         }
                         continue;
                     }
@@ -1324,7 +1144,7 @@ unsafe fn scan_minigame_active_in_map(
     } else {
         (StickContext::Idle, None)
     };
-    MinigameScan { stick, trigger_pair: script_lt && script_rt, drill_marker }
+    MinigameScan { stick, trigger_pair: script_lt && script_rt }
 }
 
 /// Logs each distinct active (`+0x41 == 1`) control hash bound to `RIGHT_X`/`RIGHT_Y`
@@ -1418,27 +1238,23 @@ unsafe fn record_value(
 }
 
 unsafe fn list_has(list: u64, m: u64) -> bool {
-    unsafe { mapping_in_list(list, m) }.unwrap_or(true)
-}
-
-unsafe fn mapping_in_list(list: u64, m: u64) -> Option<bool> {
     if !ptr_ok(list) {
-        return None;
+        return true; // unreadable: never append
     }
     let n = unsafe { ((list + 4) as *const u32).read_unaligned() } as usize;
     let p = unsafe { ((list + 8) as *const u64).read_unaligned() };
     if n == 0 {
-        return Some(false);
+        return false;
     }
     if n > 4096 || !ptr_ok(p) {
-        return None;
+        return true;
     }
     for q in 0..n {
         if unsafe { ((p + (q * 8) as u64) as *const u64).read_unaligned() } == m {
-            return Some(true);
+            return true;
         }
     }
-    Some(false)
+    false
 }
 
 /// Collects candidate mapping pointers from target controls' own lists AND from
@@ -1518,13 +1334,13 @@ unsafe fn mirror_active_listing(
     append: extern "win64" fn(usize, usize, usize),
     base: usize,
     m: u64,
-    original_sources: impl IntoIterator<Item = u32>,
+    orig_entries: &[(u32, u32, u32)],
     new_src: u32,
 ) {
     let Some(kval) = (unsafe { record_value(find_insert, base, new_src) }) else {
         return;
     };
-    for pad_src in original_sources {
+    for &(pad_src, _, _) in orig_entries {
         if !(0x3000..=0x3013).contains(&pad_src) {
             continue;
         }
@@ -1534,50 +1350,16 @@ unsafe fn mirror_active_listing(
         for which in 0..2u64 {
             let p_list = pval + which * 0x10;
             let k_list = kval + which * 0x10;
-            if unsafe { mapping_in_list(p_list, m) == Some(true) && mapping_in_list(k_list, m) == Some(false) } {
+            if unsafe { list_has(p_list, m) && !list_has(k_list, m) } {
                 append(kval as usize, k_list as usize, m as usize);
             }
         }
     }
 }
 
-/// An inactive mapping can acquire its pad listing after we patch its source set.
-/// Mirror that listing when it becomes active before sending aircraft input.
-unsafe fn ensure_aircraft_dispatch(base: usize, mapping: u64, set: u64, slot: usize) -> bool {
-    let class = unsafe { (mapping as *const u64).read_unaligned() }.wrapping_sub(base as u64);
-    let source = match class {
-        CLASS_PLAIN => button_src(slot),
-        CLASS_STEPS | CLASS_THRESHOLD => combo_src(slot),
-        _ => return false,
-    };
-    let find_insert: extern "win64" fn(usize, *mut u8, *const u32) -> usize =
-        unsafe { std::mem::transmute(base + MAP_FIND_INSERT) };
-    let append: extern "win64" fn(usize, usize, usize) = unsafe { std::mem::transmute(base + LIST_APPEND) };
-    let registered = |record| unsafe {
-        mapping_in_list(record, mapping) == Some(true) || mapping_in_list(record + 0x10, mapping) == Some(true)
-    };
-    let Some(record) = (unsafe { record_value(find_insert, base, source) }) else { return false };
-    if registered(record) {
-        return true;
-    }
-
-    let count = unsafe { ((set + 4) as *const u32).read_unaligned() };
-    let entries = unsafe { ((set + 8) as *const u64).read_unaligned() };
-    if count == 0 || count > 33 || !ptr_ok(entries) {
-        return false;
-    }
-    let primary_sources = (0..u64::from(count)).map(|idx| unsafe {
-        ((entries + idx * 12) as *const u32).read_unaligned()
-    });
-    unsafe { mirror_active_listing(find_insert, append, base, mapping, primary_sources, source) };
-    unsafe { record_value(find_insert, base, source) }.is_some_and(registered)
-}
-
 /// Patches existing mappings for our surgical PC actions and creates mappings for the
 /// two PC-only weapon-cycle controls (`INPUT_NEXT_WEAPON` / `INPUT_PREV_WEAPON`).
-unsafe fn bind_actions(
-    base: usize, st: &mut EngineState, count: usize, cptr: u64, cands: &[u64], aircraft_weapons: bool,
-) {
+unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u64, cands: &[u64]) {
     let alloc: extern "win64" fn(usize, usize) -> usize = unsafe { std::mem::transmute(base + GAME_ALLOC) };
     let find_insert: extern "win64" fn(usize, *mut u8, *const u32) -> usize =
         unsafe { std::mem::transmute(base + MAP_FIND_INSERT) };
@@ -1605,9 +1387,6 @@ unsafe fn bind_actions(
         let Some(slot) = slot_for_hash(hash) else {
             continue;
         };
-        if !aircraft_weapons && slot == SLOT_AIRCRAFT_FIRE {
-            continue;
-        }
         let cur_set = unsafe { ((m + 0x10) as *const u64).read_unaligned() };
         if !ptr_ok(cur_set) {
             continue;
@@ -1688,7 +1467,7 @@ unsafe fn bind_actions(
                     ((m + 0x10) as *mut u64).write_volatile(new_set as u64);
                 }
                 if active {
-                    unsafe { mirror_active_listing(find_insert, append, base, m, entries.iter().map(|e| e.0), bsrc) };
+                    unsafe { mirror_active_listing(find_insert, append, base, m, &entries, bsrc) };
                 }
                 SLOT_USES_BUTTON[slot].store(true, Ordering::Release);
                 st.patched.insert(m, new_set as u64);
@@ -1742,7 +1521,7 @@ unsafe fn bind_actions(
                     ((m + 0x10) as *mut u64).write_volatile(new_set as u64);
                 }
                 if active {
-                    unsafe { mirror_active_listing(find_insert, append, base, m, entries.iter().map(|e| e.0), csrc) };
+                    unsafe { mirror_active_listing(find_insert, append, base, m, &entries, csrc) };
                 }
                 SLOT_USES_COMBO[slot].store(true, Ordering::Release);
                 st.patched.insert(m, new_set as u64);
@@ -1939,7 +1718,7 @@ unsafe fn sync_created_mappings(base: usize, st: &EngineState) {
 // Per-frame source feeder (sends KBM events ONLY on state changes)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn our_window_in_front() -> bool {
+fn our_window_in_front() -> bool {
     // SAFETY: plain Win32 queries.
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -1955,8 +1734,7 @@ pub(crate) fn our_window_in_front() -> bool {
 fn vk_down(vk: u8) -> bool {
     match vk {
         0 => false,
-        _ if crate::modules::gameinput::shortcut(vk) => false,
-        _ if mnk::closing_key(vk, mnk::CLOSING_INPUTS.load(Ordering::Acquire)) => false,
+        0x79 | 0x1b if mnk::closing_key(vk, mnk::CLOSING_INPUTS.load(Ordering::Acquire)) => false,
         _ if mnk::is_mouse_button(vk) => mnk::mouse_button_held(vk, 0),
         // Generic Shift / Ctrl / Alt match either left or right side.
         0x10 => unsafe { GetAsyncKeyState(0xA0) < 0 || GetAsyncKeyState(0xA1) < 0 },
@@ -1966,9 +1744,7 @@ fn vk_down(vk: u8) -> bool {
     }
 }
 
-unsafe fn feed_slots(
-    base: usize, cfg: mnk::NativeActionSettings, in_world: bool, seat: Seat, vehicle_seated: bool,
-) {
+unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool, vehicle_seated: bool) {
     let in_world = in_world
         && cfg.enabled
         && our_window_in_front()
@@ -2000,27 +1776,22 @@ unsafe fn feed_slots(
         } else {
             vk_down(cfg.vehicle_aim)
         };
-    let aircraft_pad = if cfg.aircraft_bumper_yaw && in_world && seat == Seat::AircraftPilot
-        && !radial && !cinematic && right_stick_context(|| seat) != StickContext::Minigame
-    {
-        crate::modules::gameinput::aircraft_pad_input()
-    } else {
-        Default::default()
-    };
-    let yaw_enabled = in_world && aircraft_yaw_bound();
+    // 12-19 (owner: "when I select something and try to use LMB or RMB it
+    // doesnt cycle it, W and S cycle it instead"): on the weapon wheel the title
+    // shows RMB / LMB beside the selected slot for the item before / after in
+    // it; the clicks reach it only as the triggers there, which do not cycle.
+    // They now press the same native HUD actions as the wheel's notches.
+    let radial_click = |vk: u8| radial && !unlocked && vk_down(vk);
     let desired: [bool; SLOT_COUNT] = [
         wheel_dir == Some(WheelDir::Down) && !radial, // SLOT_WHEEL_NEXT_FOOT
         wheel_dir == Some(WheelDir::Up) && !radial,   // SLOT_WHEEL_PREV_FOOT
-        wheel_dir == Some(WheelDir::Down) && radial,  // SLOT_WHEEL_NEXT_HUD
-        wheel_dir == Some(WheelDir::Up) && radial,    // SLOT_WHEEL_PREV_HUD
+        (wheel_dir == Some(WheelDir::Down) && radial) || radial_click(0x01), // SLOT_WHEEL_NEXT_HUD (LMB)
+        (wheel_dir == Some(WheelDir::Up) && radial) || radial_click(0x02),   // SLOT_WHEEL_PREV_HUD (RMB)
         in_world && vk_down(cfg.headlights),          // SLOT_HEADLIGHTS
         in_world && vk_down(cfg.quick_throw),         // SLOT_QUICK_THROW
         in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
         in_world && vk_down(cfg.dive),                // SLOT_DIVE
         vehicle_aim,                                 // SLOT_VEHICLE_AIM
-        yaw_enabled && (aircraft_pad.yaw_left || vk_down(cfg.aircraft_yaw_left)), // SLOT_AIRCRAFT_YAW_LEFT
-        yaw_enabled && (aircraft_pad.yaw_right || vk_down(cfg.aircraft_yaw_right)), // SLOT_AIRCRAFT_YAW_RIGHT
-        aircraft_pad.fire && aircraft_fire_ready(), // SLOT_AIRCRAFT_FIRE
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
@@ -2133,16 +1904,7 @@ mod tests {
         }
         let scan = |controls: &[[u8; CONTROL_SIZE]; 4], mappings: &[[u64; 9]; 4]| {
             let candidates = mappings.each_ref().map(|mapping| mapping.as_ptr() as u64);
-            unsafe {
-                read_layout(
-                    base,
-                    controls.len(),
-                    controls.as_ptr() as u64,
-                    &st,
-                    &candidates,
-                    PadLayout::default(),
-                )
-            }
+            unsafe { read_layout(base, controls.len(), controls.as_ptr() as u64, &st, &candidates) }
         };
         let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
         assert_eq!(scan(&controls, &mappings), standard, "active chord");
@@ -2206,172 +1968,6 @@ mod tests {
         }
     }
 
-    fn standard_routes() -> PadLayout {
-        PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)])
-    }
-
-    #[test]
-    fn prompt_contexts_keep_the_standard_layout_instead_of_classic() {
-        let foot = Some(Seat::None);
-        let standard = standard_routes();
-        // Every foot action unreadable (interaction prompt up): keep Standard.
-        assert_eq!(
-            LayoutMasks::default().resolve_from(foot, standard),
-            standard
-        );
-        // Only some actions readable, all still on their Standard buttons.
-        for (from, to) in [(7, 6), (10, 5), (6, 10), (5, 7)] {
-            let mut masks = LayoutMasks::default();
-            masks.include(
-                LayoutTarget {
-                    source: from,
-                    specific: false,
-                },
-                1 << to,
-            );
-            assert_eq!(
-                masks.resolve_from(foot, standard),
-                standard,
-                "only {from} readable"
-            );
-        }
-        // Sprint readable on several buttons, none its own (#1304 log 03:58:29).
-        let mut ambiguous = LayoutMasks::default();
-        ambiguous.include(
-            LayoutTarget {
-                source: 6,
-                specific: false,
-            },
-            (1 << 4) | (1 << 10),
-        );
-        assert_eq!(ambiguous.resolve_from(foot, standard), standard);
-        // A half-updated scan sending jump back to X while sprint is unreadable
-        // would leave A unused and X doubled: keep Standard.
-        let mut half = LayoutMasks::default();
-        half.include(
-            LayoutTarget {
-                source: 7,
-                specific: false,
-            },
-            1 << 7,
-        );
-        half.include(
-            LayoutTarget {
-                source: 10,
-                specific: false,
-            },
-            1 << 5,
-        );
-        assert_eq!(half.resolve_from(foot, standard), standard);
-    }
-
-    #[test]
-    fn a_clear_classic_scan_still_switches_at_once() {
-        let foot = Some(Seat::None);
-        let mut classic = LayoutMasks::default();
-        for &(_, source) in FOOT {
-            classic.common[source as usize] = 1 << source;
-        }
-        assert_eq!(
-            classic.resolve_from(foot, standard_routes()),
-            PadLayout::default()
-        );
-        // And back: a clear Standard scan replaces a kept Classic layout.
-        let mut standard = LayoutMasks::default();
-        for (from, to) in [(6, 10), (10, 5), (7, 6), (5, 7)] {
-            standard.include(
-                LayoutTarget {
-                    source: from,
-                    specific: false,
-                },
-                1 << to,
-            );
-        }
-        assert_eq!(
-            standard.resolve_from(foot, PadLayout::default()),
-            standard_routes()
-        );
-        // Vehicles keep the plain scan.
-        let car = Some(Seat::Driver);
-        assert_eq!(
-            LayoutMasks::default().resolve_from(car, standard_routes()),
-            PadLayout::default()
-        );
-    }
-
-    #[test]
-    fn only_foot_driver_and_boat_have_remembered_layout_slots() {
-        // Slot 0 feeds the foot scan's `prev`, so no other seat may share it:
-        // a passenger or pilot layout must never carry into the foot scan.
-        assert_eq!(layout_slot(Seat::None), Some(0));
-        assert_eq!(layout_slot(Seat::Driver), Some(1));
-        assert_eq!(layout_slot(Seat::BoatDriver), Some(2));
-        assert_eq!(layout_slot(Seat::AircraftPilot), None);
-        assert_eq!(layout_slot(Seat::DronePilot), None);
-        assert_eq!(layout_slot(Seat::Passenger), None);
-    }
-
-    #[test]
-    fn foot_memory_survives_gaps_and_seat_changes_but_not_a_new_table_or_world() {
-        let first = [[0u8; CONTROL_SIZE]; 5];
-        let second = [[0u8; CONTROL_SIZE]; 4];
-        let table = Some((4, first.as_ptr() as u64));
-        let foot = Some(Seat::None);
-        let mut classic = LayoutMasks::default();
-        for &(_, source) in FOOT {
-            classic.common[source as usize] = 1 << source;
-        }
-        let standard = standard_without_reload();
-        let unreadable = LayoutMasks::default();
-        for replacement in [Some((4, second.as_ptr() as u64)), Some((5, first.as_ptr() as u64))] {
-            let mut st = EngineState::default();
-            let mut poll = |world, header, seat, masks: &LayoutMasks| {
-                st.observe_layout_table(world, header);
-                // SAFETY: both arrays live through the loop and cover the supplied counts.
-                unsafe { update_control_indices(header, &mut st, seat) };
-                let prev = st.logged_layouts[0].unwrap_or_default();
-                if header.is_some() && seat == foot {
-                    st.logged_layouts[0] = Some(masks.resolve_from(foot, prev));
-                }
-                st.logged_layouts[0].unwrap_or_default()
-            };
-            let check = |layout, expected| {
-                assert_eq!(layout, expected);
-                mnk::tests::assert_foot_keys_and_caps(layout);
-            };
-            check(poll(true, table, foot, &standard), standard_routes());
-            check(poll(true, None, foot, &unreadable), standard_routes());
-            check(poll(true, table, foot, &unreadable), standard_routes());
-            poll(true, table, Some(Seat::Driver), &unreadable);
-            check(poll(true, table, foot, &unreadable), standard_routes());
-            poll(true, None, foot, &unreadable);
-            check(poll(true, replacement, foot, &unreadable), PadLayout::default());
-            check(poll(true, replacement, foot, &standard), standard_routes());
-            check(poll(true, replacement, foot, &classic), PadLayout::default());
-            poll(true, replacement, foot, &standard);
-            poll(false, replacement, None, &unreadable);
-            check(poll(true, replacement, foot, &unreadable), PadLayout::default());
-        }
-    }
-
-    #[test]
-    fn kept_standard_layout_labels_prompts_with_distinct_keys() {
-        let kept = LayoutMasks::default().resolve_from(Some(Seat::None), standard_routes());
-        let caps = larp_game::prompts::KeyCapLayout::foot(|from| kept.source(from));
-        assert_eq!(caps.foot_label(6), Some(7), "A shows the jump key (Space)");
-        assert_eq!(caps.foot_label(7), Some(5), "X shows the reload key (R)");
-        assert_eq!(
-            caps.foot_label(5),
-            Some(10),
-            "B shows the crouch key (Ctrl)"
-        );
-        assert_eq!(
-            caps.foot_label(10),
-            Some(6),
-            "LS shows the sprint key (Shift)"
-        );
-    }
-
     #[test]
     fn vehicle_layout_prefers_its_own_controls_and_never_leaks_into_foot_input() {
         let car = Some(Seat::Driver);
@@ -2394,76 +1990,6 @@ mod tests {
         assert_eq!(PadLayout::for_seat(packed, Seat::BoatDriver), PadLayout::default());
         masks.include(specific, 1 << 8);
         assert_eq!(masks.resolve(car).source(12), 12, "ambiguous assignments stay literal");
-    }
-
-    #[test]
-    fn aircraft_fire_has_a_dedicated_slot() {
-        for (name, hash) in [
-            ("INPUT_VEH_FLY_ATTACK", 0x1d71_d7aa),
-            ("INPUT_VEH_PLANE_ATTACK", 0xe61e_db7c),
-        ] {
-            assert_eq!(joaat(name), hash);
-            assert_eq!(slot_for_hash(hash), Some(SLOT_AIRCRAFT_FIRE));
-        }
-        assert_ne!(button_src(SLOT_AIRCRAFT_YAW_LEFT), button_src(SLOT_AIRCRAFT_FIRE));
-        assert_eq!(slot_for_hash(joaat("INPUT_VEH_SELECT_NEXT_WEAPON")), None);
-        assert_eq!(slot_for_hash(joaat("INPUT_VEH_FLY_SELECT_NEXT_WEAPON")), None);
-        assert_eq!(slot_for_hash(joaat("INPUT_CELLPHONE_CANCEL")), None);
-    }
-
-    #[test]
-    fn aircraft_yaw_requires_both_dispatch_routes() {
-        for missing in [SLOT_AIRCRAFT_YAW_LEFT, SLOT_AIRCRAFT_YAW_RIGHT] {
-            assert!(!aircraft_yaw_ready(|slot| slot != missing));
-        }
-        assert!(aircraft_yaw_ready(|slot| matches!(slot, SLOT_AIRCRAFT_YAW_LEFT | SLOT_AIRCRAFT_YAW_RIGHT)));
-    }
-
-    #[test]
-    fn aircraft_actions_require_current_enabled_mapping() {
-        let mut mapping = [0u64; 9];
-        let address = mapping.as_mut_ptr() as u64;
-        let list = [address];
-        let mut control = [0u64; CONTROL_SIZE / 8];
-        let cptr = control.as_mut_ptr() as u64;
-        let mut st = EngineState::default();
-        st.aircraft_ctls.push((SLOT_AIRCRAFT_FIRE, 0));
-        st.patched.insert(address, 0x1234);
-        // SAFETY: both synthetic arrays cover the fields inspected by the
-        // scanner. The source set is compared by address, never dereferenced.
-        unsafe {
-            ((cptr + 4) as *mut u32).write_unaligned(1);
-            ((cptr + 8) as *mut u64).write_unaligned(list.as_ptr() as u64);
-            ((address + 0x10) as *mut u64).write_unaligned(0x1234);
-            ((address + 0x41) as *mut u8).write(1);
-            assert!(!active_aircraft_mapping(cptr, 1, &st, SLOT_AIRCRAFT_FIRE, |_, _| true));
-            ((cptr + CONTROL_FLAGS_OFFSET) as *mut u8).write(CONTROL_ENABLED_BIT);
-            assert!(!active_aircraft_mapping(cptr, 1, &st, SLOT_AIRCRAFT_FIRE, |_, _| false));
-            assert!(active_aircraft_mapping(cptr, 1, &st, SLOT_AIRCRAFT_FIRE, |mapping, set| (mapping, set) == (address, 0x1234)));
-            assert!(!active_aircraft_mapping(cptr, 1, &st, SLOT_AIRCRAFT_YAW_LEFT, |_, _| true));
-            ((address + 0x41) as *mut u8).write(0);
-            assert!(!active_aircraft_mapping(cptr, 1, &st, SLOT_AIRCRAFT_FIRE, |_, _| true));
-            ((address + 0x41) as *mut u8).write(1);
-            ((address + 0x10) as *mut u64).write_unaligned(0x5678);
-            assert!(!active_aircraft_mapping(cptr, 1, &st, SLOT_AIRCRAFT_FIRE, |_, _| true));
-        }
-    }
-
-    #[test]
-    fn aircraft_yaw_sources_are_separate_from_phone_actions() {
-        for (name, slot, expected) in [
-            ("INPUT_VEH_FLY_YAW_LEFT", SLOT_AIRCRAFT_YAW_LEFT, 0x3158_9ad1),
-            ("INPUT_VEH_FLY_YAW_RIGHT", SLOT_AIRCRAFT_YAW_RIGHT, 0xbd14_3fc6),
-            ("INPUT_VEH_PLANE_YAW_LEFT", SLOT_AIRCRAFT_YAW_LEFT, 0xa8d4_23c5),
-            ("INPUT_VEH_PLANE_YAW_RIGHT", SLOT_AIRCRAFT_YAW_RIGHT, 0x7490_6321),
-        ] {
-            assert_eq!(joaat(name), expected);
-            assert_eq!(slot_for_hash(expected), Some(slot));
-            assert_eq!(label_for_hash(expected), name);
-        }
-        assert_eq!(slot_for_hash(joaat("INPUT_CELLPHONE_CANCEL")), None);
-        assert_ne!(button_src(SLOT_AIRCRAFT_YAW_LEFT), button_src(SLOT_AIRCRAFT_YAW_RIGHT));
-        assert!(button_src(SLOT_COUNT - 1) < 0x1040, "custom sources must not overlap cursor buttons");
     }
 
     #[test]
@@ -2533,31 +2059,6 @@ mod tests {
         p.scroll(120);
         assert_eq!(p.poll(1400), Some(WheelDir::Up));
         assert_eq!(p.poll(1600), None);
-    }
-
-    #[test]
-    fn a_long_frame_keeps_two_wheel_notches_apart() {
-        let mut p = WheelPulse::default();
-        p.scroll(-240);
-        assert_eq!(p.poll(1000), Some(WheelDir::Down));
-        // One frame outlasts both the press and its gap.
-        assert_eq!(p.poll(1160), None);
-        assert_eq!(p.poll(1161), Some(WheelDir::Down));
-        assert_eq!(p.poll(1261), None);
-    }
-
-    #[test]
-    fn a_repeated_long_frame_poll_still_shows_release_before_the_next_notch() {
-        let mut p = WheelPulse::default();
-        p.scroll(-240);
-        assert_eq!(p.poll(1000), Some(WheelDir::Down));
-        // Two reads at the same late stamp both see the release.
-        assert_eq!(p.poll(1160), None);
-        assert_eq!(p.poll(1160), None);
-        // One millisecond on, exactly one queued notch appears.
-        assert_eq!(p.poll(1161), Some(WheelDir::Down));
-        assert_eq!(p.poll(1261), None);
-        assert_eq!(p.poll(1500), None);
     }
 
     #[test]
@@ -2694,9 +2195,7 @@ mod tests {
         // Only the two headers and the gap between them need backing storage.
         const MAP: usize = SOURCES_CAP - CONTROLS_COUNT;
         let scan = |count: u32, lt_enabled: bool, rt_active: bool, keys: [u32; 2]| {
-            let mut image = crate::title_image::TitleImage::new(CONTROLS_COUNT..SOURCES_CAP + 16);
-            let base = image.base() as u64;
-            let headers = image.bytes_mut();
+            let mut headers = [0u8; MAP + 16];
             let mut controls = Aligned([[0u8; CONTROL_SIZE]; 2]);
             let mut mappings = Aligned([[0u8; 0x60]; 2]);
             let mut entries = [0u64; 2];
@@ -2722,6 +2221,7 @@ mod tests {
             headers[4..12].copy_from_slice(&(controls.0.as_ptr() as u64).to_le_bytes());
             headers[MAP..MAP + 4].copy_from_slice(&1u32.to_le_bytes());
             headers[MAP + 8..MAP + 16].copy_from_slice(&(group.0.as_ptr() as u64).to_le_bytes());
+            let base = headers.as_ptr() as u64 - CONTROLS_COUNT as u64;
             // SAFETY: both header RVAs point into headers and all referenced arrays stay live.
             let result = unsafe { scan_minigame_active(base, &[], &[]) };
             assert_eq!(result.stick, (StickContext::Idle, None));
@@ -2736,44 +2236,35 @@ mod tests {
         assert!(!scan(0, true, true, triggers)); // no control table
     }
 
-    // Each entry is (source, control hash, enabled, mapping active).
-    fn scan_trigger_sources<const N: usize>(sources: [(u32, u32, bool, bool); N], sticks: &[u16]) -> MinigameScan {
-        #[repr(align(8))]
-        struct Aligned<T>(T);
-        assert!(N <= 16);
-        let mut controls = Aligned([[0u8; CONTROL_SIZE]; N]);
-        let mut mappings = Aligned([[0u8; 0x60]; N]);
-        let mut entries = [0u64; N];
-        let mut group = Aligned([0xffu8; 0x790]);
-        for (i, (key, hash, enabled, active)) in sources.into_iter().enumerate() {
-            if enabled {
-                controls.0[i][CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
-            }
-            controls.0[i][0x128..0x12c].copy_from_slice(&hash.to_le_bytes());
-            mappings.0[i][0x18..0x1a].copy_from_slice(&(i as u16).to_le_bytes());
-            mappings.0[i][0x41] = u8::from(active);
-            entries[i] = mappings.0[i].as_ptr() as u64;
-            group.0[i] = 1;
-            let rec = 0x10 + i * 0x78;
-            group.0[rec..rec + 4].copy_from_slice(&key.to_le_bytes());
-            group.0[rec + 0x0c..rec + 0x10].copy_from_slice(&1u32.to_le_bytes());
-            let list = std::ptr::addr_of!(entries[i]) as u64;
-            group.0[rec + 0x10..rec + 0x18].copy_from_slice(&list.to_le_bytes());
-        }
-        // SAFETY: the group, lists, mappings and controls above stay live during the scan.
-        unsafe { scan_minigame_active_in_map(1, group.0.as_ptr() as u64, N, controls.0.as_ptr() as u64, sticks, &[]) }
-    }
-
     #[test]
     fn trigger_minigame_requires_both_enabled_matching_sources() {
         assert_eq!(HASH_SCRIPT_LT, 0x2b31_4a1e);
         assert_eq!(HASH_SCRIPT_RT, 0x26e9_cd17);
-        let scan = |lt_enabled, rt_active, rt_hash| {
-            scan_trigger_sources([
-                (RIGHT_X, 0, true, true),
-                (LEFT_TRIGGER, HASH_SCRIPT_LT, lt_enabled, true),
-                (RIGHT_TRIGGER, rt_hash, true, rt_active),
-            ], &[0])
+        #[repr(align(8))]
+        struct Aligned<T>(T);
+        let scan = |lt_enabled: bool, rt_active: bool, rt_hash: u32| {
+            let mut controls = [[0u8; CONTROL_SIZE]; 3];
+            let mut mappings = Aligned([[0u8; 0x60]; 3]);
+            let mut entries = [0u64; 3];
+            let mut group = Aligned([0xffu8; 0x790]);
+            let sources = [(RIGHT_X, 0u32), (LEFT_TRIGGER, HASH_SCRIPT_LT), (RIGHT_TRIGGER, rt_hash)];
+            for (i, (key, hash)) in sources.into_iter().enumerate() {
+                if i != 1 || lt_enabled {
+                    controls[i][CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
+                }
+                controls[i][0x128..0x12c].copy_from_slice(&hash.to_le_bytes());
+                mappings.0[i][0x18..0x1a].copy_from_slice(&(i as u16).to_le_bytes());
+                mappings.0[i][0x41] = u8::from(i != 2 || rt_active);
+                entries[i] = mappings.0[i].as_ptr() as u64;
+                group.0[i] = 1;
+                let rec = 0x10 + i * 0x78;
+                group.0[rec..rec + 4].copy_from_slice(&key.to_le_bytes());
+                group.0[rec + 0x0c..rec + 0x10].copy_from_slice(&1u32.to_le_bytes());
+                let list = std::ptr::addr_of!(entries[i]) as u64;
+                group.0[rec + 0x10..rec + 0x18].copy_from_slice(&list.to_le_bytes());
+            }
+            // SAFETY: the group, lists, mappings and controls above stay live during the scan.
+            unsafe { scan_minigame_active_in_map(1, group.0.as_ptr() as u64, 3, controls.as_ptr() as u64, &[0], &[]) }
         };
         let both = scan(true, true, HASH_SCRIPT_RT);
         assert_eq!(both.stick, (StickContext::Minigame, Some(0)));
@@ -2781,60 +2272,6 @@ mod tests {
         assert!(!scan(false, true, HASH_SCRIPT_RT).trigger_pair);
         assert!(!scan(true, false, HASH_SCRIPT_RT).trigger_pair);
         assert!(!scan(true, true, HASH_SCRIPT_LT).trigger_pair);
-    }
-
-    #[test]
-    fn workouts_stay_digital_until_an_enabled_active_drill_marker_follows_the_pair() {
-        use TriggerContext::*;
-        let lt = (LEFT_TRIGGER, HASH_SCRIPT_LT, true, true);
-        let rt = (RIGHT_TRIGGER, HASH_SCRIPT_RT, true, true);
-        let gym = scan_trigger_sources([lt, rt], &[]);
-        assert_eq!(gym.triggers(true, false, Idle), Digital);
-        for hash in [0x296A_FCEA, 0xB291_5FE0, 0x597C_337F] {
-            for source in [LEFT_TRIGGER, RIGHT_TRIGGER, LEFT_X, LEFT_Y] {
-                let scan = |enabled, active| scan_trigger_sources([lt, rt, (source, hash, enabled, active)], &[]);
-                assert_eq!(scan(false, true).triggers(true, false, Digital), Digital);
-                assert_eq!(scan(true, false).triggers(true, false, Digital), Digital);
-                let drill = scan(true, true);
-                assert_eq!(drill.triggers(true, false, Digital), Drill);
-                assert_eq!(drill.stick, (StickContext::Idle, None));
-            }
-            let unrelated = scan_trigger_sources([lt, rt, (RIGHT_X, hash, true, true)], &[2]);
-            assert_eq!(unrelated.triggers(true, false, Idle), Digital);
-            assert_eq!(unrelated.stick, (StickContext::Minigame, Some(2)));
-        }
-    }
-
-    #[test]
-    fn drill_confirmation_lasts_only_for_an_uninterrupted_on_foot_pair() {
-        use TriggerContext::*;
-        let lt = (LEFT_TRIGGER, HASH_SCRIPT_LT, true, true);
-        let rt = (RIGHT_TRIGGER, HASH_SCRIPT_RT, true, true);
-        let marker = (LEFT_Y, DEFAULT_DRILL_SIGNATURE[0], true, true);
-        let paired = scan_trigger_sources([lt, rt], &[]);
-        let drill = scan_trigger_sources([marker, lt, rt], &[]);
-        let confirmed = drill.triggers(true, false, Idle);
-        assert_eq!(confirmed, Drill);
-        assert_eq!(paired.triggers(true, false, confirmed), Drill);
-
-        // Transient F10 or pause overlay preserves drill confirmation even when
-        // the drill marker is absent while paused and on resume.
-        let paused_empty = scan_trigger_sources([], &[]).triggers(true, true, confirmed);
-        assert_eq!(paused_empty, Drill);
-        assert_eq!(paired.triggers(true, false, paused_empty), Drill);
-        // Leaving the world (or entering a seat) while paused still clears it,
-        // as does resuming after the trigger pair has ended.
-        assert_eq!(paired.triggers(false, true, confirmed), Idle);
-        assert_eq!(scan_trigger_sources([marker, lt], &[]).triggers(true, false, paused_empty), Idle);
-
-        for reset in [
-            scan_trigger_sources([marker, lt], &[]).triggers(true, false, confirmed),
-            scan_trigger_sources([marker, rt], &[]).triggers(true, false, confirmed),
-            drill.triggers(false, false, confirmed),
-        ] {
-            assert_eq!(reset, Idle);
-            assert_eq!(paired.triggers(true, false, reset), Digital);
-        }
     }
 
     #[test]

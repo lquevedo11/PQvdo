@@ -18,13 +18,20 @@
     // Keep paired lanes for their 64-lane ballots without block-wide rendezvous.
     // Preserve the guarded stripped fallback if pairing is ever refused. The six
     // previously changed by #432 deliberately retain their separate policy.
-    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
-    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
-    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    // 12-19 (native port): CS_ShadowRenderTiledCascadesAlpha, MiscAlpha, MiscHairAlpha, Misc
+    // and MiscHair taken out of this list. Their plain form (the translator's first, no skips
+    // left out: one console lane to a thread, 256 threads, the two host waves exchanging
+    // through group memory) carries a third of the live values (CascadesAlpha 382 -> 124 at
+    // the peak; 245 registers measured paired on an RTX 5070), passes the formal check and the
+    // deep exam with nothing different and keeps its binding fingerprint (the native pack
+    // carries that form from native-9k). The PPPC/CBPPPC ones reach no write in aimed worlds
+    // and change their fingerprint in that form: they stay paired.
+    // Misc and MiscHair went back to pairs the same day: Misc measured 0.055 -> 0.132 ms a
+    // frame in the city in the plain form (its 64-lane ballots each cost a group barrier).
     (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
     (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
     (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
-    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
     (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
     (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC

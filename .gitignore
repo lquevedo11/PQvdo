@@ -6,6 +6,7 @@ node_modules/
 /apps/launcher/dist/
 /launcher/src-tauri/target/
 /launcher/dist/
+/launcher/stub/target/
 
 *.log
 *.part
@@ -40,15 +41,6 @@ node_modules/
 *.vkt.*.partial
 /replay-output/
 
-# Private instructions, outcomes and generated cache data.
-!/AGENTS.md
-/AGENTS.local.md
-/CLAUDE.local.md
-/.agents/local/
-/evals/runs/
-/pipelines/
-/shaders-cache/
-/warm-manifest-v1.bin
-/warm-manifest-v2-*.bin
-/blobs/
-/blobs-*/
+# Made or put here by the player
+/bin/
+/game-dir.txt

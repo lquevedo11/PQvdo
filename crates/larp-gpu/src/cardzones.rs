@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -102,47 +102,52 @@ use windows::core::Interface;
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
+/// How many kinds a report names: `LARP_CARD_LIST=<n>`, or as many as `usual`.
+fn listed(usual: usize) -> usize {
+    static MOST: OnceLock<Option<usize>> = OnceLock::new();
+    MOST.get_or_init(|| std::env::var("LARP_CARD_LIST").ok().and_then(|v| v.trim().parse().ok())).unwrap_or(usual)
+}
+
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
 #[inline(always)]
 pub(crate) fn times() -> bool {
-    static CARDZONES_STATE: AtomicU8 = AtomicU8::new(0);
     static ON: OnceLock<bool> = OnceLock::new();
-    match CARDZONES_STATE.load(Ordering::Relaxed) {
-        0 => times_init(&CARDZONES_STATE, &ON),
-        state => state == 2,
+    if let Some(&on) = ON.get() {
+        return on;
     }
+    times_init(&ON)
 }
 
 #[cold]
 #[inline(never)]
-fn times_init(state: &AtomicU8, on: &OnceLock<bool>) -> bool {
-    *on.get_or_init(|| {
-        let enabled = std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0");
-        // No dependent data: this byte is the entire answer.
-        if crate::pipeline::hot_flags_cache() {
-            state.store(1 + u8::from(enabled), Ordering::Relaxed);
-        }
-        enabled
-    })
+fn times_init(on: &OnceLock<bool>) -> bool {
+    *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || pass_events().is_some()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() || pass_by_pipeline()
+}
+
+/// `LARP_PASS_EVENTS` naming the word `pipelines`: draws marked (and their ranges named) by pipeline, as with the
+/// sums, and not by their targets. For a trace that is to tell one pipeline's shaders from another's within a pass.
+fn pass_by_pipeline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pass_events().is_some_and(|words| words.iter().any(|w| w == "pipelines")))
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
-fn limit(timed: bool) -> usize {
-    if timed { 4095 } else { 255 }
+fn limit() -> usize {
+    if times() { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -207,6 +212,8 @@ struct Marks {
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// A range of [`pass_event`]'s is open on the list.
+    event_open: bool,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -233,7 +240,7 @@ impl OnList {
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        (m.on, m.closed, m.probed, m.event_open) = (false, 0, false, false);
     }
 }
 
@@ -278,15 +285,14 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    let timed = times();
-    if !larp_tracy::ON && !timed {
+    if !on() {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
         list.flush_pending_barriers();
-        marked(&list.list, &list.zones, key, scope, name(), timed);
+        marked(&list.list, &list.zones, key, scope, name());
     }
 }
 
@@ -303,22 +309,23 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
-    timed: bool,
 ) {
-    let limit = limit(timed);
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
+    if let Some(words) = pass_events() {
+        pass_event(list, &mut m, words, &name);
+    }
     if m.marks.is_empty() {
-        m.on = timed || larp_tracy::connected();
+        m.on = times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit as u32 + 2);
+            m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
         }
     }
     if !m.on {
         return;
     }
-    if m.marks.len() == limit {
+    if m.marks.len() == limit() {
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -328,6 +335,120 @@ fn marked(
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
     m.marks.push(Mark { scope, name });
+}
+
+/// `LARP_PASS_EVENTS`: each mark also ends the list's open range of ours and opens one named as the mark (the
+/// kind's name, as the report names it; a list's close ends its last), so a profiler shows the frame by these
+/// kinds: Nsight Graphics' GPU Trace exports its counters per range. `1`: every kind; else words parted by `;` or
+/// `,` (our test scripts part their switches by commas), and only kinds whose name holds one get a range (the
+/// trace's per-range export takes some 400 KB a range).
+/// Best without the sums (`LARP_CARD_TIMES` unset): no timestamps of ours in the trace, and draws go by their
+/// targets (one range a pass), not by pipeline. For traces; a measured run leaves it off.
+/// (Hustler, 12-12: the first good trace had the cores half-empty and ~1,100 waits for idle a frame; this says where.)
+fn pass_events() -> Option<&'static [String]> {
+    static ON: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    ON.get_or_init(|| {
+        let value = std::env::var("LARP_PASS_EVENTS").ok()?;
+        match value.trim() {
+            "" | "0" => None,
+            "1" => Some(Vec::new()),
+            words => Some(words.split([';', ',']).map(str::trim).filter(|w| !w.is_empty()).map(str::to_owned).collect()),
+        }
+    })
+    .as_deref()
+}
+
+/// `LARP_PASS_EVENTS` with the word `barriers` (12-13): instead of a range a pass, one title barrier call, title full
+/// wait or wait of the layer's in [`BARRIER_EVENT_EVERY`] opens a range named by its class (`crate::barriers`'
+/// `barrier_class`: the union of its SyncBefore and SyncAfter, a layout change, the work recorded before it, that
+/// last with `LARP_BARRIER_CENSUS=1`), and the next barrier or wait, or the list's close, ends it. So the trace's
+/// waits for idle go by the barrier that leads them, with the work behind it up to the next barrier (a driver may
+/// drain at the next draw rather than at the barrier). Every barrier ends the open range; the ranges taken stand for
+/// the rest, a [`BARRIER_EVENT_EVERY`]th of each class (the trace's export takes ~30 KB a range).
+fn pass_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pass_events().is_some_and(|w| w.iter().any(|w| w == "barriers")))
+}
+
+/// One barrier in so many gets a range ([`pass_barriers`]).
+const BARRIER_EVENT_EVERY: u64 = 8;
+
+/// A barrier or wait about to be recorded on `list` ([`pass_barriers`]): the open range ended, one named `name`
+/// opened for one in [`BARRIER_EVENT_EVERY`].
+pub(crate) fn barrier_event(list: &HostList, name: impl FnOnce() -> String) {
+    if !pass_barriers() {
+        return;
+    }
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let take = SEEN.fetch_add(1, Ordering::Relaxed) % BARRIER_EVENT_EVERY == 0;
+    let mut m = list.zones.marks();
+    if m.event_open {
+        // SAFETY: an open list with a range of ours open.
+        unsafe { list.list.EndEvent() };
+        m.event_open = false;
+    }
+    if take {
+        let text: Vec<u16> = name().encode_utf16().chain([0]).collect();
+        // SAFETY: an open list; the runtime copies the text (UTF-16, D3D12's event metadata 0).
+        unsafe { list.list.BeginEvent(0, Some(text.as_ptr().cast()), 2 * text.len() as u32) };
+        m.event_open = true;
+    }
+}
+
+/// [`pass_barriers`]' range at a host list's start (`crate::host::HostList::open`, the list just reset): one list in
+/// [`BARRIER_EVENT_EVERY`] opens a range named "list start", which the list's first barrier or wait, or its close,
+/// ends. So the trace shows the waits for idle between a list's start (with the boundary before it) and its first
+/// barrier (12-13: the title sends ~1,170 lists a frame, and only ~500 of the ~1,080 waits for idle a frame fall in the
+/// intervals behind barriers).
+pub(crate) fn list_start(list: &HostList) {
+    if !pass_barriers() {
+        return;
+    }
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if SEEN.fetch_add(1, Ordering::Relaxed) % BARRIER_EVENT_EVERY != 0 {
+        return;
+    }
+    let mut m = list.zones.marks();
+    if m.event_open {
+        // SAFETY: an open list with a range of ours open.
+        unsafe { list.list.EndEvent() };
+    }
+    let text: Vec<u16> = "list start".encode_utf16().chain([0]).collect();
+    // SAFETY: an open list (just reset); the runtime copies the text (UTF-16, D3D12's event metadata 0).
+    unsafe { list.list.BeginEvent(0, Some(text.as_ptr().cast()), 2 * text.len() as u32) };
+    m.event_open = true;
+}
+
+/// A host list closed with no GPU work (a submission skips it): the range [`list_start`] or a barrier opened on it, if
+/// any, ended, so its events stay paired.
+pub(crate) fn end_open_range(list: &HostList) {
+    if !pass_barriers() {
+        return;
+    }
+    let mut m = list.zones.marks();
+    if m.event_open {
+        // SAFETY: an open list with a range of ours open.
+        unsafe { list.list.EndEvent() };
+        m.event_open = false;
+    }
+}
+
+/// [`marked`]'s range ([`pass_events`], its `words`): the open one ended, one named `name` opened if it is taken.
+fn pass_event(list: &ID3D12GraphicsCommandList, m: &mut Marks, words: &[String], name: &str) {
+    if pass_barriers() {
+        // (the barriers' ranges, [`barrier_event`]: a pass's mark neither ends nor opens one)
+        return;
+    }
+    if m.event_open {
+        // SAFETY: an open list with a range of ours open.
+        unsafe { list.EndEvent() };
+    }
+    m.event_open = words.is_empty() || words.iter().any(|w| name.contains(w.as_str()));
+    if m.event_open {
+        let text: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: an open list; the runtime copies the text (UTF-16, D3D12's event metadata 0).
+        unsafe { list.BeginEvent(0, Some(text.as_ptr().cast()), 2 * text.len() as u32) };
+    }
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -342,6 +463,12 @@ pub(crate) fn close(list: &HostList) {
 /// [`close`] of `list`, whose marks are `zones`.
 fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let mut m = zones.marks();
+    if m.event_open {
+        // The list's last range ([`pass_event`]).
+        // SAFETY: an open list with a range of ours open.
+        unsafe { list.EndEvent() };
+        m.event_open = false;
+    }
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
         return;
@@ -417,8 +544,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    let timed = times();
-    if !timed && !(larp_tracy::ON && larp_tracy::connected()) {
+    if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -438,7 +564,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     (layer.list, layer.queue, layer.ahead, layer.prepended, layer.at) =
         (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name), timed);
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -470,31 +596,116 @@ pub(crate) const WAIT_COPY: u8 = 1;
 pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
+/// Above the `WAIT_` bits, with [`WAIT_OTHER`]: the reason the last such wait
+/// was asked for (a `WHY_` place of `crate::queues`, then for a send of the
+/// layer's its kind + 1). Each wait put on a queue is for a later fence value
+/// than the one before, so the last is the one the queue stands at longest.
+const WHY_SHIFT: u16 = 4;
+const SEND_SHIFT: u16 = 8;
 
 /// The waits (`WAIT_`) put on each host queue since a submission's first
 /// lists were last sent to it.
-static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+static WAITS: [AtomicU16; 2] = [const { AtomicU16::new(0) }; 2];
 
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
     if times() {
-        WAITS[queue].fetch_or(what, Ordering::Relaxed);
+        WAITS[queue].fetch_or(u16::from(what), Ordering::Relaxed);
     }
 }
 
-/// What a submission stood behind, for the report: the waits `behind`
-/// (`WAIT_` bits) put on its queue ahead of it.
-fn behind_name(behind: u8) -> &'static str {
-    match behind {
-        0 => "no wait put on the queue",
-        WAIT_COPY => "behind a wait for the copy queue",
-        WAIT_OTHER => "behind a wait for the other queue",
-        WAIT_FETCH => "behind a wait for the relay's fetch",
-        _ => "behind waits of several kinds",
+/// [`behind`] with [`WAIT_OTHER`], for `why` (a `WHY_` place of `crate::queues`).
+pub(crate) fn behind_other(queue: usize, why: usize) {
+    if times() {
+        let _ = WAITS[queue].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |was| {
+            Some(was & 0xf | u16::from(WAIT_OTHER) | (why as u16) << WHY_SHIFT)
+        });
     }
 }
 
+/// The wait [`behind_other`] just noted was for a send of the layer's of
+/// `kind` (a `SEND_` place of `crate::queues`).
+pub(crate) fn behind_send(queue: usize, kind: usize) {
+    if times() {
+        WAITS[queue].fetch_or((kind as u16 + 1) << SEND_SHIFT, Ordering::Relaxed);
+    }
+}
+
+/// The wait [`behind_other`] just noted was for what both submissions touch:
+/// `reason` (a `MEET_` place of `crate::host`).
+pub(crate) fn behind_shared(queue: usize, reason: u8) {
+    if times() {
+        WAITS[queue].fetch_or(u16::from(reason & 0xf) << SEND_SHIFT, Ordering::Relaxed);
+    }
+}
+
+/// How many places [`place`] has.
+const PLACES: usize = 32;
+
+/// The place in the sums of what a submission stood behind (the bits of
+/// [`WAITS`]): nothing, the copy queue, the relay's fetch, several kinds, then
+/// a wait for the other queue by its `WHY_`, and for one the layer could not
+/// tell the need of, by the `SEND_` that asked.
+fn place(behind: u16) -> usize {
+    let kinds = (behind & 0xf) as u8;
+    if kinds & WAIT_OTHER != 0 && kinds & WAIT_FETCH == 0 {
+        // (With a wait for the copy queue too: that one is short.)
+        let why = usize::from(behind >> WHY_SHIFT & 0xf);
+        return match usize::from(behind >> SEND_SHIFT) {
+            kind @ 1..=7 if why == crate::queues::WHY_UNTOLD => 9 + kind,
+            met @ 1..=15 if why == crate::queues::WHY_SHARED => 16 + met,
+            _ => 4 + why.min(5),
+        };
+    }
+    match kinds {
+        0 => 0,
+        WAIT_COPY => 1,
+        WAIT_FETCH => 2,
+        _ => 3,
+    }
+}
+
+/// The name of a [`place`], for the report.
+fn behind_name(place: usize) -> &'static str {
+    const NAMES: [&str; PLACES] = [
+        "no wait put on the queue",
+        "behind a wait for the copy queue",
+        "behind a wait for the relay's fetch",
+        "behind waits of several kinds",
+        "behind a wait for the other queue: the title's",
+        "behind a wait for the other queue: both touch something",
+        "behind a wait for the other queue: a send of ours",
+        "behind a wait for the other queue: untold, a copy layout",
+        "behind a wait for the other queue: a setup list",
+        "behind a wait for the other queue: a fetch",
+        "behind a wait for the other queue: untold, readback bytes",
+        "behind a wait for the other queue: untold, textures at events",
+        "behind a wait for the other queue: untold, mip handles",
+        "behind a wait for the other queue: untold, object textures",
+        "behind a wait for the other queue: untold, card copies",
+        "behind a wait for the other queue: untold, tiles",
+        "behind a wait for the other queue: untold, layer passes",
+        // What both touch (`crate::host` `MEET_`), then the same where the
+        // title's own waits stand behind a mark inside the flight.
+        "behind a wait for the other queue: both, a texture one writes",
+        "behind a wait for the other queue: both, a range one writes",
+        "behind a wait for the other queue: both, a copy layout",
+        "behind a wait for the other queue: both, the layer's card copies",
+        "behind a wait for the other queue: both, two compares",
+        "behind a wait for the other queue: both, ray tracing's structures",
+        "behind a wait for the other queue: both, a flight not known",
+        "behind a wait for the other queue: both, inside",
+        "behind a wait for the other queue: both, a texture one writes, the title waits inside",
+        "behind a wait for the other queue: both, a range one writes, the title waits inside",
+        "behind a wait for the other queue: both, a copy layout, the title waits inside",
+        "behind a wait for the other queue: both, the layer's card copies, the title waits inside",
+        "behind a wait for the other queue: both, two compares, the title waits inside",
+        "behind a wait for the other queue: both, ray tracing's structures, the title waits inside",
+        "behind a wait for the other queue: both, a flight not known, the title waits inside",
+    ];
+    NAMES[place]
+}
 /// How lists came to their queue: the submission they were sent as, by a
 /// number of its own (0: none taken); what the queue's clock read before
 /// the call that sent its first lists (0: not read); and the waits put on
@@ -503,7 +714,7 @@ fn behind_name(behind: u8) -> &'static str {
 pub(crate) struct Sending {
     submission: u64,
     clock: u64,
-    behind: u8,
+    behind: u16,
 }
 
 impl Sending {
@@ -793,14 +1004,14 @@ struct Gaps {
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
-    sent_behind: [Sum; 8],
+    sent_behind: [Sum; PLACES],
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
-    sent_late: [Sum; 8],
+    sent_late: [Sum; PLACES],
     /// By the same waits: how long a submission had been sent when the
     /// list ahead of it ended, of those sent before that.
-    sent_lead: [Sum; 8],
+    sent_lead: [Sum; PLACES],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
@@ -848,7 +1059,7 @@ fn between(queue: usize, late: u64) -> Gaps {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
                 gaps.sent.add(s.start - cut);
-                let behind = usize::from(s.sent.behind & 7);
+                let behind = place(s.sent.behind);
                 gaps.sent_behind[behind].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
@@ -936,7 +1147,7 @@ pub(crate) fn report() {
                     "{}{tag} {:.3} ms in {:.1} stretches, of them {:.3} ms in {:.1} before a submission sent under \
                      {SENT_LATE_MS} ms before the list ahead of it ended or after; {:.1} were sent before that, by {:.2} \
                      ms on average and {:.2} at most",
-                    behind_name(behind as u8),
+                    behind_name(behind),
                     ms(s.ticks) / frames,
                     s.stretches as f64 / frames,
                     ms(late.ticks) / frames,
@@ -946,7 +1157,7 @@ pub(crate) fn report() {
                     ms(lead.longest),
                 ));
             }
-            gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind as u8)));
+            gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind)));
         }
         gap(gaps.unknown, format!("{BETWEEN}: when a submission was sent not read{tag}"));
         // What the read-backs of all the lists took, by those measured.
@@ -963,10 +1174,10 @@ pub(crate) fn report() {
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(listed(40)).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    let draws: Vec<String> = last_stage.iter().take(listed(30)).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
@@ -981,6 +1192,10 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    // (`LARP_DRAW_TIMES`: what the next report has)
+    crate::draw::next_again();
+    // (`LARP_NATIVE_TURNS`: likewise)
+    crate::pipeline::host::next_turn();
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -997,35 +1212,32 @@ pub(crate) fn report() {
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
 
-/// Build a single permanent label per pipeline. Look up borrowed hashes
-/// and append directly, without a temporary vector or per-stage strings.
+/// What a pipeline's work goes under: its programs, each by [`program`]
+/// and joined by " + ". Made once per pipeline and kept.
 pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
     Cow::Borrowed(p.card_name.get_or_init(|| {
-        if p.stages.is_empty() {
-            return if p.compute { "dispatches" } else { "draws" };
-        }
-        let names = program_names();
-        let timed = times();
-        let mut text = String::with_capacity(DRAWS.len() + 32 * p.stages.len());
-        if !p.compute {
-            text.push_str(DRAWS);
-        }
-        for (i, s) in p.stages.iter().enumerate() {
-            if i != 0 {
-                text.push_str(" + ");
+        let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
+        let text = match (p.compute, programs.is_empty()) {
+            (true, true) => "dispatches".to_owned(),
+            (true, false) => programs.join(" + "),
+            (false, true) => "draws".to_owned(),
+            // (its second form on its own: `crate::meshmemory`)
+            (false, false) if p.stages.iter().any(|s| s.form == crate::pipeline::Form::Memory) => {
+                format!("{DRAWS}{} [through memory]", programs.join(" + "))
             }
-            append_program(&mut text, names, s.shader.stage, &s.shader.hash, timed);
-        }
+            (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
+        };
         Box::leak(text.into_boxed_str())
     }))
 }
 
-type ProgramNames = std::collections::HashMap<String, String>;
-
-/// Read hash<TAB>name pairs once, keeping the last nonempty name for each hash.
-fn program_names() -> &'static ProgramNames {
-    static NAMES: OnceLock<ProgramNames> = OnceLock::new();
-    NAMES.get_or_init(|| {
+/// A program's name in a mark: the name the names file gives its hash
+/// (`LARP_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
+/// else its stage and hash. With the sums on, the stage and hash follow a
+/// name: the sums are read to find a program by.
+pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
+    static NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
         let text = std::env::var_os("LARP_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
         text.iter()
             .flat_map(|t| t.lines())
@@ -1035,50 +1247,46 @@ fn program_names() -> &'static ProgramNames {
                 (!name.is_empty()).then(|| (hash.to_owned(), name.to_owned()))
             })
             .collect()
-    })
-}
-
-/// With timing enabled the sums need the stage and hash even for a named program.
-fn append_program(text: &mut String, names: &ProgramNames, stage: &str, hash: &str, timed: bool) {
-    use std::fmt::Write;
+    });
     match names.get(hash) {
-        Some(name) if timed => write!(text, "{name} [{stage} {hash}]").unwrap(),
-        Some(name) => text.push_str(name),
-        None => write!(text, "{stage} {hash}").unwrap(),
+        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
+        Some(name) => Cow::Owned(name.clone()),
+        None => Cow::Owned(format!("{stage} {hash}")),
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod wait_places {
     use super::*;
+    use crate::queues::{SEND_EVENT_TEXTURES, SEND_LAYER_PASSES, WHY_SEND, WHY_SHARED, WHY_TITLE, WHY_UNTOLD};
 
-    #[test]
-    fn times_matches_the_once_lock_with_or_without_the_cache() {
-        let expected = std::env::var("LARP_CARD_TIMES").is_ok_and(|s| !s.is_empty() && s != "0");
-        let state = AtomicU8::new(0);
-        let on = OnceLock::new();
-        assert_eq!(times_init(&state, &on), expected);
-        let byte = if crate::pipeline::hot_flags_cache() { 1 + u8::from(expected) } else { 0 };
-        assert_eq!(state.load(Ordering::Relaxed), byte);
-        assert_eq!(times(), expected);
-        assert_eq!(draws_by_pipeline(), expected);
+    fn other(why: usize, kind: Option<usize>) -> u16 {
+        u16::from(WAIT_OTHER) | (why as u16) << WHY_SHIFT | kind.map_or(0, |k| (k as u16 + 1) << SEND_SHIFT)
     }
 
     #[test]
-    fn program_lookup_preserves_names_and_reuses_the_output_buffer() {
-        let names = ProgramNames::from([("abcd".into(), "sky".into())]);
-        let mut text = String::with_capacity(64);
-        let buffer = text.as_ptr();
-        for (hash, timed, expected) in [
-            ("abcd", false, "sky"),
-            ("abcd", true, "sky [pixel abcd]"),
-            ("ef01", false, "pixel ef01"),
-            ("ef01", true, "pixel ef01"),
+    fn a_wait_is_told_by_its_reason_and_the_send_that_asked() {
+        for (behind, name) in [
+            (0, "no wait put on the queue"),
+            (u16::from(WAIT_COPY), "behind a wait for the copy queue"),
+            (other(WHY_TITLE, None), "behind a wait for the other queue: the title's"),
+            (other(WHY_SEND, None), "behind a wait for the other queue: a send of ours"),
+            (other(WHY_UNTOLD, None), "behind a wait for the other queue: untold, a copy layout"),
+            (other(WHY_UNTOLD, Some(SEND_EVENT_TEXTURES)), "behind a wait for the other queue: untold, textures at events"),
+            (other(WHY_UNTOLD, Some(SEND_LAYER_PASSES)), "behind a wait for the other queue: untold, layer passes"),
+            (other(WHY_TITLE, None) | u16::from(WAIT_COPY), "behind a wait for the other queue: the title's"),
+            (other(WHY_SHARED, None), "behind a wait for the other queue: both touch something"),
+            (
+                other(WHY_SHARED, None) | u16::from(crate::host::MEET_TEXTURE) << SEND_SHIFT,
+                "behind a wait for the other queue: both, a texture one writes",
+            ),
+            (
+                other(WHY_SHARED, None) | u16::from(crate::host::MEET_COMPARES + crate::host::MEET_INSIDE) << SEND_SHIFT,
+                "behind a wait for the other queue: both, two compares, the title waits inside",
+            ),
+            (other(WHY_TITLE, None) | u16::from(WAIT_FETCH), "behind waits of several kinds"),
         ] {
-            text.clear();
-            append_program(&mut text, &names, "pixel", hash, timed);
-            assert_eq!(text, expected);
-            assert_eq!(text.as_ptr(), buffer);
+            assert_eq!(behind_name(place(behind)), name, "{behind:#x}");
         }
     }
 }

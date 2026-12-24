@@ -8,8 +8,9 @@
 //! One step a line, `#` starts a comment:
 //!
 //! ```text
-//! <when> <what>
+//! <when> <what> [menu]
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//! menu:   a boot-screen or menu step, dropped once the world is drawn
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -69,6 +70,12 @@ enum What {
 struct Step {
     when: When,
     what: What,
+    /// A step to get through the boot screens and menus (the line ends in
+    /// `menu`): dropped once the world has been drawn
+    /// (`larp_gpu::frame::world_drawn`), as A jumps there (12-18: a route's
+    /// A presses every 4 s up to 326 s kept the character jumping on a save
+    /// that loads in 52 s).
+    menu: bool,
 }
 
 fn button_name(bit: u32) -> &'static str {
@@ -161,7 +168,11 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
         let Some((first, rest)) = words.split_first() else {
             continue;
         };
-        let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what }));
+        let (rest, menu) = match rest.split_last() {
+            Some((&"menu", before)) => (before, true),
+            _ => (rest, false),
+        };
+        let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what, menu }));
         steps.push(step.map_err(|e| (i + 1, e))?);
     }
     Ok(steps)
@@ -205,7 +216,17 @@ impl Scripted {
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
         self.pending = left;
-        for step in due {
+        let world = larp_gpu::frame::world_drawn();
+        if world && self.pending.iter().any(|s| s.menu) {
+            let before = self.pending.len();
+            self.pending.retain(|s| !s.menu);
+            tracing::info!(
+                "input script: the world is drawn, {} menu steps dropped ({:.1} s)",
+                before - self.pending.len(),
+                elapsed.as_secs_f64()
+            );
+        }
+        for step in due.into_iter().filter(|s| !(world && s.menu)) {
             tracing::debug!(
                 "input script: frame {frame}, {:.1} s: {}",
                 elapsed.as_secs_f64(),

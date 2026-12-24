@@ -784,5 +784,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         promoted_table_uavs: Vec::new(),
         raw_uav_shift_base: 0,
         packed_shifts: false,
+        direct_tables: false,
     }
 }

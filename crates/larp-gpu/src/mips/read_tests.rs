@@ -15,7 +15,7 @@ fn open_volume() -> u64 {
         hosted: Some(Hosted::for_compaction_test(0)),
         open: 0,
         issued: false,
-        done: PieceMasks::new(),
+        done: BTreeSet::new(),
         name: None,
         found: false,
         found_hashes: None,

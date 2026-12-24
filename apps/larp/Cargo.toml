@@ -1,24 +1,30 @@
 [package]
 name = "larp"
 description = "Command-line front end: inspect, census, convert, run."
-version = "0.3.0"
+version = "0.7.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
-name = "polar"
+name = "hustler"
 path = "src/main.rs"
 
 [dependencies]
 larp-core.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true
-iced-x86.workspace = true
 larp-hle.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
+# The native PC renderer module (milestone M-B, `docs/PC_WATER.md`).
+hustler-pc = { path = "../../crates/hustler-pc" }
+hustler-input = { path = "../../crates/hustler-input" }
+hustler-sound = { path = "../../crates/hustler-sound" }
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 larp-gpu.workspace = true
 mimalloc.workspace = true
@@ -49,13 +55,6 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
-# Periodically flush LLVM PGO counters during -Cprofile-generate training runs
-# (VODKA exits via TerminateProcess so atexit handlers do not run).
-pgo-flush = []
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-# Polar 0.2.2: os testes do title_opt executam código em memória (VirtualAlloc/FlushInstructionCache).
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Diagnostics_Debug", "Win32_System_Threading"] }

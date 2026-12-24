@@ -35,7 +35,6 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
-    GetModuleHandleW,
 };
 
 /// Frames kept per chain.
@@ -285,8 +284,7 @@ pub(crate) fn module_of(address: usize) -> usize {
 
 fn ours() -> usize {
     static OURS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    // SAFETY: our own executable's handle.
-    *OURS.get_or_init(|| unsafe { GetModuleHandleW(std::ptr::null()) } as usize)
+    *OURS.get_or_init(|| module_of(ours as *const () as usize))
 }
 
 /// Logs the chains seen since the last report, most frequent first, then
@@ -330,7 +328,7 @@ pub(crate) fn report() {
                 s.highest,
                 chain(&key.0),
                 match layers_frame(&key.0) {
-                    Some(off) => format!(" (the layer's write, at polar.exe+{off:#x})"),
+                    Some(off) => format!(" (the layer's write, at hustler.exe+{off:#x})"),
                     None => String::new(),
                 },
                 at_words(&w.at),

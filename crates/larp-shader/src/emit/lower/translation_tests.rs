@@ -365,3 +365,91 @@ fn array_lod_reads_only_spatial_vgprs() {
         }
     }
 }
+
+/// `LARP_FP16_FULL`: a native-half `v_add_f16` / `v_pk_add_f16` declares native low
+/// precision in the container's `SFI0` features (bit 18), and the widened one does not.
+/// (The comparison of the two kinds' results on a GPU is `buffer_tests` on our line;
+/// VODKA has no such harness.)
+#[test]
+fn native_fp16_add_declares_low_precision() {
+    use crate::dxbc::{Container, FourCC};
+
+    fn feature_enabled(dxil: &[u8]) -> bool {
+        let container = Container::parse(dxil).unwrap();
+        let features = container.part(FourCC::SFI0).unwrap();
+        u64::from_le_bytes(features.data.try_into().unwrap()) & 0x4_0000 != 0
+    }
+
+    fn emit(body: &[u32], wave64: bool) -> Vec<u8> {
+        let mut native = image_program(body);
+        native.wave64 = wave64;
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        emit_program(&native, &p)
+    }
+
+    // v_cvt_f16_f32 v6, v1; v_add_f16 v0, v6, v6
+    let scalar = [vop1(0x00a, 6, 256 + 1), vop2(0x32, 0, 6, 256 + 6)];
+    // v_cvt_f16_f32 v6, v1; v_pk_add_f16 v0, v6, v6 op_sel_hi:[1,1]
+    let packed = [vop1(0x00a, 6, 256 + 1), 0xcc0f_0000, 0x1802_0d06];
+    for body in [&scalar[..], &packed[..]] {
+        for (wave64, host_wave32) in [(false, true), (true, true), (true, false)] {
+            let old_wave = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let old_fp16 = super::TEST_NATIVE_FP16.replace(Some(false));
+            let software = emit(body, wave64);
+            super::TEST_NATIVE_FP16.set(Some(true));
+            let mut hardware = emit(body, wave64);
+            super::TEST_NATIVE_FP16.set(old_fp16);
+            super::TEST_HOST_WAVE32.set(old_wave);
+
+            assert!(!feature_enabled(&software));
+            assert!(feature_enabled(&hardware));
+
+            if let Some(path) = Validator::default_path() {
+                let mut validator = Validator::load(Some(&path)).expect("load DXIL validator");
+                validator.validate(&mut hardware).expect("validate native FP16");
+            }
+        }
+    }
+}
+
+/// `LARP_IEEE_MUL` changes the lowering of a dynamic `v_mul_legacy_f32` only when asked
+/// (and by it the legacy multiply is `v_mul_f32`'s product).
+#[test]
+fn ieee_mul_changes_a_dynamic_legacy_multiply_only_when_asked() {
+    // v_mul_legacy_f32 v0, v1, v2 and v_mul_f32 v0, v1, v2
+    let legacy = [vop2(0x07, 0, 2, 256 + 1)];
+    let plain = [vop2(0x08, 0, 2, 256 + 1)];
+    let was = super::set_test_ieee_mul(Some(false));
+    let legacy_off = emit_image_load_cs(&legacy);
+    let plain_off = emit_image_load_cs(&plain);
+    super::set_test_ieee_mul(Some(true));
+    let legacy_on = emit_image_load_cs(&legacy);
+    let plain_on = emit_image_load_cs(&plain);
+    super::set_test_ieee_mul(was);
+    // Hustler (from VODKA): FAST_MUL_LEGACY, on by default, already makes the plain product
+    // where it can prove both factors finite, as it does for these image-loaded factors;
+    // only where the default lowering still guards zero does the switch change it.
+    if legacy_off != plain_off {
+        assert_ne!(legacy_off, legacy_on, "LARP_IEEE_MUL must change v_mul_legacy_f32");
+    }
+    assert_eq!(plain_off, plain_on, "LARP_IEEE_MUL must not change v_mul_f32");
+    assert_eq!(legacy_on, plain_on, "the legacy multiply is the plain product");
+}
+
+/// `LARP_F16_RTZ_NATIVE` changes `v_cvt_pkrtz_f16_f32` (the host's own conversion
+/// with the NaN payload put back) only when asked.
+#[test]
+fn f16_rtz_native_changes_the_toward_zero_conversion_only_when_asked() {
+    // v_cvt_pkrtz_f16_f32 v0, v1, v2 and v_cvt_f16_f32 v0, v1 (to nearest)
+    let toward_zero = [vop2(0x2f, 0, 2, 256 + 1)];
+    let nearest = [vop1(0x00a, 0, 256 + 1)];
+    let was = super::set_test_f16_rtz_native(Some(false));
+    let toward_zero_off = emit_image_load_cs(&toward_zero);
+    let nearest_off = emit_image_load_cs(&nearest);
+    super::set_test_f16_rtz_native(Some(true));
+    let toward_zero_on = emit_image_load_cs(&toward_zero);
+    let nearest_on = emit_image_load_cs(&nearest);
+    super::set_test_f16_rtz_native(was);
+    assert_ne!(toward_zero_off, toward_zero_on, "the switch changes nothing");
+    assert_eq!(nearest_off, nearest_on, "a conversion to nearest is not touched");
+}

@@ -67,18 +67,15 @@ pub(super) fn report(last: &mut Instant, frame: u64) {
         return;
     }
     let [entered, called, returned] = c.snapshot();
-    let present_calls = crate::queue::presented();
-    super::later(move || {
-        tracing::info!(
-            frame,
-            present_calls,
-            tick_observed = entered != 0,
-            entered,
-            called,
-            returned,
-            "ticks: in-game hook totals"
-        );
-    });
+    tracing::info!(
+        frame,
+        present_calls = crate::queue::presented(),
+        tick_observed = entered != 0,
+        entered,
+        called,
+        returned,
+        "ticks: in-game hook totals"
+    );
 }
 
 #[cfg(test)]

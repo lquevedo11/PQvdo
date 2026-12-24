@@ -368,27 +368,6 @@ pub struct RangeAllocator {
     pub head_b: usize,
 }
 
-/// The reflections' two tile lists, for each of the title's three kinds of
-/// reflecting surface: one lists tiles by half-size texel, the other by
-/// pixel.
-#[derive(Debug, Clone, Copy)]
-pub struct ReflectionTiles {
-    /// The frame reset's callback that makes the reflections' textures and
-    /// buffers for the current quality level, each from the object its slot
-    /// holds. Traced at the screen's size (global illumination at ultra) the
-    /// reflections need one list, and the second slot gets the first's
-    /// buffer and view.
-    pub setup: Function,
-    /// Offsets in the image of the first list's slots and the second's: the
-    /// buffers, then their views.
-    pub slots: [(usize, usize); 2],
-}
-
-impl ReflectionTiles {
-    /// The kinds of surface, a pointer each in every set of slots.
-    pub const KINDS: usize = 3;
-}
-
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -446,10 +425,6 @@ pub struct CopyBack {
     /// `tex_water_query_readback_step_q` (state 3): a query target's address,
     /// read right after.
     pub query_read: CallSite,
-    /// Direct calls of `LinearLayout::Init(layout, &item->desc)` where `rdx` is
-    /// `item + 8` and the reader indexes `item + 0x18` directly via
-    /// `LinearLayout::vt+0x10` (image export, full JPEG `GA411`, cropped JPEG `GA811`).
-    pub linear_layout_inits: [CallSite; 3],
     pub calls: CopyBackCalls,
     pub globals: CopyBackGlobals,
     /// The read points the check judges: `tex_water_region_map_sample_q(query,
@@ -493,70 +468,6 @@ pub struct RainHeightRange {
     pub range_at: usize,
 }
 
-/// Fixed instance array and its sole append routine (#2700, @sanleesam #3217).
-#[derive(Debug, Clone, Copy)]
-pub struct InstanceList {
-    pub add: Function,
-    /// Start of the 32-byte records, relative to the image.
-    pub first: usize,
-    /// RVA of the next-record pointer immediately after the array.
-    pub end_at: usize,
-}
-
-/// A title pool whose take traps (`int3`) when its free list is empty or
-/// its storage was never made (`apps/larp` `poolfull.rs`). The take's other
-/// empty return is already checked by every caller, so the trap is turned
-/// into a jump to it, and the take is detoured to count the empty returns
-/// that met a full or unbacked pool.
-#[derive(Debug, Clone, Copy)]
-pub struct PoolFull {
-    /// `take(kind, source, key, flag, extra) -> element or 0`.
-    pub take: Function,
-    /// The take's empty return (`xor edi, edi; jmp` to the epilogue), then
-    /// the trap both pool checks branch to and the `xor edi, edi` after it:
-    /// `new` makes the trap a short jump back to the empty return.
-    pub trap: Load,
-    /// The title's global that points at the pool, and in the pool its
-    /// storage pointer, element count, elements in use and free-list head.
-    pub pool: usize,
-    pub storage_at: usize,
-    pub count_at: usize,
-    pub in_use_at: usize,
-    pub head_at: usize,
-    /// The free-list head's low 32 bits when no element is free.
-    pub empty: u32,
-}
-
-/// The room of the record pool ([`RecordPool`]): where the title keeps its
-/// extent, laid out once behind the frame heaps of one memory region.
-#[derive(Debug, Clone, Copy)]
-pub struct RecordRoom {
-    /// The call of the function that lays the frame heaps out; the pool is
-    /// made from the extent after it returns.
-    pub laid_out: CallSite,
-    /// Offsets in the image: the records' address (u64) and their size in
-    /// bytes (u32).
-    pub records: usize,
-    pub bytes: usize,
-    /// The region's address and its size in bytes (u64 each). The records
-    /// are the last thing the title puts in it.
-    pub region: usize,
-    pub region_size: usize,
-    /// A record's size, and the most records the title's code is safe with:
-    /// the list of those given back in a frame (image+0x8F71F50, filled by
-    /// title+0xB4480) has this many places and no check. The pool itself
-    /// could have 131,071.
-    pub record: usize,
-    pub most: usize,
-    /// In the pool's allocator, behind its lock: `mov [rsi],eax` (the
-    /// record's index, to the caller) and `mov rax,rdi` (its address). With
-    /// no record left rdi is null here, and the record is written next.
-    pub taken: Function,
-    /// The index (u32) of the record that stands for none: made first, what
-    /// a set is created with, never given back.
-    pub none: usize,
-}
-
 /// Title functions the copy-back replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct CopyBackCalls {
@@ -586,8 +497,6 @@ pub struct CopyBackCalls {
     pub cmdlist_begin: usize,
     /// `j_j_xmem_free_any_allocator_0(memory)`.
     pub free: usize,
-    /// `tex_linear_layout_init_q(layout, desc)` (`0x141F7A220`).
-    pub linear_layout_init: usize,
 }
 
 /// Title globals and offsets the copy-back replacements read.
@@ -748,10 +657,6 @@ pub struct MipCounts {
 /// changes take.
 #[derive(Debug, Clone, Copy)]
 pub struct SettingsManager {
-    /// No-argument initializer that resets the first four world LOD floats.
-    pub lod_init: Function,
-    /// First float only. The settings apply stores block +0x524 here.
-    pub world_lod: usize,
     /// `frame_settings_mgr_apply(manager, settings, flag)`: copies a settings
     /// block (0x6F8 bytes) over the manager's current one and applies it. The
     /// only writer of the current block: the boot preset, the pending and the
@@ -920,6 +825,35 @@ pub struct RenderPhases {
     pub id: usize,
     /// Our names for the numbers we know.
     pub names: &'static [(u32, &'static str)],
+    /// The ring the recording threads take the phases' tasks from.
+    pub ring: PhaseRing,
+}
+
+/// The ring of tasks between the render thread, which puts a task into it for
+/// each render phase that may be recorded beside others, in the frame's
+/// order, and the recording threads, which take the oldest
+/// (`frame_run_render_phases` and `frame_subrender_worker_main`). Offsets are
+/// from the ring's lock, the argument of its lock function.
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseRing {
+    /// In `frame_subrender_worker_main`, the call that locks the ring to take
+    /// a task: the read index goes one on (and from `len` to 0), the pointer
+    /// there is taken, the count goes one down, and the ring is unlocked.
+    pub take: crate::mips::CallSite,
+    /// `frame_render_task_init_q(task, phase, number, index, count)`: fills
+    /// in a task right before the render thread puts it into the ring.
+    pub task_init: Function,
+    /// How far ahead of the lock the ring's `len` pointers begin; a null
+    /// pointer sends the thread that takes it to stand by.
+    pub slots_before: usize,
+    pub len: usize,
+    /// The index last taken from, and how many wait (32 bits each).
+    pub read_at: usize,
+    pub count_at: usize,
+    /// The phase's number in a task (32 bits).
+    pub task_id: usize,
+    /// How many recording threads there are (32 bits), in the image.
+    pub threads: usize,
 }
 
 /// The title's statements that a range of its graphics heap (regions R2 to
@@ -1262,6 +1196,30 @@ pub struct SpatialAudioInit {
     pub force_stereo_rva: usize,
 }
 
+/// 12-20. The alignment argument alone changes. The byte count that
+/// the title writes and gives the view stays the same.
+#[derive(Debug, Clone, Copy)]
+pub struct ConstantAlignments {
+    /// 12-20. The existing transient uploads pass 16 in r8d. In pairs,
+    /// these are `gctx_upload_cbv_slot_impl` and `cctx_upload_cbv_slot_impl_q`,
+    /// `gctx_upload_cbv_now_impl` and `cctx_upload_cbv_now_impl`, then
+    /// `gctx_fill_cbv_now_impl` and `cctx_fill_cbv_now_impl`.
+    pub transient: &'static [usize],
+    /// 12-20. This caller passes 16 in r8d through a virtual method.
+    /// The graphics and compute tables both forward it to their pool.
+    pub indirect: usize,
+    /// 12-20. These frame allocations pass 1 in r8d. The allocator uses
+    /// the least common multiple of that and the kind's 16-byte minimum.
+    pub frame: &'static [usize],
+    /// 12-20. This call's wrapper supplies 1 itself. Only this caller
+    /// should ask the underlying frame allocator for 256 instead.
+    pub top_down: CallSite,
+    pub frame_alloc: usize,
+    /// 12-20. For shared constant view helpers, the return address
+    /// and distance in stack words to the caller's return address.
+    pub caller_frames: &'static [(usize, usize)],
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1328,9 +1286,6 @@ pub struct Hooks {
     /// of the free list besides the pool's init and its alloc; its callers
     /// reach it through a jump and a tail call.
     pub view_pool_free: Option<Function>,
-    /// The reflections' tile lists, which stay one buffer after the level
-    /// that shares them.
-    pub reflection_tiles: Option<ReflectionTiles>,
     /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`
     /// (xmm0, rdx, r8d, xmm3; the band in eax): the first `i` below `n`
     /// with `thresholds[i] > d2 * scale` (an unordered compare is not
@@ -1341,17 +1296,12 @@ pub struct Hooks {
     /// Replaced whole (`apps/larp` `hooks.rs`
     /// `stream_band`).
     pub stream_band: Option<Function>,
-    /// Motion limit for rising texture bands (wanted, current, optional object).
-    pub stream_speed: Option<Function>,
     pub settings: Option<SettingsManager>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
-    pub instance_list: Option<InstanceList>,
-    pub record_room: Option<RecordRoom>,
-    pub pool_full: Option<PoolFull>,
     pub speech: Option<Speech>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     /// Send the mixer's zero-output branch through the stream manager's lock release.
@@ -1366,19 +1316,10 @@ pub struct Hooks {
     /// accurate motion vectors.
     pub turn_limit: Option<Load>,
     pub weather: Option<Weather>,
-    /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
-    /// alignment each function that uploads a constant buffer passes to
-    /// the transient pool's allocator for it: the deferred uploads
-    /// (`gctx_upload_cbv_slot_impl`, `cctx_upload_cbv_slot_impl_q`), the
-    /// immediate ones (`gctx_upload_cbv_now_impl`,
-    /// `cctx_upload_cbv_now_impl`) and the ranges the caller fills
-    /// (`gctx_fill_cbv_now_impl`, `cctx_fill_cbv_now_impl`). The
-    /// allocator aligns from the pool's base, top down, and nothing else
-    /// reads the alignment: the view's size is rounded by other code, no
-    /// two allocations are taken to be adjacent, and a page that fills
-    /// earlier is followed by a new one. With 100h the constants lie on
-    /// 256 bytes, which a constant buffer view on the PC must.
-    pub constant_alignments: &'static [usize],
+    /// 12-20. The transient page allocator aligns down from the pool's
+    /// base and gets a new page when one fills. The frame heaps align
+    /// either cursor relative to the graphics heap. See `constant_uploads`.
+    pub constant_alignments: ConstantAlignments,
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
@@ -1394,7 +1335,43 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         default_compare: 0x10_A330,
     }),
-    constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
+    constant_alignments: ConstantAlignments {
+        transient: &[
+            0x4D9_F530, // 12-20. Deferred graphics constant slot.
+            0x4EE_CCD0, // 12-20. Deferred compute constant slot.
+            0x3_78DD,   // 12-20. Immediate graphics constant copy.
+            0x4_C11D,   // 12-20. Immediate compute constant copy.
+            0x248_D6ED, // 12-20. Graphics constants filled by a callback.
+            0x248_D79D, // 12-20. Compute constants filled by a callback.
+        ],
+        // 12-20. 64 bytes of counts, flags and offsets saved in a draw
+        // entry. A later callback binds that pointer as graphics constants.
+        indirect: 0x049_474F,
+        frame: &[
+            0x01F_1CE2, // 12-20. 48 bytes including four texture indices for a graphics view.
+            0x022_A4DE, // 12-20. First of two 28-byte blocks selected by the graphics binder.
+            0x022_A572, // 12-20. Second 28-byte block, bound when the binder has an object.
+            0x022_FAFB, // 12-20. Shared 16-byte graphics constants kept in a global.
+            0x02A_8A99, // 12-20. Four words including two offsets, bound by graphics and compute.
+            0x02E_AD44, // 12-20. Current 32-byte block, also kept as the previous frame's view.
+            0x03A_E752, // 12-20. 16-byte graphics constants paired with a separate data array.
+            0x2BD_271A, // 12-20. 80-byte copy of an active entry for graphics and compute.
+            0x501_7CC8, // 12-20. 736-byte constants indexed by frame for graphics and compute.
+            0x52E_52A0, // 12-20. 48-byte graphics view alongside the object's other parameters.
+        ],
+        // 12-20. The 224-byte graphics constants copied and written back beside a separate array.
+        top_down: CallSite { rva: 0x39F_2261, bytes: [0xE8, 0x5A, 0xF7, 0x43, 0x01] },
+        frame_alloc: 0x3_1E30,
+        // 12-20. Both device callers save four registers and reserve
+        // seven words. The pointer wrappers reserve five. Each call
+        // pushes one more word. Follow these in order, at most two.
+        caller_frames: &[
+            (0x4DA_8F63, 12), // 12-20. Graphics view creation.
+            (0x4E6_D193, 12), // 12-20. Compute view creation.
+            (0x4DA_8E5E, 6),  // 12-20. Graphics view of an existing allocation.
+            (0x4E6_CE0E, 6),  // 12-20. Compute view of an existing allocation.
+        ],
+    },
     pieces: Some(Pieces {
         create: Function {
             rva: 0x006_DC20,
@@ -1625,6 +1602,23 @@ const HOOKS: &[Hooks] = &[Hooks {
             (79, "g-buffer, hair"),
             (82, "g-buffer, last"),
         ],
+        // `E8`: `call 0x144E9B640` with rcx = the lock at title+0x9C3_BE30.
+        // The task's first two instructions are `mov [rcx], rdx` and
+        // `mov qword [rcx+10h], 0`; `mov r10d, [rsp+28h]` follows.
+        ring: PhaseRing {
+            take: crate::mips::CallSite { rva: 0x43C_42AC, bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00] },
+            task_init: Function {
+                rva: 0x55C_C030,
+                entry: &[0x48, 0x89, 0x11, 0x48, 0xC7, 0x41, 0x10, 0x00, 0x00, 0x00, 0x00],
+                rip_relative: &[],
+            },
+            slots_before: 0x400,
+            len: 0x80,
+            read_at: 0x1C,
+            count_at: 0x20,
+            task_id: 8,
+            threads: 0x9C3_D660,
+        },
     }),
     global_tables: Some(GlobalTables {
         // Each begins with four pushes (r15, r14, r13, r12).
@@ -1819,29 +1813,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
         rip_relative: &[6],
     }),
-    reflection_tiles: Some(ReflectionTiles {
-        // push rbp, r15, r14, r13.
-        setup: Function { rva: 0x1EE_A9E0, entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-        slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
-    }),
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).
     stream_band: Some(Function { rva: 0x4F5_0520, entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C], rip_relative: &[] }),
-    stream_speed: Some(Function {
-        rva: 0x4FC_AB50,
-        // Replace only: the short branch skips the early return.
-        entry: &[0x38, 0xD1, 0x77, 0x03, 0x89, 0xC8, 0xC3, 0x80, 0x3D, 0xBF, 0xCC, 0x90, 0x04, 0x01],
-        rip_relative: &[],
-    }),
     settings: Some(SettingsManager {
-        // World scale identified by ToLIManl/VIctory-Hydra, Stage 14.
-        // sub rsp, 28h / vbroadcastss xmm0, [rip + disp32] (1.0).
-        lod_init: Function {
-            rva: 0x1DF_5040,
-            entry: &[0x48, 0x83, 0xEC, 0x28, 0xC4, 0xE2, 0x79, 0x18, 0x05, 0x8B, 0x1E, 0x1D, 0x04],
-            rip_relative: &[9],
-        },
-        world_lod: 0x0A15_E200,
         apply: Function {
             rva: 0x1D7_0C40,
             // push r15, r14, r13, r12, rsi, rdi, rbp, rbx.
@@ -1878,11 +1853,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 30h.
         query_item_create: Function { rva: 0x292_60E0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
         query_read: CallSite { rva: 0x149_1356, bytes: [0xE8, 0xE5, 0x15, 0xB4, 0x03] },
-        linear_layout_inits: [
-            CallSite { rva: 0x249_ABBA, bytes: [0xE8, 0x61, 0xF6, 0xAD, 0xFF] },
-            CallSite { rva: 0x249_C28C, bytes: [0xE8, 0x8F, 0xDF, 0xAD, 0xFF] },
-            CallSite { rva: 0x249_C75B, bytes: [0xE8, 0xC0, 0xDA, 0xAD, 0xFF] },
-        ],
         calls: CopyBackCalls {
             bits_per_element: 0x4D9_F3C0,
             thread_id: 0x63F0,
@@ -1895,7 +1865,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             gpu_address: 0x4EC_C8F0,
             cmdlist_begin: 0x18_8430,
             free: 0x4D9_C130,
-            linear_layout_init: 0x1F7_A220,
         },
         globals: CopyBackGlobals {
             region_map_layout: 0x7EC_8940,
@@ -2094,44 +2063,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         draw_record_at: 0x60,
         draw_record: 92,
     }),
-    instance_list: Some(InstanceList {
-        add: Function {
-            rva: 0x25E_6310,
-            entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00],
-            rip_relative: &[],
-        },
-        first: 0x940_BFF0,
-        end_at: 0x957_F170,
-    }),
-    pool_full: Some(PoolFull {
-        take: Function {
-            rva: 0xC3_2580,
-            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
-            rip_relative: &[],
-        },
-        trap: Load {
-            rva: 0xC3_263B,
-            old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
-            new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xCC],
-        },
-        pool: 0xA9E_C960,
-        storage_at: 0x0,
-        count_at: 0xC,
-        in_use_at: 0x10,
-        head_at: 0x20,
-        empty: 0x1_FFFE,
-    }),
-    record_room: Some(RecordRoom {
-        laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
-        records: 0x77A_E2F8,
-        bytes: 0x77A_E300,
-        region: 0x77A_EB08,
-        region_size: 0x77A_EB18,
-        record: 48,
-        most: 40_000,
-        taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
-        none: 0x6BA_7C30,
-    }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
         prepare: Function { rva: 0x200_E050, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38], rip_relative: &[] },
@@ -2263,7 +2194,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             story_cond_slots: 0x9DF_7A28,
             story_cond_table_ptr: 0x9DF_7A30,
             script_mutex: 0xAAD_44E0,
-            weather_mutex: 0xAB4_5E60,
             atmos_preset_mgr_ptr: 0x856_E340,
             on_mission_flag: 0x9E4_0E38,
             clock_paused_flag: 0x7F0_28B3,
@@ -2413,8 +2343,6 @@ pub struct WeatherGlobals {
     pub story_cond_slots: usize,
     pub story_cond_table_ptr: usize,
     pub script_mutex: usize,
-    /// The weather engine's own mutex, not the scripts'.
-    pub weather_mutex: usize,
     pub atmos_preset_mgr_ptr: usize,
     pub on_mission_flag: usize,
     pub clock_paused_flag: usize,
@@ -2493,51 +2421,6 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn photo_layout_sites_call_the_same_retail_initializer() {
-        let copy = retail().copy_back.unwrap();
-        assert_eq!(copy.calls.linear_layout_init, 0x1F7_A220);
-        assert_eq!(copy.linear_layout_inits.map(|s| s.rva), [0x249_ABBA, 0x249_C28C, 0x249_C75B]);
-        for site in copy.linear_layout_inits {
-            assert_eq!(site.bytes[0], 0xE8);
-            let delta = i32::from_le_bytes(site.bytes[1..].try_into().unwrap());
-            assert_eq!((site.rva + 5).checked_add_signed(delta as isize), Some(copy.calls.linear_layout_init));
-        }
-        assert_eq!(copy.query_read.rva, 0x149_1356);
-        assert!(hooks(&retail().blake3[..63]).and_then(|h| h.copy_back).is_none());
-    }
-
-    #[test]
-    fn instance_list_requires_the_complete_retail_hash() {
-        let hash = retail().blake3;
-        let list = hooks(hash).unwrap().instance_list.unwrap();
-        assert!(hooks(&hash[..63]).is_none());
-        assert!(hooks(&format!("{hash}0")).is_none());
-        assert!(hooks(&format!("0{}", &hash[1..])).is_none());
-        assert_eq!(list.add.rva, 0x25E_6310);
-        assert_eq!(list.add.entry, [0x56, 0x57, 0x53, 0xB8, 32, 0, 0, 0]);
-        assert!(list.add.rip_relative.is_empty());
-        assert_eq!(list.end_at - list.first, 47_500 * 32);
-    }
-
-    #[test]
-    fn record_room_names_the_frame_heaps_layout() {
-        let hash = retail().blake3;
-        assert!(hooks(&hash[..63]).and_then(|h| h.record_room).is_none());
-        let table = hooks(hash).unwrap();
-        let room = table.record_room.unwrap();
-        let events = table.heap_events.unwrap();
-        assert_eq!(room.record, events.record_pool.record);
-        assert!(events.record_rebuild.rva + events.record_rebuild.entry.len() <= room.taken.rva);
-        let [op, rel @ ..] = room.laid_out.bytes;
-        assert_eq!(op, 0xE8);
-        assert_eq!((room.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
-        // All records given back in one frame fit their list: a count and 40,000 places (0x27108 bytes a frame).
-        assert_eq!(8 + room.most * 4, 0x2_7108);
-        // And an index has 17 bits, all of them set is the end of the free list.
-        assert!(room.most < 0x1_FFFF);
-    }
 
     #[test]
     fn weather_hook_table_is_consistent() {
@@ -2639,15 +2522,17 @@ mod tests {
     }
 
     #[test]
-    fn speed_rule_entry_compares_the_mapped_vehicle_flag() {
-        let h = retail();
-        let f = h.stream_speed.unwrap();
-        assert_eq!(f.rva, 0x4FC_AB50);
-        assert_eq!(&f.entry[..9], &[0x38, 0xd1, 0x77, 3, 0x89, 0xc8, 0xc3, 0x80, 0x3d]);
-        let displacement = i32::from_le_bytes(f.entry[9..13].try_into().unwrap());
-        assert_eq!((f.rva + 14).wrapping_add_signed(displacement as isize), h.mip_counts.unwrap().motion + 0x1d);
-        assert_eq!(f.entry[13], 1);
-        assert!(hooks(&h.blake3[..63]).is_none());
+    fn cbv_uploads_are_distinct_and_require_the_full_build_hash() {
+        let sites = retail().constant_alignments;
+        assert_eq!((sites.transient.len(), sites.frame.len()), (6, 10));
+        let mut offsets = sites.transient.to_vec();
+        offsets.push(sites.indirect);
+        offsets.extend_from_slice(sites.frame);
+        offsets.push(sites.top_down.rva);
+        offsets.sort_unstable();
+        assert!(offsets.windows(2).all(|w| w[1] - w[0] >= 6));
+        assert_eq!(sites.top_down.bytes[0], 0xE8);
+        assert!(hooks(&retail().blake3[..63]).is_none());
     }
 
     #[test]
