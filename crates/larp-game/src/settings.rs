@@ -224,6 +224,7 @@ impl Target {
             Target::Controller(ControllerOption::RemapOptions | ControllerOption::RemapDriveOptions | ControllerOption::RemapBoatOptions | ControllerOption::RemapFlyOptions | ControllerOption::RemapDroneOptions) => Some("options / Menu"),
             Target::Controller(ControllerOption::RemapTouchpad | ControllerOption::RemapDriveTouchpad | ControllerOption::RemapBoatTouchpad | ControllerOption::RemapFlyTouchpad | ControllerOption::RemapDroneTouchpad) => Some("touchpad click / View"),
             Target::Controller(ControllerOption::LeftPaddle | ControllerOption::RightPaddle | ControllerOption::LeftFn | ControllerOption::RightFn) => Some("off"),
+            Target::ScreenEffect(ScreenEffect::RayDetail) => Some("full"),
             Target::ScreenEffect(_) | Target::Controller(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
@@ -486,6 +487,9 @@ pub enum ScreenEffect {
     /// Heat-haze shimmer distortion in `PS_EarlyComposite_HeatHaze_*` and
     /// `CS_*ApplyDiffusionInScattering_HeatHaze` (`larp_gpu::shader_cache`).
     HeatHaze,
+    /// Shorter rays and fewer reflections on rough surfaces (`apps/larp` `light_rays`). On: the
+    /// title's own values.
+    RayDetail,
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -1413,6 +1417,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the title's shaders are translated with it once, at start"),
         env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
+        key: "ray_detail",
+        page: Page::Picture,
+        label: "Ray tracing detail",
+        about: "Light: shorter rays and fewer reflections on rough surfaces, for more FPS when the graphics card is the limit.",
+        target: Target::ScreenEffect(ScreenEffect::RayDetail),
+        choices: &[c("light", 0.0), c("full", 1.0)],
+        when: When::Start("the title's tables are changed for it once, before it runs"),
+        env: Some("LARP_RAY_DETAIL"),
     },
     Setting {
         key: "draw_scale",

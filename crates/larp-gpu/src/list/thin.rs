@@ -3194,9 +3194,16 @@ fn cap_16t() -> bool {
     *CAP.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_CAP_16T").ok().as_deref()))
 }
 
-fn threads_for(logical: usize, physical: usize, explicit: Option<usize>, cap_16t: bool) -> usize {
+/// How many threads translate. `physical` counts the fast cores, `spare` the hybrid processor's others.
+///
+/// Four fast cores and at least four others (Core 5 210H, i5-13420H) get 4: with 2, the submitting
+/// thread waited for them about 48 ms of the 70 ms of a slow frame on an i5-13420H with an RTX 4050
+/// (faernn/beddie-port, 2415 frames). A four-core processor with nothing else keeps its 2.
+fn threads_for(logical: usize, physical: usize, spare: usize, explicit: Option<usize>, cap_16t: bool) -> usize {
     if let Some(n) = explicit.filter(|&n| n != 0) {
         n.min(MOST_THREADS)
+    } else if (1..=4).contains(&physical) && logical >= 8 && spare >= 4 {
+        4
     } else if logical <= 6 || (1..=4).contains(&physical) {
         2
     } else if logical <= 8 {
@@ -3215,7 +3222,8 @@ fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let explicit = std::env::var("LARP_THIN_THREADS").ok().and_then(|s| s.trim().parse().ok());
-        threads_for(translator_logical(), STREAM_TOPOLOGY.get().map_or(0, |t| t.0), explicit, cap_16t())
+        let (physical, spare) = STREAM_TOPOLOGY.get().copied().unwrap_or_default();
+        threads_for(translator_logical(), physical, spare, explicit, cap_16t())
     })
 }
 
@@ -5941,13 +5949,14 @@ mod scheduler_tests {
             (12, 6, 8, 20, false, 20, 8, 7, 8),
             (16, 8, 8, 24, false, 24, 8, 7, 8),
             (8, 4, 0, 8, false, 8, 2, 1, 2),
+            (8, 4, 4, 12, false, 12, 4, 3, 4),
             (12, 6, 0, 12, false, 12, 6, 4, 5),
             (16, 8, 0, 16, false, 16, 8, 6, 7),
             (8, 8, 0, 16, false, 8, 3, 2, 3),
         ] {
             let logical = translator_logical_for(WorkerCpus::new(frame, background, available), fast);
             assert_eq!(logical, budget);
-            let n = threads_for(logical, physical, None, false);
+            let n = threads_for(logical, physical, background, None, false);
             assert_eq!(n, workers);
             assert_eq!(boost_cap(logical, n, Pressure::BoostOnly), boost_only);
             assert_eq!(boost_cap(logical, n, Pressure::Active), active);
@@ -5963,10 +5972,10 @@ mod scheduler_tests {
             (24, 12, 8, 8), (32, 16, 8, 8),
         ] {
             for (cap, count) in [(false, expected), (true, capped)] {
-                assert_eq!(threads_for(logical, physical, None, cap), count);
-                assert_eq!(threads_for(logical, physical, Some(0), cap), count);
+                assert_eq!(threads_for(logical, physical, 0, None, cap), count);
+                assert_eq!(threads_for(logical, physical, 0, Some(0), cap), count);
                 for n in [1, 7, 8, 12, usize::MAX] {
-                    assert_eq!(threads_for(logical, physical, Some(n), cap), n.min(MOST_THREADS));
+                    assert_eq!(threads_for(logical, physical, 0, Some(n), cap), n.min(MOST_THREADS));
                 }
             }
         }

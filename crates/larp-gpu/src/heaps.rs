@@ -447,6 +447,63 @@ fn request_growth(device: &ID3D12Device) {
     }
 }
 
+/// The card's buffer heaps are made ahead too (faernn/beddie-port 2.0, GPL-3.0). Only upload heaps were,
+/// so a frame that ran out of card heap waited for the driver to make 64 or
+/// 128 MiB. Asked for when no heap has a piece of the largest size left, and
+/// made only with clear room on the card ([`card_room`]), so a small card near
+/// its target keeps making them at need, as before. larp-dilih measured 2.3
+/// frames over 50 ms a minute without and 1.1 with its `LARP_HEAP_AHEAD`, the
+/// same idea. `LARP_CARD_HEAP_AHEAD=0` turns it off.
+fn card_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_CARD_HEAP_AHEAD").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        tracing::info!(on, "card buffer heaps are made ahead while the card has room (LARP_CARD_HEAP_AHEAD)");
+        on
+    })
+}
+
+/// Room for a heap nobody needs yet: the textures' reserve and three heaps
+/// under the target. A tight card's reserve is small so that textures hand
+/// space back sooner, which is no reason to make heaps nearer the target.
+fn card_room(f: crate::cardmem::Figures, heap: u64) -> bool {
+    f.budget != 0 && f.used.saturating_add(f.reserve().max(256 << 20)).saturating_add(3 * heap) <= f.target()
+}
+
+fn no_large_piece(pool: &Pool) -> bool {
+    pool.growth == Growth::Ready && !pool.heaps.iter().flatten().any(|h| h.first_fit(MOST).is_some())
+}
+
+/// At most every 250 ms: near the target every take would ask in vain.
+fn request_card_growth(device: &ID3D12Device) {
+    use std::sync::{OnceLock, mpsc};
+    static WORKER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < NEXT.load(Ordering::Relaxed) || !card_ahead() {
+        return;
+    }
+    NEXT.store(now + 250, Ordering::Relaxed);
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let device = device.clone();
+        let work = move || {
+            while rx.recv().is_ok() {
+                // A take that misses meanwhile waits here and finds the heap.
+                let _growth = GROWTH[Kind::Card as usize].lock().unwrap_or_else(|e| e.into_inner());
+                let room = crate::cardmem::fresh_figures().is_some_and(|f| card_room(f, heap_size_of(Kind::Card)));
+                if room && no_large_piece(&pool(Kind::Card)) && grow(&device, Kind::Card, 0).is_none() {
+                    NEXT.store(crate::host::now_ms() + 10_000, Ordering::Relaxed);
+                }
+            }
+        };
+        std::thread::Builder::new().name("larp-card-heaps".into()).spawn(work).ok().map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        let _ = tx.try_send(());
+    }
+}
+
 fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest: bool) -> bool {
     match limit {
         0 => true,
@@ -723,7 +780,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             // Trigger background upload refill for any allocation size so small
             // command-list scratch chunks cannot drain the pool to zero and hit
             // a synchronous 128 MiB CreateHeap stall on a translator thread.
-            let ahead = should_prefill_upload(one, kind, &pool);
+            let ahead = should_prefill_upload(one, kind, &pool) || (one && kind == Kind::Card && no_large_piece(&pool));
             return Some(Some((result, ahead)));
         }
         (pool.growth != Growth::Ready && !pool.growth.allowed(crate::host::now_ms())).then_some(None)
@@ -734,7 +791,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Some((made, ahead))
     };
     let (piece, ahead) = take_or_grow(kind, one, available, make)?;
-    if ahead && upload_growth_allowed() {
+    if ahead && kind == Kind::Card {
+        request_card_growth(device);
+    } else if ahead && upload_growth_allowed() {
         request_growth(device);
     }
     Some(piece)
@@ -989,6 +1048,18 @@ mod tests {
     const ALL_KINDS: [Kind; KINDS] = [
         Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed, Kind::CardGeometryTiles,
     ];
+
+    #[test]
+    fn card_heaps_are_made_ahead_only_with_clear_room() {
+        let mb = 1u64 << 20;
+        let card = |budget: u64, used: u64| crate::cardmem::Figures { budget: budget * mb, system: budget * mb, used: used * mb };
+        // 6 GB: target 4,938 MB, less 256 and three heaps of 64.
+        assert!(card_room(card(5152, 4400), SMALL_CARD_HEAP));
+        assert!(!card_room(card(5152, 4600), SMALL_CARD_HEAP));
+        assert!(card_room(card(11_000, 9_000), HEAP));
+        assert!(!card_room(card(11_000, 10_000), HEAP));
+        assert!(!card_room(card(0, 0), HEAP));
+    }
 
     #[test]
     fn free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps() {

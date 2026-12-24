@@ -6,10 +6,10 @@ case $1 in
   intel) cpu="-C target-cpu=raptorlake -C target-feature=-kl,-widekl" ;;
   *) sed -n 2p "$0"; exit 1 ;;
 esac
-export POLAR_BUILD_ID=polar-0.2.5
+export POLAR_BUILD_ID=polar-0.3.0
 case $2 in
   "") pgo= ;;
-  medicao) pgo="-C profile-generate --cfg polar_pgo_gen" POLAR_BUILD_ID=polar-0.2.5-medicao ;;
+  medicao) pgo="-C profile-generate --cfg polar_pgo_gen" POLAR_BUILD_ID=polar-0.3.0-medicao ;;
   *) pgo="-C profile-use=$(realpath -e "$2") -C llvm-args=-pgo-warn-missing-function" ;;
 esac
 cd "$(dirname "$0")/../.."

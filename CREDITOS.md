@@ -3,7 +3,11 @@
 A Polar é uma versão modificada, em dezembro de 2026, destes dois projetos. Ela sai sob a mesma licença deles, a **GPL-3.0-or-later** (arquivo `LICENSE`), e o código completo acompanha cada versão.
 
 - **[VODKA](https://git.gtahub.st/skuza/vodka)** 0.9.2 (`330ec304`), de skuza e colaboradores: a base inteira.
-- **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** 0.8.1 (`82a3657`), sobre o [larp-frontier](https://git.gtahub.st/cuddlyblanket/larp-frontier) de CuddlyBlanket: `hair.rs`, `weather.rs`, `poolfull.rs`, `crashguard.rs`, `recguard.rs`, `insertq_thunk.rs` e a memória sob demanda.
+- **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** 0.8.1 (`82a3657`), sobre o [larp-frontier](https://git.gtahub.st/cuddlyblanket/larp-frontier) de CuddlyBlanket: `hair.rs`, `weather.rs`, `poolfull.rs`, `crashguard.rs`, `recguard.rs`, `insertq_thunk.rs`, a memória sob demanda, `spinfix.rs` (esperas curtas) e `occlusion.rs` (o teste de visibilidade em AVX2).
+- **davemathews12** (larp-more-better #740): `reserve.rs`, a memória da placa pedida como mínimo ao Windows, ideia do [clancy-larp](https://github.com/ka1qux/clancy-larp) 1.10.
+- **[LarpSandwich Native](https://git.gtahub.st/MochaMishu/LarpSandwich_Native)** 0.1.7-beta: `driver_threads.rs`, que deixa o trabalho de fundo do driver em um núcleo só.
+- **[Beddie](https://github.com/faernn/beddie-port)** 2.0 (`29333c1`), de faernn: a regra dos quatro tradutores para processadores 4P+4E e os blocos de memória da placa feitos antes da hora, esta uma ideia do [larp-dilih](https://github.com/RicerBoy/DropItLikeItsHot).
+- **[AMER](https://github.com/MorizBrasco/amer)** 5.2.7, de MorizBrasco, por meio da Beddie: os valores do ray tracing leve (`light_rays.rs`).
 
 O que a Polar mudou: painéis F9 e F10 em português e com as cores da bandeira do Rio Grande do Sul, ícone, nomes, valores padrão para os PCs em que ela roda, a versão de medição do PGO e a junção das peças acima.
 

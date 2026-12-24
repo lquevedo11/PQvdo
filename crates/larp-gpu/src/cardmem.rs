@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::hostmem::Pool;
 
 pub(crate) mod placeline;
+pub(crate) mod reserve;
 mod observed;
 pub use observed::observe_settings;
 pub(crate) use observed::{observe_adapter, observed_vendor, vram_settings};
@@ -108,6 +109,11 @@ pub fn ask(budget: Option<u64>) {
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
     }
+}
+
+/// The launch's own budget in bytes ([`ask`]); 0 where none was asked.
+pub(crate) fn asked_budget() -> u64 {
+    ASKED.load(Relaxed)
 }
 
 /// The card's memory as the layer goes by it, in bytes.

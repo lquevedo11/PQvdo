@@ -14,6 +14,7 @@ mod hooks;
 mod inspect;
 mod mips;
 mod mods;
+mod occlusion;
 mod pieces;
 mod rain;
 mod record_room;
@@ -24,6 +25,8 @@ mod shader;
 mod subrender;
 // Polar 0.2.2: otimizações de CPU do larp-more-better v0.6.3 (GPL-3.0), sem mudança.
 mod title_opt;
+mod light_rays;
+mod spinfix;
 mod sysdep;
 mod shader_manifest;
 mod translate;

@@ -1,17 +1,17 @@
-# Polar 0.2.6
+# Polar 0.3.0
 
 Camada de compatibilidade que roda no PC a versão de Xbox Series de GTA VI. For Padre Quevedo.
 
 Aqui não há jogo, nem arquivo do jogo: só o programa e o código dele. É preciso ter a própria cópia.
 
-A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 0.8.1. O que mudou e quem fez cada parte está em [CREDITOS.md](CREDITOS.md). Licença [GPL-3.0-or-later](LICENSE), a mesma dos projetos de origem, sem garantia.
+A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 0.8.1, do LarpSandwich Native 0.1.7-beta e da Beddie 2.0. O que mudou e quem fez cada parte está em [CREDITOS.md](CREDITOS.md). Licença [GPL-3.0-or-later](LICENSE), a mesma dos projetos de origem, sem garantia.
 
 ## Baixar
 
 | Arquivo | Para que serve |
 | --- | --- |
-| [Polar-0.2.6-ryzen.zip](programas/Polar-0.2.6-ryzen.zip) | Para Ryzen 5000 (Zen 3). |
-| [Polar-0.2.6-intel.zip](programas/Polar-0.2.6-intel.zip) | Para Core de 13ª geração ou Core 5 210H. |
+| [Polar-0.3.0-ryzen.zip](programas/Polar-0.3.0-ryzen.zip) | Para Ryzen 5000 (Zen 3). |
+| [Polar-0.3.0-intel.zip](programas/Polar-0.3.0-intel.zip) | Para Core de 13ª geração ou Core 5 210H. |
 
 O passo a passo está no LEIA-ME de cada zip.
 

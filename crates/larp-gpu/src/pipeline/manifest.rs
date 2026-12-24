@@ -231,7 +231,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // Changes pipelines, but so does the settings file: `Parts::aniso16` has the outcome.
     "LARP_ANISO_16",
     // Three switches in a table of the title's (`apps/larp`, `gi_ultra`); no shader changes.
-    "LARP_FULL_REFLECTIONS",
+    "LARP_FULL_REFLECTIONS", "LARP_RAY_DETAIL",
+    // Polar: code of the title's, threads and memory; no shader changes.
+    "LARP_CAS_TO_LOCK_ADD", "LARP_DIV4_PATCH", "LARP_FAST_TANF", "LARP_FAST_SCAN_4DA9EC0",
+    "LARP_OCCLUSION", "LARP_SPINFIX", "LARP_DRIVER_THREADS", "LARP_CARD_RESERVE", "LARP_CARD_HEAP_AHEAD",
     "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
     // How many host lists take the same title recordings, in the same order.
     "LARP_CARRIERS", "LARP_CARRIER_SMALL_WORDS", "LARP_CARRIER_MAX_WORDS", "LARP_CARRIER_MAX_SEGMENTS",

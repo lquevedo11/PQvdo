@@ -8,8 +8,8 @@
 //! no other cost of Ultra's, no code of the title's and no shader changed. The switches were
 //! found by Beer and came by way of larp-more-better and @freyandere (VODKA #5090).
 
-pub(super) const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-pub(super) const TABLE: u32 = 0x06b4_d760;
+pub(crate) const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const TABLE: u32 = 0x06b4_d760;
 const ROW: usize = 0x100;
 pub(super) const SIZE: usize = ROW * 4;
 const RANGES: [usize; 3] = [0x80, 0x90, 0xa0];

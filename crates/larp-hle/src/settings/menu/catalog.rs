@@ -441,6 +441,8 @@ options! {
         "anisotropic_filtering" => row("16x anisotropic filtering",
             "Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game's own, lower levels. Applies \
              after a restart, which prepares some shaders again."),
+        "ray_detail" => row("Ray tracing detail",
+            "Light: shorter rays and fewer reflections on rough surfaces, for more FPS when the graphics card is the limit. Applies after a restart."),
         "full_reflections" => row("Full-detail reflections",
             "Reflections in water and glass look sharper. Costs some FPS. Applies after a restart."),
         "draw_scale" => row("Draw distance",
@@ -753,6 +755,8 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "boost") => "Boost",
         (_, "mini") => "Mini",
         (_, "simple") => "Simple",
+        ("ray_detail", "light") => "Light",
+        ("ray_detail", "full") => "Complete",
         (_, "full") => "Full",
         ("texture_sharpness", "sharp") => "Sharp",
         ("texture_sharpness", "soft") => "Soft",

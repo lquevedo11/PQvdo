@@ -550,7 +550,7 @@ fn ours(def: &Setting, value: Option<f64>) {
                 ScreenEffect::Vignette => larp_gpu::shader_cache::ask_vignette(kept),
                 ScreenEffect::DarkEdges => larp_gpu::shader_cache::ask_dark_edges(kept),
                 ScreenEffect::HeatHaze => larp_gpu::shader_cache::ask_heat_haze(kept),
-                ScreenEffect::AimVignette => {}
+                ScreenEffect::AimVignette | ScreenEffect::RayDetail => {}
             }
         }
         // Borderless fullscreen by default unless windowed is chosen.
