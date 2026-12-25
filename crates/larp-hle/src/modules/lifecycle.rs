@@ -346,13 +346,7 @@ fn end() {
     larp_core::logging::shutdown();
     // Polar (só na versão de coleta do PGO): TerminateProcess pula a gravação da medição.
     #[cfg(polar_pgo_gen)]
-    {
-        unsafe extern "C" {
-            fn __llvm_profile_write_file() -> i32;
-        }
-        // SAFETY: rotina do runtime de perfil do LLVM, ligada por -C profile-generate.
-        unsafe { __llvm_profile_write_file() };
-    }
+    crate::pgo::grava();
     if clean {
         // SAFETY: end this process normally so the Wine host exit handlers
         // can commit NVIDIA's driver shader cache (#3842).

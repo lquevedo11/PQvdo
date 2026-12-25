@@ -307,31 +307,13 @@ enum Console {
 }
 
 fn main() -> Result<()> {
-    // Polar (só na versão de coleta do PGO): grava a medição a cada 2 min, para não perdê-la se o jogo cair.
-    #[cfg(polar_pgo_gen)]
-    {
-        unsafe extern "C" {
-            fn __llvm_profile_write_file() -> i32;
-            fn __llvm_profile_set_filename(name: *const std::ffi::c_char);
-        }
-        // O runtime do LLVM não cria a pasta: sem ela, a medição inteira se perde calada.
-        if let Err(e) = std::fs::create_dir_all("C:/PolarBuild/pgo-data") {
-            eprintln!("medição do PGO: a pasta C:/PolarBuild/pgo-data não pôde ser criada: {e}");
-        }
-        // Sem %m: o nome padrão (default_%m) soma o arquivo a cada gravação e a medição estoura.
-        // SAFETY: texto terminado em zero e estático, como o runtime pede.
-        unsafe { __llvm_profile_set_filename(c"C:/PolarBuild/pgo-data/polar-%p.profraw".as_ptr()) };
-        std::thread::spawn(|| {
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(120));
-                // SAFETY: rotina do runtime de perfil do LLVM, ligada por -C profile-generate.
-                unsafe { __llvm_profile_write_file() };
-            }
-        });
-    }
     #[cfg(windows)]
     tune_allocator();
     let cli = Cli::try_parse();
+    #[cfg(polar_pgo_gen)]
+    if cli.as_ref().is_ok_and(|cli| cli.command.starts_title()) {
+        larp_hle::pgo::inicia();
+    }
     // The title's 32-bit graphics heap needs 185 MB in one piece below 4 GB.
     // Keep its place before the log's thread, the mods, the title's images
     // and the drivers can take it. Nothing but a run of the title needs it.

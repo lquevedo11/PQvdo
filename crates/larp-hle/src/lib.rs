@@ -21,6 +21,8 @@ pub mod mapmark;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
+#[cfg(polar_pgo_gen)]
+pub mod pgo;
 pub mod population;
 mod registry;
 pub mod rainrange;
