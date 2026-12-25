@@ -32,6 +32,9 @@ static CRITICAL: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 const LOW_RAM_RETRIM_BYTES: u64 = 2 << 30;
 const PRESSURE_RETRIM_COOLDOWN_MS: u64 = 60_000;
+/// Polar: with nothing mapped at the last look. A walk alone is cheap (24 to
+/// 222 ms on the idle worker), and what it can find is up to 8 GB of a 16 GB PC.
+const UNMAPPED_LOOK_COOLDOWN_MS: u64 = 10_000;
 static LAST_PRESSURE_RETRIM_MS: AtomicU64 = AtomicU64::new(0);
 /// When the worker's cooldown ends ([`BurstTimer::cool_down`]).
 static RESTED_MS: AtomicU64 = AtomicU64::new(0);
@@ -97,6 +100,7 @@ fn try_request_pressure_retrim(
     preloading: bool,
     headroom: Option<(u64, u64)>,
     now_ms: u64,
+    cooldown_ms: u64,
     last_ms: &AtomicU64,
 ) -> bool {
     if preloading {
@@ -111,7 +115,7 @@ fn try_request_pressure_retrim(
     let stamp = now_ms.max(1);
     loop {
         let prev = last_ms.load(Ordering::Acquire);
-        if prev != 0 && now_ms.saturating_sub(prev) < PRESSURE_RETRIM_COOLDOWN_MS {
+        if prev != 0 && now_ms.saturating_sub(prev) < cooldown_ms {
             return false;
         }
         if last_ms
@@ -131,21 +135,28 @@ fn try_request_pressure_retrim(
 /// Returns whether it asked for a pass that starts now: `crate::ram` gives
 /// that pass a head start over what the layer would have to make again. One
 /// that has to wait for the cooldown after another gets none.
+///
+/// Polar: `last_mapped_mb` only moves at a look, so a cache the driver mapped
+/// after the last one stays unseen. Zero therefore asks for a look, without a
+/// head start, as there may be nothing to trim.
 pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) -> bool {
-    if let Some(worker) = WORKER.get()
-        && last_mapped_mb() != 0
-        && try_request_pressure_retrim(
-            crate::pipeline::recovering_preloads(),
-            headroom,
-            crate::host::now_ms(),
-            &LAST_PRESSURE_RETRIM_MS,
-        )
-        && request_retrim(false)
-    {
-        worker.unpark();
-        return crate::host::now_ms() >= RESTED_MS.load(Ordering::Relaxed);
+    let Some(worker) = WORKER.get() else { return false };
+    let mapped = last_mapped_mb() != 0;
+    let cooldown_ms = if mapped { PRESSURE_RETRIM_COOLDOWN_MS } else { UNMAPPED_LOOK_COOLDOWN_MS };
+    if !try_request_pressure_retrim(
+        crate::pipeline::recovering_preloads(),
+        headroom,
+        crate::host::now_ms(),
+        cooldown_ms,
+        &LAST_PRESSURE_RETRIM_MS,
+    ) {
+        return false;
     }
-    false
+    let asked = if mapped { request_retrim(false) } else { request_check(&PENDING, false) };
+    if asked {
+        worker.unpark();
+    }
+    asked && mapped && crate::host::now_ms() >= RESTED_MS.load(Ordering::Relaxed)
 }
 
 fn take_retrim(look: Option<u32>) -> bool {
@@ -2211,28 +2222,33 @@ mod tests {
     fn low_ram_retrim_requires_low_physical_ram_outside_preload_and_respects_cooldown() {
         let gib = 1u64 << 30;
         let last = AtomicU64::new(0);
-        assert!(!try_request_pressure_retrim(true, Some((8 * gib, gib)), 10_000, &last));
+        assert!(!try_request_pressure_retrim(true, Some((8 * gib, gib)), 10_000, PRESSURE_RETRIM_COOLDOWN_MS, &last));
         assert_eq!(last.load(Ordering::Relaxed), 0);
-        assert!(!try_request_pressure_retrim(false, None, 10_000, &last));
+        assert!(!try_request_pressure_retrim(false, None, 10_000, PRESSURE_RETRIM_COOLDOWN_MS, &last));
         // Commit-only pressure must not re-trim file-backed DXCache pages.
-        assert!(!try_request_pressure_retrim(false, Some((512 << 20, 4 * gib)), 10_000, &last));
-        assert!(!try_request_pressure_retrim(false, Some((8 * gib, LOW_RAM_RETRIM_BYTES)), 10_000, &last));
+        assert!(!try_request_pressure_retrim(false, Some((512 << 20, 4 * gib)), 10_000, PRESSURE_RETRIM_COOLDOWN_MS, &last));
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, LOW_RAM_RETRIM_BYTES)), 10_000, PRESSURE_RETRIM_COOLDOWN_MS, &last));
         assert_eq!(last.load(Ordering::Relaxed), 0);
 
         // Low physical RAM outside preloading triggers once, then respects cooldown.
-        assert!(try_request_pressure_retrim(false, Some((8 * gib, 3 * gib / 2)), 10_000, &last));
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, 3 * gib / 2)), 10_000, PRESSURE_RETRIM_COOLDOWN_MS, &last));
         assert_eq!(last.load(Ordering::Relaxed), 10_000);
-        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 69_999, &last));
-        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 70_000, &last));
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 69_999, PRESSURE_RETRIM_COOLDOWN_MS, &last));
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 70_000, PRESSURE_RETRIM_COOLDOWN_MS, &last));
         assert_eq!(last.load(Ordering::Relaxed), 70_000);
+
+        // Polar: with nothing seen mapped the next look comes sooner, never back to back.
+        let low = Some((8 * gib, gib));
+        assert!(!try_request_pressure_retrim(false, low, 79_999, UNMAPPED_LOOK_COOLDOWN_MS, &last));
+        assert!(try_request_pressure_retrim(false, low, 80_000, UNMAPPED_LOOK_COOLDOWN_MS, &last));
 
         // An early t = 0 stamp still activates the cooldown window.
         let zero_last = AtomicU64::new(0);
-        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 0, &zero_last));
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 0, PRESSURE_RETRIM_COOLDOWN_MS, &zero_last));
         assert_eq!(zero_last.load(Ordering::Relaxed), 1);
-        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 0, &zero_last));
-        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 500, &zero_last));
-        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 60_001, &zero_last));
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 0, PRESSURE_RETRIM_COOLDOWN_MS, &zero_last));
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 500, PRESSURE_RETRIM_COOLDOWN_MS, &zero_last));
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 60_001, PRESSURE_RETRIM_COOLDOWN_MS, &zero_last));
 
         // A pass asked for right after another waits, so it gets no head
         // start, whether the other trimmed anything or not.
