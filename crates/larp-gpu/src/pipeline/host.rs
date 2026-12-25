@@ -1064,7 +1064,7 @@ impl FirstBind {
     }
 
     #[cfg(test)]
-    fn done(&self) -> bool {
+    pub(super) fn done(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Acquire)
     }
 }
@@ -1574,8 +1574,9 @@ impl HostPipeline {
 impl HostPipeline {
     /// The pipeline a dispatch under `token` runs: the raw form while the frame is raw.
     #[inline]
-    pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> &ID3D12PipelineState {
-        self.raw.as_ref().and_then(|raw| raw.bound(token)).unwrap_or(&self.pso)
+    pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> (&ID3D12PipelineState, &FirstBind) {
+        self.raw.as_ref().and_then(|raw| raw.bound(token))
+            .map_or((&self.pso, &self.first_bind), |(pso, first)| (pso, first))
     }
 
     pub(crate) fn raw_program(&self) -> Option<u64> {
@@ -1595,7 +1596,7 @@ impl HostPipeline {
         pso: usize,
     ) {
         use crate::rrraw::state::{BootNote, Taint, boot_note, note_bound, taint};
-        let sibling = self.raw.as_ref().and_then(|raw| raw.bound(token)).is_some_and(|raw| raw.as_raw() as usize == pso);
+        let sibling = self.raw.as_ref().and_then(|raw| raw.bound(token)).is_some_and(|(raw, _)| raw.as_raw() as usize == pso);
         match boot {
             Some(frame) => boot_note(list, frame, BootNote::Dispatch { program, sibling }),
             None if sibling => note_bound(program, token),

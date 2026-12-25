@@ -497,7 +497,7 @@ const PAIRS: &[(&str, &str)] = &[
     ("Long shadows", "Sombras longas"),
     ("Lets objects cast long shadows.", "Deixa objetos projetarem sombras longas."),
     ("Particle shadows", "Sombras de partículas"),
-    ("Lets particles cast shadows.", "Deixa partículas projetarem sombras."),
+    ("Lets particles cast shadows. Takes effect at next start.", "Deixa partículas projetarem sombras. Vale no próximo início."),
     ("Soft shadows", "Sombras suaves"),
     ("Quality of the soft edges of shadows.", "Qualidade das bordas suaves das sombras."),
     // Advanced: lighting

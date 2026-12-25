@@ -4516,7 +4516,7 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
 
 /// How often the table of title buffers was opened for a change
 /// ([`buffers_mut`]).
-static OPENED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static OPENED: AtomicU64 = AtomicU64::new(0);
 
 /// An answer of [`lookup`] a thread keeps: while the table is as it was
 /// (`opened`), every ask `[address, end)` with `from <= address < until` and

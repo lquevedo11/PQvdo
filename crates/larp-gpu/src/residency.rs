@@ -89,6 +89,16 @@ fn priority(
     }
 }
 
+pub(crate) fn frame_texture(device: &ID3D12Device, resource: &ID3D12Resource) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    if *ENABLED.get_or_init(|| std::env::var("LARP_RESIDENCY_PRIORITY").is_ok_and(|v| v.trim() == "1"))
+        && crate::cardmem::tight_budget()
+    {
+        priority(device, resource, "frame textures", Some(D3D12_RESIDENCY_PRIORITY_HIGH), &FIRST);
+    }
+}
+
 fn heap_class(active: bool) -> Option<D3D12_RESIDENCY_PRIORITY> {
     priority_enabled().then_some(if active {
         D3D12_RESIDENCY_PRIORITY_HIGH

@@ -260,7 +260,7 @@ fn thread_sample_matches_the_process_id_and_stays_within_its_record() {
 /// this process, in percent of one processor (near 100% that thread is what
 /// holds the frame rate back). `None` until two readings a second apart.
 /// The thread percentage needs at least one thread common to both readings.
-fn cpu_percent() -> Option<Cpu> {
+pub(crate) fn cpu_percent() -> Option<Cpu> {
     use std::sync::Mutex;
 
     /// One reading: when, this process's kernel + user time, and the PC's

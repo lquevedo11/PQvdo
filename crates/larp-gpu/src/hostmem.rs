@@ -188,6 +188,11 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         desc.Width.next_multiple_of(64 << 10)
     } else {
         let Some(host) = crate::host::host() else { return };
+        if matches!(pool, Pool::FrameGen | Pool::RayReconstruction | Pool::Sharpen)
+            && place_of(heap) == Place::Card
+        {
+            crate::residency::frame_texture(&host.device, resource);
+        }
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };

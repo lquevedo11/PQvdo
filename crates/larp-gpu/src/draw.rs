@@ -12,6 +12,9 @@ use std::collections::hash_map::Entry as HashEntry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(crate) static EPOCH_CHANGES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SCOPE_CHANGES: AtomicU64 = AtomicU64::new(0);
+
 use larp_shader::{ResourceType, RootType, UsedResource};
 
 use crate::askwhy::{Ask, Who};
@@ -800,6 +803,7 @@ pub(crate) struct State {
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
+    half_target: bool,
     depth: usize,
     /// The bound targets as one number, for the zones of the card's time
     /// (`crate::cardzones::mark`): another set, another zone.
@@ -2945,6 +2949,9 @@ impl PromotedStageCache {
             && self.epoch.live_serial == epoch.live_serial
             && self.epoch.heap_key == epoch.heap_key;
         self.epoch = epoch;
+        if !same_base && self.generation != 0 {
+            EPOCH_CHANGES.fetch_add(1, Ordering::Relaxed);
+        }
         if !same_base || self.generation == 0 {
             self.bump_generation();
         }
@@ -4601,6 +4608,7 @@ impl TransientTableCache {
             } else {
                 TransientEvent::Scope.note();
             }
+            SCOPE_CHANGES.fetch_add(1, Ordering::Relaxed);
         }
         self.generation = self.generation.wrapping_add(1);
         // Allocate one slab at first use. Retain it across list resets.
@@ -7117,6 +7125,7 @@ impl State {
             vertex_end,
             index,
             targets,
+            half_target,
             depth,
             targets_key,
             depth_state,
@@ -7234,6 +7243,7 @@ impl State {
         debug_assert_eq!(*vertex, [VertexView::default(); 32]);
         *index = IndexView::default();
         targets.reuse();
+        *half_target = false;
         *depth = 0;
         *targets_key = 0;
         *depth_state = 0;
@@ -7394,6 +7404,7 @@ impl State {
             vertex_end,
             index,
             targets,
+            half_target,
             depth,
             targets_key,
             depth_state,
@@ -7532,6 +7543,7 @@ impl State {
         debug_assert_eq!(*vertex, [VertexView::default(); 32]);
         *index = IndexView::default();
         targets.reuse();
+        *half_target = false;
         *depth = 0;
         *targets_key = 0;
         *depth_state = 0;
@@ -8049,6 +8061,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        let was_half = std::mem::take(&mut self.half_target);
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         let collect_rr = crate::rr::gbuffer::active(self.target_handles.len(), self.depth_view.is_some());
@@ -8077,6 +8090,9 @@ impl State {
                 let fmt = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
                 gb_slots.push((record.resource as usize, fmt));
             }
+            if self.targets.is_empty() {
+                self.half_target = crate::uihalf::is_halved(texture);
+            }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -8087,6 +8103,9 @@ impl State {
         let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
+            if self.targets.is_empty() {
+                self.half_target = crate::uihalf::is_halved(texture);
+            }
             self.depth = record.resource as usize;
             let dd = record.depth_desc();
             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
@@ -8112,6 +8131,39 @@ impl State {
             )
         };
         self.scratch.rtvs = rtvs;
+        if was_half != self.half_target && !self.pending_replay {
+            self.send_viewports(list);
+            if !self.quad_hidden {
+                self.send_scissors(list);
+            }
+        }
+    }
+
+    fn send_viewports(&self, list: &HostList) {
+        if self.viewports.is_empty() {
+            return;
+        }
+        if self.half_target && crate::uihalf::exceeds(&self.viewports) {
+            let half: smallvec::SmallVec<[_; 8]> = self.viewports.iter().map(crate::uihalf::viewport).collect();
+            crate::draw::viewports(list, &half);
+        } else {
+            crate::draw::viewports(list, &self.viewports);
+        }
+    }
+
+    fn send_scissors(&self, list: &HostList) {
+        if !self.scissors.is_empty() {
+            Self::send_rects(list, &self.scissors, self.half_target && crate::uihalf::exceeds(&self.viewports));
+        }
+    }
+
+    fn send_rects(list: &HostList, rects: &[RECT], scaled: bool) {
+        if scaled {
+            let half: smallvec::SmallVec<[_; 8]> = rects.iter().map(crate::uihalf::rectangle).collect();
+            crate::draw::scissors(list, &half);
+        } else {
+            crate::draw::scissors(list, rects);
+        }
     }
 
     /// The bound targets for a zone's name (`crate::cardzones`): the size
@@ -8142,13 +8194,16 @@ impl State {
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         if !self.pending_replay {
-            crate::draw::viewports(list, viewports);
+            self.send_viewports(list);
+            if self.half_target && !self.quad_hidden {
+                self.send_scissors(list);
+            }
         }
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         if self.note_scissors(rects) {
-            crate::draw::scissors(list, rects);
+            self.send_scissors(list);
         }
     }
 
@@ -8275,10 +8330,10 @@ impl State {
         }
         self.dirty_targets = false;
         if !self.viewports.is_empty() {
-            crate::draw::viewports(list, &self.viewports);
+            self.send_viewports(list);
         }
         if !self.scissors.is_empty() {
-            crate::draw::scissors(list, &self.scissors);
+            self.send_scissors(list);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -8553,8 +8608,9 @@ impl State {
             return false;
         }
         // After the bind, which replays the title's own.
+        let scaled = self.half_target && crate::uihalf::exceeds(&self.viewports);
         if let Some(rects) = self.quad_scissors(hidden) {
-            crate::draw::scissors(list, rects);
+            Self::send_rects(list, rects, scaled);
         }
         if !self.input_buffers(list, p.slots, indexed) {
             #[cfg(feature = "diagnostics")]
@@ -8846,7 +8902,7 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         let token = if compute && crate::rrraw::armed() { self.raw_bind_token(p) } else { crate::rrraw::state::Token::STOCK };
-        let pso = p.bound_pso(token);
+        let (pso, first_bind) = p.bound_pso(token);
         if self.host_pipeline != pso.as_raw() as usize {
             let list_id = list.id();
             if self.kept_list != list_id {
@@ -8858,7 +8914,7 @@ impl State {
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
             // not run on two threads at once (`FirstBind`, #2624).
             let set_pipeline = || {
-                p.first_bind.run(pso.as_raw() as usize, || unsafe { l.SetPipelineState(pso) })
+                first_bind.run(pso.as_raw() as usize, || unsafe { l.SetPipelineState(pso) })
             };
             if let Some(trace) = &p.bind_trace {
                 let (bind, elapsed_us) = if compute {

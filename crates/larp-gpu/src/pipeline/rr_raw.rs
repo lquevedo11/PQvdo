@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::host::Stage;
+use super::host::{FirstBind, Stage};
 use crate::rrraw::state::{Refusal, SiblingResult, Token};
 
 const KEEP_SLOTS: usize = 4;
@@ -44,6 +44,18 @@ impl<T> KeepSlots<T> {
     }
 }
 
+#[test]
+fn raw_slots_have_independent_first_binds() {
+    let slots = KeepSlots::new();
+    for key in [1, 2] {
+        assert!(matches!(slots.fill(key, || Ok(FirstBind::default())), Some(Ok(()))));
+    }
+    let first = slots.made(1).unwrap();
+    first.run(0x100, || {});
+    assert!(!slots.made(2).unwrap().done());
+    assert!(std::ptr::eq(first, slots.made(1).unwrap()));
+}
+
 fn raw_key(program: u64, keep: u16) -> u16 {
     if program == crate::rrraw::state::CULL { keep } else { 0 }
 }
@@ -51,7 +63,7 @@ fn raw_key(program: u64, keep: u16) -> u16 {
 pub(crate) struct RawSibling {
     pub(crate) program: u64,
     device: ID3D12Device,
-    made: KeepSlots<ID3D12PipelineState>,
+    made: KeepSlots<(ID3D12PipelineState, FirstBind)>,
 }
 
 pub(crate) fn program_of(stage: &Stage) -> Option<u64> {
@@ -72,13 +84,15 @@ impl RawSibling {
     }
 
     #[inline]
-    pub(crate) fn bound(&self, token: Token) -> Option<&ID3D12PipelineState> {
+    pub(crate) fn bound(&self, token: Token) -> Option<&(ID3D12PipelineState, FirstBind)> {
         self.made.made(token.raw.then(|| raw_key(self.program, token.knobs.keep))?)
     }
 
     pub(crate) fn make(&self, stage: &Stage, root: &ID3D12RootSignature, keep: u16) {
         let key = raw_key(self.program, keep);
-        if let Some(result) = self.made.fill(key, || made(stage, &self.device, root, keep)) {
+        if let Some(result) = self.made.fill(key, || {
+            made(stage, &self.device, root, keep).map(|pso| (pso, FirstBind::default()))
+        }) {
             crate::rrraw::state::note_sibling(self.program, keep, result);
         }
     }

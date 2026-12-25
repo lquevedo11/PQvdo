@@ -6,6 +6,7 @@ A Polar é uma versão modificada, em dezembro de 2026, destes dois projetos. El
 - **[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better)** 0.8.1 (`82a3657`), sobre o [larp-frontier](https://git.gtahub.st/cuddlyblanket/larp-frontier) de CuddlyBlanket: `hair.rs`, `weather.rs`, `poolfull.rs`, `crashguard.rs`, `recguard.rs`, `insertq_thunk.rs`, a memória sob demanda, `spinfix.rs` (esperas curtas) e `occlusion.rs` (o teste de visibilidade em AVX2).
 - **davemathews12** (larp-more-better #740): `reserve.rs`, a memória da placa pedida como mínimo ao Windows, ideia do [clancy-larp](https://github.com/ka1qux/clancy-larp) 1.10.
 - **[LarpSandwich Native](https://git.gtahub.st/MochaMishu/LarpSandwich_Native)** 0.1.7-beta: `driver_threads.rs`, que deixa o trabalho de fundo do driver em um núcleo só.
+- Polar 0.3.1 — adaptação de `uihalf.rs` e das integrações de criação, limpeza, resolução e desenho da Beddie 2.0 (faernn), derivadas de `ui_half.rs` da AMER (MorizBrasco). A prioridade opcional de residência segue a ideia da Beddie com seleção restrita na Polar. GPL-3.0-or-later. O resumo de CPU reutiliza o leitor do painel da Polar.
 - **[Beddie](https://github.com/faernn/beddie-port)** 2.0 (`29333c1`), de faernn: a regra dos quatro tradutores para processadores 4P+4E e os blocos de memória da placa feitos antes da hora, esta uma ideia do [larp-dilih](https://github.com/RicerBoy/DropItLikeItsHot).
 - **[AMER](https://github.com/MorizBrasco/amer)** 5.2.7, de MorizBrasco, por meio da Beddie: os valores do ray tracing leve (`light_rays.rs`).
 

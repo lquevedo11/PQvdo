@@ -84,6 +84,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+pub mod uihalf;
 mod driver_threads;
 mod drivercache;
 pub mod dxgi;

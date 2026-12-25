@@ -3252,7 +3252,7 @@ fn card_clock_enabled() -> bool {
     cfg!(feature = "diagnostics")
         || *FORCE.get_or_init(|| {
             crate::pipeline::evidence::session().is_some()
-                || std::env::var("LARP_CARD_CLOCK").is_ok_and(|v| v.trim() == "1")
+                || crate::enabled_by_default("LARP_CARD_CLOCK")
         })
         || crate::overlay::advisor::mode() != crate::overlay::advisor::Mode::Off
         || crate::overlay::shown()
@@ -22383,6 +22383,8 @@ struct Meter {
     card_copies: u64,
     card_barriers: u64,
     logged: std::time::Instant,
+    present_parts_us: [u64; 3],
+    queue_ms: [f64; 2],
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
     /// ([`Meter::intervals_line`]).
@@ -22416,6 +22418,8 @@ impl Meter {
             card_copies: inline_card_copies(),
             card_barriers: inline_card_barriers(),
             logged: now,
+            present_parts_us: [0; 3],
+            queue_ms: [0.0; 2],
             presented: None,
             intervals: Vec::new(),
             gate: Default::default(),
@@ -22723,6 +22727,10 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         let gpu_percent = card_clock_line(frames, ms);
+        if gpu_percent.is_finite() {
+            self.queue_ms[0] += ms * frames;
+            self.queue_ms[1] += ms * frames * gpu_percent / 100.0;
+        }
         evidence_sample(interval_frames, interval_draws, dropped_count, indirect_count, gpu_percent);
         crate::overlay::perf::second(gpu_percent, copy_mb);
         crate::hostmem::second();
@@ -22797,6 +22805,27 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let [wall, busy] = std::mem::take(&mut self.queue_ms);
+            let [before, dxgi, calls] = std::mem::take(&mut self.present_parts_us);
+            let scale = 1000.0 * calls.max(1) as f64;
+            let load = crate::overlay::perf::cpu_percent();
+            let unnamed = crate::cardmem::figures().map(|f| {
+                let accounted = crate::hostmem::now().total(crate::hostmem::Place::Card);
+                (f.used as i64 - accounted as i64) / (1 << 20)
+            });
+            tracing::info!(
+                gpu_busy_pct = ?(wall > 0.0).then(|| 100.0 * busy / wall),
+                gpu_idle_ms = ?(wall > 0.0).then_some(wall - busy),
+                present_before_ms = before as f64 / scale,
+                present_dxgi_ms = dxgi as f64 / scale,
+                calls, unnamed_mb = ?unnamed, allocators = crate::allocators::alive(),
+                cpu_pct = ?load.as_ref().map(|c| c.own), pc_pct = ?load.as_ref().map(|c| c.pc),
+                busiest_pct = ?load.and_then(|c| c.busiest_thread),
+                epoch_changes = crate::draw::EPOCH_CHANGES.swap(0, Ordering::Relaxed),
+                scope_changes = crate::draw::SCOPE_CHANGES.swap(0, Ordering::Relaxed),
+                opened_total = crate::shadow::OPENED.load(Ordering::Relaxed),
+                "Polar: filas, apresentação e memória"
+            );
             self.intervals_line();
             crate::submitahead::line(frames);
             crate::reflex::line();
@@ -23304,7 +23333,12 @@ impl Host {
                 };
                 crate::reflex::present_call_end(reflex_frame);
                 presented(hr);
-                note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
+                let total = present_t0.elapsed().as_micros() as u64;
+                let before = entry.duration_since(present_t0).as_micros() as u64;
+                p.meter.present_parts_us[0] += before;
+                p.meter.present_parts_us[1] += total.saturating_sub(before);
+                p.meter.present_parts_us[2] += 1;
+                note_hitch_us(HITCH_PRESENT, total);
                 if let Some(arrival) = arrival {
                     arrival.finish(entry, hr.0 == 0, &mut p.meter.gate);
                 }

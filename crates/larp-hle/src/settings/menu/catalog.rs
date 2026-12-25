@@ -585,7 +585,7 @@ options! {
         "shadow_alpha_tinted_shadows" => row("Tinted shadows", "Lets see-through surfaces tint their shadows."),
         "shadow_grass_shadows" => row("Grass shadows", "Quality of shadows cast by grass."),
         "shadow_long_shadows" => row("Long shadows", "Lets objects cast long shadows."),
-        "shadow_particle_shadows" => row("Particle shadows", "Lets particles cast shadows."),
+        "shadow_particle_shadows" => row("Particle shadows", "Lets particles cast shadows. Takes effect at next start."),
         "shadow_soft_shadows" => row("Soft shadows", "Quality of the soft edges of shadows."),
     }
     LIGHTING("Lighting and fog") {

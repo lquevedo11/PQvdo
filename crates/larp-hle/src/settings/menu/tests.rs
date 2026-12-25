@@ -347,6 +347,11 @@ fn ray_traced_local_shadows_wait_for_restart_in_both_directions() {
     waits_for_restart("rt_local_shadows", 0x58c);
 }
 
+#[test]
+fn particle_shadows_wait_for_restart_in_both_directions() {
+    waits_for_restart("shadow_particle_shadows", 0x5a9);
+}
+
 fn waits_for_restart(key: &str, at: usize) {
     use crate::settings::{BLOCK_SIZE, applying, load};
     use std::sync::atomic::Ordering;
@@ -365,9 +370,10 @@ fn waits_for_restart(key: &str, at: usize) {
     };
     load(path.clone());
     assert_eq!(apply(0), 0);
+    let (high, on, off) = if key == "shadow_particle_shadows" { (1, "on", "off") } else { (3, "ultra", "low") };
     for (choice, saved, title, current, next) in [
-        (Some(3), "ultra", 0, 0, 3),
-        (Some(0), "low", 1, 3, 0),
+        (Some(high as usize), on, 0, 0, high),
+        (Some(0), off, 1, high, 0),
         (None, "default", 1, 0, 1),
     ] {
         {

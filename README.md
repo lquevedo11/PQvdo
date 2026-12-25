@@ -1,4 +1,4 @@
-# Polar 0.3.1 (em preparo)
+# Polar 0.3.1
 
 Camada de compatibilidade que roda no PC a versão de Xbox Series de GTA VI. For Padre Quevedo.
 
@@ -10,7 +10,11 @@ A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 
 
 Só o código, ainda sem programas para baixar. A versão pronta para usar é a do ramo [polar-0.3.0](https://github.com/lquevedo11/PQvdo/tree/polar-0.3.0).
 
-O que já mudou da 0.3.0:
+Mudanças desde a 0.3.0
+
+- Sombras de partículas passam a valer no próximo início. Cada variante de reflexos brutos protege a primeira ligação ao driver separadamente.
+- O log resume CPU, filas da placa, apresentação e memória a cada cinco segundos. O veredito repetitivo dos reflexos fica no nível DEBUG.
+- Dois testes opcionais vêm desligados. `LARP_UI_HALF=1` reduz alvos elegíveis da interface em saídas de até 1080p com memória compartilhada entre alvos. Pode afetar mapa e textos. `LARP_RESIDENCY_PRIORITY=1` eleva a prioridade de texturas dedicadas de geração de quadros, reconstrução e nitidez com orçamento apertado.
 
 - Em processador com núcleos P e E (Core 5 210H), o trabalho de fundo do driver não fica mais preso a dois núcleos E. É o principal suspeito de uma queda dentro do driver da NVIDIA (621.47); falta confirmar jogando. `LARP_DRIVER_THREADS=1` prende de novo. No Ryzen nada muda.
 

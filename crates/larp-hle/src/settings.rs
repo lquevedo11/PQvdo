@@ -931,6 +931,8 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
             None => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
+        let (width, height) = o.env.as_ref().map_or((0, 0), |(_, v)| size_of(*v));
+        larp_gpu::uihalf::set_output(width, height);
     }
     *state() = Some(State {
         path,

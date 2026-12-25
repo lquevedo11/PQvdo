@@ -900,7 +900,7 @@ impl BeerWork {
             if self.stamp_logged.replace(verdict) == Some(verdict) {
                 return;
             }
-            tracing::info!(
+            tracing::debug!(
                 frame = self.frame.sequence, generation = self.frame.generation,
                 serial = self.frame.id, matched, raw, energy = self.completed.energy,
                 layers_ok, layers_attempted,

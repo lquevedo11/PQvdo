@@ -2294,6 +2294,10 @@ extern "system" fn clear_rtv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
+    let scaled: Option<smallvec::SmallVec<[_; 8]>> = rects
+        .filter(|_| crate::uihalf::is_halved(texture))
+        .map(|rs| rs.iter().map(crate::uihalf::rectangle).collect());
+    let rects = scaled.as_deref().or(rects);
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         // SAFETY: a live resource.
@@ -2343,6 +2347,10 @@ extern "system" fn clear_dsv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
+    let scaled: Option<smallvec::SmallVec<[_; 8]>> = rects
+        .filter(|_| crate::uihalf::is_halved(texture))
+        .map(|rs| rs.iter().map(crate::uihalf::rectangle).collect());
+    let rects = scaled.as_deref().or(rects);
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         // SAFETY: a live resource.
