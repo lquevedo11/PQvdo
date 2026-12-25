@@ -350,6 +350,7 @@ fn main() -> Result<()> {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         build = std::hint::black_box(BUILD_ID),
+        commit = env!("POLAR_COMMIT"),
         "polar build"
     );
     if let Some(low_memory) = low_memory {

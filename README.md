@@ -1,4 +1,4 @@
-# Polar 0.3.1
+# Polar 0.3.2
 
 Camada de compatibilidade que roda no PC a versão de Xbox Series de GTA VI. For Padre Quevedo.
 
@@ -6,17 +6,33 @@ Aqui não há jogo, nem arquivo do jogo: só o programa e o código dele. É pre
 
 A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 0.8.1, do LarpSandwich Native 0.1.7-beta e da Beddie 2.0. O que mudou e quem fez cada parte está em [CREDITOS.md](CREDITOS.md). Licença [GPL-3.0-or-later](LICENSE), a mesma dos projetos de origem, sem garantia.
 
-## Situação
+## Baixar
 
-Só o código, ainda sem programas para baixar. A versão pronta para usar é a do ramo [polar-0.3.0](https://github.com/lquevedo11/PQvdo/tree/polar-0.3.0).
+| Arquivo | Para que serve |
+| --- | --- |
+| [Polar-0.3.2-ryzen.zip](programas/Polar-0.3.2-ryzen.zip) | Para Ryzen 5000 (Zen 3). |
+| [Polar-0.3.2-intel.zip](programas/Polar-0.3.2-intel.zip) | Para Core de 13ª geração ou Core 5 210H. |
 
-Mudanças desde a 0.3.0
+O passo a passo está no LEIA-ME de cada zip.
 
-- Sombras de partículas passam a valer no próximo início. Cada variante de reflexos brutos protege a primeira ligação ao driver separadamente.
-- O log resume CPU, filas da placa, apresentação e memória a cada cinco segundos. O veredito repetitivo dos reflexos fica no nível DEBUG.
-- Dois testes opcionais vêm desligados. `LARP_UI_HALF=1` reduz alvos elegíveis da interface em saídas de até 1080p com memória compartilhada entre alvos. Pode afetar mapa e textos. `LARP_RESIDENCY_PRIORITY=1` eleva a prioridade de texturas dedicadas de geração de quadros, reconstrução e nitidez com orçamento apertado.
+## O que mudou da 0.3.1
 
-- Em processador com núcleos P e E (Core 5 210H), o trabalho de fundo do driver não fica mais preso a dois núcleos E. É o principal suspeito de uma queda dentro do driver da NVIDIA (621.47); falta confirmar jogando. `LARP_DRIVER_THREADS=1` prende de novo. No Ryzen nada muda.
+| Mudança | Onde |
+| --- | --- |
+| Com pouca RAM, procura o cache da NVIDIA mesmo quando a última busca não achou nada | `drivercache.rs` |
+| O registro de congelamento separa a espera pela vez (`FirstBindWait`) da chamada ao driver (`SetPipelineState`) | `stall.rs`, `pipeline/host.rs` |
+| `FirstBind` também nos passes da própria camada | `indirect.rs`, `rrraw/indirect.rs` |
+| Coletor do PGO: um arquivo por gravação, só com o jogo | `larp-hle/src/pgo.rs` |
+| O log mostra o commit de que o programa saiu | `apps/larp/build.rs`, `compilar.sh` |
+
+As causas do congelamento de 9,8 s e da queda da 0.3.0 não estão provadas: são mitigações e diagnóstico.
+
+## O que já vinha da 0.3.1
+
+- Em processador com núcleos P e E (Core 5 210H), o trabalho de fundo do driver não fica preso a dois núcleos E. `LARP_DRIVER_THREADS=1` prende de novo. No Ryzen nada muda.
+- Sombras de partículas valem no próximo início. Cada variante de reflexos brutos protege a primeira ligação ao driver separadamente.
+- O log resume CPU, filas da placa, apresentação e memória a cada cinco segundos.
+- Dois testes opcionais vêm desligados. `LARP_UI_HALF=1` reduz alvos da interface em saídas de até 1080p e pode afetar mapa e textos. `LARP_RESIDENCY_PRIORITY=1` eleva a prioridade de texturas da geração de quadros, da reconstrução e da nitidez com orçamento apertado.
 
 ## Compilar
 
@@ -51,7 +67,7 @@ O PGO é uma compilação guiada por uma medição do jogo rodando. São três p
 
 1. `compilar.sh ryzen medicao` faz a versão de medição. Ela é mais lenta que a normal.
 2. Jogar de 20 a 30 minutos com ela. As medições ficam em `C:\PolarBuild\pgo-data`.
-3. Juntar com `llvm-profdata merge -o polar.profdata *.profraw` e compilar com `compilar.sh ryzen polar.profdata`.
+3. De cada partida, usar só o arquivo de maior número (`polar-<pid>-<n>.profraw`): cada um já traz a partida inteira até ali, e juntar os anteriores contaria o começo várias vezes. Se o último não abrir, usar o anterior. Depois, `llvm-profdata merge -o polar.profdata <um arquivo por partida>` e `compilar.sh ryzen polar.profdata`.
 
 ## Pasta do programa
 

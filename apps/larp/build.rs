@@ -48,6 +48,10 @@ fn build_id() {
     println!("cargo:rerun-if-env-changed=POLAR_BUILD_ID");
     let id = std::env::var("POLAR_BUILD_ID").ok().filter(|v| !v.is_empty());
     println!("cargo:rustc-env=POLAR_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
+    // O commit de que o programa saiu (`scripts/linux/compilar.sh`), para o log dizer qual código é.
+    println!("cargo:rerun-if-env-changed=POLAR_COMMIT");
+    let commit = std::env::var("POLAR_COMMIT").ok().filter(|v| !v.is_empty());
+    println!("cargo:rustc-env=POLAR_COMMIT={}", commit.as_deref().unwrap_or("desconhecido"));
 }
 
 /// The icon and the file properties (`windows/polar.rc`), refused when they name another version.
