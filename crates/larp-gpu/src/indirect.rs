@@ -37,9 +37,10 @@
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use crate::host::{HostList, host};
+use crate::pipeline::host::FirstBind;
 
 // Build once when compiling the clamp. Even when draw.rs can skip a suffix,
 // the shader writes the full set with the same group bases and scratch stride.
@@ -368,6 +369,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// Every thread that records shares this pipeline, as with the title's own.
+    first_bind: FirstBind,
+}
+
+impl Clamp {
+    fn bind(&self, l: &ID3D12GraphicsCommandList) {
+        // SAFETY: an open list of the caller's and a live pipeline.
+        self.first_bind.run(self.pso.as_raw() as usize, || unsafe { l.SetPipelineState(&self.pso) });
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -408,7 +418,7 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let root = root_signature(device)?;
     let pso = make_pass(device, source, &root)?;
-    Ok(Clamp { root, pso })
+    Ok(Clamp { root, pso, first_bind: FirstBind::default() })
 }
 
 /// A compute pipeline over arguments from `source`, with `root`: made by any `D3DCompile`, so
@@ -777,7 +787,6 @@ pub(crate) fn bound_run(
     can_extend: bool,
     run: &mut Option<ClampRun>,
 ) -> Option<(ID3D12Resource, u64, bool)> {
-    use windows::core::Interface;
     let key = RunKey {
         refresh: list.refresh_key(),
         epoch: list.indirect_epoch(),
@@ -1100,7 +1109,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     unsafe {
         let l = &list.list;
         l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
+        c.bind(l);
         l.SetComputeRootUnorderedAccessView(4, budget);
         l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
@@ -1232,7 +1241,7 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             }
             if !bound {
                 l.SetComputeRootSignature(&c.root);
-                l.SetPipelineState(&c.pso);
+                c.bind(l);
                 l.SetComputeRootUnorderedAccessView(4, budget);
                 bound = true;
             }

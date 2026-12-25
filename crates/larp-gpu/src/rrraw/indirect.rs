@@ -3,12 +3,14 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::barriers::{
     self, ACCESS_COPY_SOURCE, ACCESS_INDIRECT_ARGUMENT, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, Buffer,
     SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_EXECUTE_INDIRECT,
 };
 use crate::host::{HostList, host, root_param_constants, root_param_descriptor};
+use crate::pipeline::host::FirstBind;
 
 use super::{hit, state};
 
@@ -111,6 +113,7 @@ void main() {
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    first_bind: FirstBind,
     /// [`SLOTS`] of [`SLOT`] bytes on the card. Always in the common state: a list promotes it.
     found: ID3D12Resource,
     read: ID3D12Resource,
@@ -141,7 +144,7 @@ fn pass() -> Result<&'static Pass, &'static str> {
         let read = hit::make_buffer(
             device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
         )?;
-        Ok(Pass { root, pso, found, read, slots: Slots::new(SLOTS) })
+        Ok(Pass { root, pso, first_bind: FirstBind::default(), found, read, slots: Slots::new(SLOTS) })
     }).as_ref().map_err(|why| *why)
 }
 
@@ -298,7 +301,7 @@ pub(crate) fn prepare(list: &HostList, asked: &Asked<'_>, predicated: bool) -> R
     unsafe {
         let l = &list.list;
         l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(&pass.pso);
+        pass.first_bind.run(pass.pso.as_raw() as usize, || l.SetPipelineState(&pass.pso));
         l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, asked.args.0.GetGPUVirtualAddress() + asked.args.1);
         l.SetComputeRootShaderResourceView(2, count.0.GetGPUVirtualAddress() + count.1);
