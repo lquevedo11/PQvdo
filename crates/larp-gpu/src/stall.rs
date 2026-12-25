@@ -3,9 +3,8 @@
 //! Each thread that waits at one of our locks or conditions notes what it
 //! waits for in a slot of its own ([`doing`]: a word, an address or number,
 //! and since when), and puts back what it noted before when the wait ends.
-//! The noting is a few atomic stores, made only where a thread is about to
-//! block (a lock found held, a condition waited on), so it costs nothing
-//! on the paths that do not wait.
+//! The noting is a few atomic stores, made where a thread is about to
+//! block or enter a driver call that can stall.
 //!
 //! A thread of ours ([`start`]) looks at the frame count once a second.
 //! When no frame has begun for `LARP_STALL_S` seconds (20 by default; 0
@@ -62,11 +61,15 @@ pub(crate) enum Doing {
     /// A submission getting its lists translated: waiting for the threads that
     /// do, and doing some itself (argument: how many were not when it came).
     ListsLeft,
+    /// Waiting for a contended first-bind stripe (argument: PSO address).
+    FirstBindWait,
+    /// Inside the driver bind, after any stripe wait (argument: PSO address).
+    SetPipelineState,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 15] = [
+        const ALL: [Doing; 17] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -82,6 +85,8 @@ impl Doing {
             Doing::PagingWait,
             Doing::DiskRead,
             Doing::ListsLeft,
+            Doing::FirstBindWait,
+            Doing::SetPipelineState,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -167,6 +172,18 @@ fn slot() -> Option<&'static Slot> {
     i.ok().and_then(|i| SLOT.get(i as usize))
 }
 
+/// Avoid a clock read per PSO switch when the watchdog is disabled.
+#[inline]
+pub(crate) fn pipeline_note(what: Doing, key: usize) -> Option<Noted> {
+    (after_s() != 0).then(|| doing(what, key as u64))
+}
+
+#[cfg(test)]
+pub(crate) fn observe_slot() -> impl Fn() -> (Doing, u64) + Send {
+    let s = slot().expect("test thread needs a stall slot");
+    move || (Doing::from(s.what.load(Relaxed)), s.arg.load(Relaxed))
+}
+
 /// What [`doing`] returns: puts the slot back as it was when dropped.
 pub(crate) struct Noted {
     before: Option<(u32, u64, u64)>,
@@ -196,6 +213,8 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::PipelineMake => at!("pipeline: make here"),
         Doing::PagingWait => at!("wait: residency on the card"),
         Doing::DiskRead => at!("a file read for a storage request"),
+        Doing::FirstBindWait => at!("wait: FirstBind stripe"),
+        Doing::SetPipelineState => at!("pipeline: SetPipelineState"),
         Doing::ListsLeft => at!("a submission's lists being translated"),
     })
 }

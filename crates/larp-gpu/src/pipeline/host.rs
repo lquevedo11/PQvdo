@@ -1045,6 +1045,12 @@ impl FirstBind {
     /// only while no first bind has returned.
     #[inline]
     fn run_if<R>(&self, enabled: impl FnOnce() -> bool, key: usize, bind: impl FnOnce() -> R) -> R {
+        // Shared by draws and prewarming. Start the driver note only after
+        // acquiring the stripe and restore any outer note on return.
+        let bind = || {
+            let _driver = crate::stall::pipeline_note(crate::stall::Doing::SetPipelineState, key);
+            bind()
+        };
         // Acquire: whatever the finished first bind did happens before ours.
         if self.0.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
             return bind();
@@ -1057,7 +1063,16 @@ impl FirstBind {
     fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
         // `SetPipelineState` returns nothing and does not call back into the
         // layer, so a poisoned stripe guards nothing broken.
-        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::TryLockError;
+        let stripe = &FIRST_BIND_LOCKS[first_bind_stripe(key)];
+        let _held = match stripe.try_lock() {
+            Ok(held) => held,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let _wait = crate::stall::pipeline_note(crate::stall::Doing::FirstBindWait, key);
+                stripe.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
         let result = bind();
         self.0.store(true, std::sync::atomic::Ordering::Release);
         result
@@ -3478,6 +3493,62 @@ pub(super) mod tests {
         assert!(host.IndependentBlendEnable.as_bool());
         assert!(!host.RenderTarget[0].BlendEnable.as_bool());
         assert_eq!(host.RenderTarget[1], g.blend.RenderTarget[0]);
+    }
+
+    #[test]
+    fn first_bind_separates_contention_from_driver_and_restores_outer_note() {
+        use crate::stall::{self, Doing};
+        use std::time::{Duration, Instant};
+        // The process-wide stall slots are finite and never recycled.
+        // Use a fresh process, also testing that disabling the watchdog
+        // leaves the enclosing note intact.
+        const CHILD: &str = "POLAR_TEST_BIND_STALL";
+        let Ok(mode) = std::env::var(CHILD) else {
+            let name = std::thread::current().name().unwrap().to_owned();
+            for mode in ["0", "20"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &name])
+                    .env(CHILD, mode)
+                    .env("LARP_STALL_S", mode)
+                    .output().unwrap();
+                let report = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && report.contains("1 passed"), "{report}");
+            }
+            return;
+        };
+        let key = 0x12340;
+        if mode == "0" {
+            let _outer = stall::doing(Doing::ListsLeft, 3);
+            let observe = stall::observe_slot();
+            FirstBind::default().run_if(|| true, key, || assert_eq!(observe(), (Doing::ListsLeft, 3)));
+            return;
+        }
+        let first = FirstBind::default();
+        std::thread::scope(|scope| {
+            let held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let first = &first;
+            let worker = scope.spawn(move || {
+                let _outer = stall::doing(Doing::ListsLeft, 3);
+                tx.send(stall::observe_slot()).unwrap();
+                let observe = stall::observe_slot();
+                for _ in 0..2 {
+                    first.run_if(|| true, key, || {
+                        assert_eq!(observe(), (Doing::SetPipelineState, key as u64));
+                    });
+                    assert_eq!(observe(), (Doing::ListsLeft, 3));
+                }
+            });
+            let observe = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            while observe() != (Doing::FirstBindWait, key as u64) && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            let waiting = observe();
+            drop(held);
+            worker.join().unwrap();
+            assert_eq!(waiting, (Doing::FirstBindWait, key as u64));
+        });
     }
 
     #[test]

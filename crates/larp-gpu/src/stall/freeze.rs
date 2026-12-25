@@ -179,6 +179,20 @@ mod tests {
     }
 
     #[test]
+    fn first_bind_wait_and_driver_call_are_distinct_in_the_freeze_line() {
+        let slot = Slot::free();
+        let mut seen = Freeze::default();
+        for (what, start, now) in [(Doing::FirstBindWait, 100, 800), (Doing::SetPipelineState, 800, 2100)] {
+            slot.since.store(start, Relaxed);
+            slot.what.store(what as u32, Relaxed);
+            seen.slots(std::slice::from_ref(&slot), now, now);
+        }
+        let line = seen.line("test", None);
+        assert!(line.contains("FirstBindWait 700 ms"), "{line}");
+        assert!(line.contains("SetPipelineState 1300 ms"), "{line}");
+    }
+
+    #[test]
     fn every_state_reads_back_as_noted() {
         for what in [Doing::PipelineMake, Doing::PagingWait, Doing::DiskRead, Doing::ListsLeft] {
             assert_eq!(Doing::from(what as u32), what);
