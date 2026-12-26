@@ -1,0 +1,27 @@
+name: Lista de versões do launcher
+# O push só dispara em ramo que tenha este arquivo; o horário cobre os outros.
+on:
+  push:
+    branches: [main, "polar-*"]
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: catalogo
+jobs:
+  catalogo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - run: python3 .github/catalogo.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: |
+          git diff --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Catálogo: lista de versões atualizada"
+          git push
