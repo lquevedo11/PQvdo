@@ -33,7 +33,7 @@ As seis primeiras vêm da VODKA Continued. Nenhuma foi medida ainda nos PCs da P
 
 - Com pouca RAM, procura o cache da NVIDIA mesmo quando a última busca não achou nada.
 - O registro de congelamento separa a espera pela vez (`FirstBindWait`) da chamada ao driver (`SetPipelineState`), também nos passes da própria camada.
-- Coletor do PGO: um arquivo por gravação, só com o jogo. O log mostra o commit de que o programa saiu.
+- Coletor do PGO: um arquivo por gravação, só com o jogo. O log mostra o commit de que o programa saiu (nestes dois programas aparece "desconhecido"; saíram do c9a61dd).
 
 ## O que já vinha da 0.3.1
 
