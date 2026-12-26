@@ -14,6 +14,8 @@
 //! them when the driver aborted inside `SetPipelineState` (Polar 0.3.0,
 //! 24/12/2026). Suspected, not proven, to be the cause.
 //!
+//! Not on AMD either since Polar 0.3.3, unless asked ([`crate::amd_cpu`]).
+//!
 //! From LarpSandwich Native 0.1.7-beta (`hustler-pc/src/render/driver_threads.rs`,
 //! GPL-3.0-or-later; there 25.3 ms a frame became 24.3). `LARP_DRIVER_THREADS=0`
 //! leaves them where Windows puts them on every processor.
@@ -51,12 +53,12 @@ fn last_core(allowed: usize) -> Option<usize> {
 }
 
 /// Whether to keep the threads on one core: as `LARP_DRIVER_THREADS` (`asked`)
-/// says, else only on a processor without E cores.
-fn wanted(asked: Option<&str>, hybrid: bool) -> bool {
+/// says, else only on an Intel without E cores.
+fn wanted(asked: Option<&str>, hybrid: bool, amd: bool) -> bool {
     match asked.map(str::trim) {
         Some("0" | "off") => false,
         Some("1" | "on") => true,
-        _ => !hybrid,
+        _ => !hybrid && !amd,
     }
 }
 
@@ -111,7 +113,7 @@ pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let hybrid = crate::host::STREAM_TOPOLOGY.get().is_some_and(|t| t.1 > 0);
-        let on = wanted(std::env::var("LARP_DRIVER_THREADS").ok().as_deref(), hybrid);
+        let on = wanted(std::env::var("LARP_DRIVER_THREADS").ok().as_deref(), hybrid, crate::amd_cpu());
         let (mut process, mut system) = (0usize, 0usize);
         // SAFETY: this process and two places to write to.
         let read = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0;
@@ -155,13 +157,14 @@ mod tests {
 
     #[test]
     fn a_hybrid_processor_keeps_them_free_unless_asked() {
-        assert!(!wanted(None, true));
-        assert!(wanted(None, false));
+        assert!(!wanted(None, true, false));
+        assert!(wanted(None, false, false));
+        assert!(!wanted(None, false, true) && wanted(Some("1"), false, true));
         for hybrid in [false, true] {
-            assert!(!wanted(Some("0"), hybrid));
-            assert!(!wanted(Some(" off "), hybrid));
-            assert!(wanted(Some("1"), hybrid));
-            assert!(wanted(Some("on"), hybrid));
+            assert!(!wanted(Some("0"), hybrid, false));
+            assert!(!wanted(Some(" off "), hybrid, false));
+            assert!(wanted(Some("1"), hybrid, false));
+            assert!(wanted(Some("on"), hybrid, false));
         }
     }
 

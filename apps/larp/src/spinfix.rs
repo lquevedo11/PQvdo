@@ -6,7 +6,8 @@
 //! quadro deixa de fazer divisões de 64 bits para alinhar.
 //!
 //! Vem do larp-more-better 0.8.1 (`LARP_TTAS_SPINFIX`, ligado lá; GPL-3.0-or-later).
-//! `LARP_SPINFIX=0` desliga.
+//! `LARP_SPINFIX=0` desliga. No Ryzen vem desligado desde a 0.3.3 (`larp_gpu::amd_cpu`),
+//! e `LARP_SPINFIX=1` liga.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -435,8 +436,8 @@ extern "system" fn frameheap_alloc_hook(
 /// `base` é a imagem do jogo já mapeada, nenhuma thread dele roda ainda, e os outros
 /// ganchos que conferem os bytes do cadeado já foram postos.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    if std::env::var("LARP_SPINFIX").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
-        tracing::info!("esperas: LARP_SPINFIX=0, as funções do jogo ficam");
+    if !larp_gpu::on_but_amd(std::env::var("LARP_SPINFIX").ok().as_deref(), larp_gpu::amd_cpu()) {
+        tracing::info!("esperas: as funções do jogo ficam (LARP_SPINFIX=1 troca)");
         return;
     }
     if blake3_hex != TITLE_IMAGE_BLAKE3 {

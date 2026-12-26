@@ -87,6 +87,7 @@ mod draw;
 pub mod uihalf;
 mod driver_threads;
 mod drivercache;
+mod emptypages;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -239,6 +240,33 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// Whether the processor is an AMD. Four pieces of Polar 0.3.0 wait to be asked
+/// for there since 0.3.3: a Ryzen 7 5700X had crackling sound and memory that
+/// kept growing from 0.3.0 on. Suspected, not proven, to come from them.
+pub fn amd_cpu() -> bool {
+    let id = std::arch::x86_64::__cpuid(0);
+    (id.ebx.to_le_bytes(), id.edx.to_le_bytes(), id.ecx.to_le_bytes()) == (*b"Auth", *b"enti", *b"cAMD")
+}
+
+/// What a switch says (`asked`), or on by itself but with an AMD processor.
+pub fn on_but_amd(asked: Option<&str>, amd: bool) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => !amd,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_pieces_an_amd_waits_for_can_still_be_asked_for() {
+    for amd in [false, true] {
+        assert_eq!(on_but_amd(None, amd), !amd);
+        assert!(!on_but_amd(Some(" off "), amd) && !on_but_amd(Some("0"), amd));
+        assert!(on_but_amd(Some("1"), amd) && on_but_amd(Some("ON"), amd));
+    }
+}
 
 fn enabled_by_default(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|value| {

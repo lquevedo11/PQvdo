@@ -10490,7 +10490,12 @@ impl State {
         self.observe_rr_dispatch(list, p, rr_frame);
         let asked = [x, y, z];
         let groups = if threads { groups_of(p, asked) } else { asked };
-        let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
+        let ([x, y, z], clamped) = if p.indirect.capped {
+            let capped = crate::indirect::cap_direct(groups);
+            (capped, capped != groups)
+        } else {
+            clamp_direct_dispatch(groups, p.group_base.is_some())
+        };
         if clamped {
             warn_clamped_dispatch(self.pipeline, groups, [x, y, z]);
         }
@@ -16102,8 +16107,7 @@ impl State {
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let writes_buffers = p.indirect.writes_buffers;
         let guard = parts.is_none() && kind == DISPATCH && max != 0
-            && crate::indirect::guard_enabled()
-            && p.indirect.guarded;
+            && (p.indirect.capped || crate::indirect::guard_enabled() && p.indirect.guarded);
         let hoist = (parts.is_some() || guard) && crate::indirect::hoist_enabled()
             && max == 1 && count.is_none()
             && (parts.is_some() || stride == crate::indirect::PART_BYTES as u32);
@@ -16181,7 +16185,7 @@ impl State {
                 crate::indirect::bound_split(list, (&args.buffer, offset), p.indirect.split_flags)
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if guard {
-                // Bound RT lighting records before ExecuteIndirect. Rebind the
+                // Bound RT lighting and capped records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 ran_compute = true;
@@ -16194,7 +16198,7 @@ impl State {
                 setup_failed("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
             };
-            if guard {
+            if guard && p.indirect.guarded {
                 static LOGGED: std::sync::Once = std::sync::Once::new();
                 LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
             }
@@ -16454,7 +16458,7 @@ fn warn_clamped_dispatch(pipeline: usize, requested: [u32; 3], clamped: [u32; 3]
             pipeline = format_args!("{pipeline:#x}"),
             ?requested,
             ?clamped,
-            "dispatch: clamped thread groups to the D3D12 per-axis limit"
+            "dispatch: clamped thread groups to the most the host is given"
         );
     }
 }

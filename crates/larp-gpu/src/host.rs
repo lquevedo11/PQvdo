@@ -23978,7 +23978,10 @@ impl Host {
         ASKED.call_once(|| {
             let Some(adapter) = self.adapter.as_ref() else { return };
             let Some([[_, _, offered, _], _]) = self.video_memory_groups() else { return };
-            let ask = reserve::parse(std::env::var_os("LARP_CARD_RESERVE").as_deref());
+            let ask = match reserve::parse(std::env::var_os("LARP_CARD_RESERVE").as_deref()) {
+                reserve::Ask::Auto if crate::amd_cpu() => reserve::Ask::Off,
+                ask => ask,
+            };
             let bytes = reserve::amount(ask, self.adapter_memory(), offered, crate::cardmem::asked_budget());
             reserve::ask_for(bytes, |b| {
                 // SAFETY: a plain call on the live adapter; it reads and keeps no memory of ours.
@@ -24366,6 +24369,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        crate::residency::title_heap(&self.device, &heap);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -24415,6 +24419,7 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
+        crate::residency::title_heap(&self.device, &heap);
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }

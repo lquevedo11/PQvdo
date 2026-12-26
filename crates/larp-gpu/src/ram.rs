@@ -8,6 +8,7 @@
 //! | Free RAM | What happens | On |
 //! | --- | --- | --- |
 //! | below 6 GiB | freed streaming pages kept for reuse: 128 MiB at most | 16 GiB or less |
+//! | below 6 GiB | pages of the title's heaps that hold only zeros leave the working set (`crate::emptypages`), until 8 GiB are free | all |
 //! | below 3 GiB | none of those pages are kept | 16 GiB or less |
 //! | below 2 GiB | no heap is made ahead of need, and pages of the driver's shader cache leave the working set (clean file pages, once a minute) | all |
 //! | still, [`HEAD_START`] later | upload spares but one, read buffers and system heaps nobody used for seconds, kept pages, storage's unpacked reads | all |
@@ -85,9 +86,10 @@ pub(crate) enum Source {
     KeptPages = 0,
     ReadBuffers = 1,
     Heaps = 2,
+    EmptyPages = 3,
 }
 
-static GIVEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static GIVEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Counts `bytes` that went only because the PC is short of memory. Called
 /// where they go.
@@ -206,11 +208,12 @@ pub(crate) fn start() {
 /// driver that hangs must not hold up the exit.
 pub(crate) fn end() {
     if given() {
-        let [pages, reads, heaps] = take_given_mb();
+        let [pages, reads, heaps, empty] = take_given_mb();
         tracing::info!(
             let_go_pages_mb = pages,
             let_go_reads_mb = reads,
             let_go_heaps_mb = heaps,
+            let_go_empty_mb = empty,
             "PC memory: let go for want of it since the last line, at the end (estimates)"
         );
     }
@@ -220,7 +223,7 @@ fn given() -> bool {
     GIVEN.iter().any(|n| n.load(Relaxed) != 0)
 }
 
-fn take_given_mb() -> [u64; 3] {
+fn take_given_mb() -> [u64; 4] {
     GIVEN.each_ref().map(|n| n.swap(0, Relaxed) >> 20)
 }
 
@@ -231,7 +234,7 @@ fn line(when: &str) {
     let m = memory().unwrap_or_default();
     let (working_set, private) = process();
     let (held, held_free) = crate::hostmem::pc();
-    let [pages, reads, heaps] = take_given_mb();
+    let [pages, reads, heaps, empty] = take_given_mb();
     tracing::info!(
         pressure = when,
         ram_mb = mb(m.total),
@@ -249,6 +252,7 @@ fn line(when: &str) {
         let_go_pages_mb = pages,
         let_go_reads_mb = reads,
         let_go_heaps_mb = heaps,
+        let_go_empty_mb = empty,
         "PC memory: free, held by the layer, and let go for want of it since the last line (estimates)"
     );
 }

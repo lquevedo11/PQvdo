@@ -868,12 +868,12 @@ fn scheduler() -> Option<&'static Scheduler> {
             .ok()
             .and_then(|n| n.trim().parse::<usize>().ok());
         let (workers, burst) = worker_pool(ram_gib, parallelism, ecores, explicit, policy.topology_v2);
+        let dedicated = dedicated_ecores(std::env::var("LARP_DSTORAGE_ECORES").ok().as_deref(), ecores);
         let guard = starvation_guard(
             std::env::var("LARP_DSTORAGE_STARVATION_GUARD").ok().as_deref(),
             parallelism,
-            ecores,
+            dedicated,
             explicit.is_some(),
-            policy.topology_v2,
         );
         let mut slot = 0;
         let (started, burst_started) = spawn_workers(workers, burst, |i, helper| {
@@ -883,6 +883,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                 .name(name)
                 .spawn(move || {
                     READER_SLOT.set(reader);
+                    if dedicated {
+                        crate::modules::placement::bind_background_ecores(true);
+                    }
                     work(scheduler, helper, reader.0, guard && guard_reader(helper, reader.0, workers));
                 })
                 .is_ok();
@@ -900,7 +903,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             requested = workers,
             burst = burst_started,
             burst_pending_reads = ?threshold,
-            parallelism, ecores, ram_gib = ?ram_gib,
+            parallelism, ecores, ecores_only = dedicated, starvation_guard = guard, ram_gib = ?ram_gib,
             topology_v2 = policy.topology_v2,
             barrier_prio = policy.barrier_prio,
             land_protect = policy.land_protect,
@@ -978,10 +981,28 @@ enum ReadBoost {
 }
 
 // The automatic shared-core pool alone needs a priority escape. Respect
-// configured worker counts and dedicated background placement.
-fn starvation_guard(value: Option<&str>, threads: usize, ecores: usize, explicit: bool, topology_v2: bool) -> bool {
-    !explicit && (threads <= 12 || (topology_v2 && threads <= 16)) && ecores == 0
-        && storage_default_on(value)
+// configured worker counts and dedicated background placement. Up to 16
+// threads: `work` gives the leading readers their boost only above that, so
+// 13 to 16 had neither.
+fn starvation_guard(value: Option<&str>, threads: usize, dedicated: bool, explicit: bool) -> bool {
+    !explicit && threads <= 16 && !dedicated && storage_default_on(value)
+}
+
+/// Fewest efficiency cores the readers are bound to.
+const DEDICATED_ECORES: usize = 8;
+
+/// Whether the readers are bound to the efficiency cores. List translators are
+/// not bound and rise above the readers, so on the four E-cores of a 4P+4E or
+/// 6P+4E processor they can hold every processor a bound reader may use. There
+/// the readers run anywhere, at the same count (#1896: the driving freezes of
+/// an i5-13400F went away with `LARP_BG_ECORES=0`). By grosterr for VODKA
+/// Continued 1.1.0 (GPL-3.0-or-later).
+/// `LARP_DSTORAGE_ECORES=1` binds them on any such processor, `0` on none.
+fn dedicated_ecores(value: Option<&str>, ecores: usize) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => ecores != 0,
+        value => storage_default_on(value) && ecores >= DEDICATED_ECORES,
+    }
 }
 
 // Reader slots count successful spawns, so the first helper always follows
@@ -1078,7 +1099,6 @@ fn land_read(
 
 /// Run the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) {
-    crate::modules::placement::bind_background_ecores(true);
     static PRIORITY: OnceLock<(i32, bool)> = OnceLock::new();
     let (primary, auto) = *PRIORITY.get_or_init(|| {
         let asked = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
@@ -3453,20 +3473,16 @@ mod queue_tests {
 
     #[test]
     fn priority_guard_is_limited_to_the_automatic_shared_pool() {
-        for topology_v2 in [false, true] {
-            assert!(starvation_guard(None, 12, 0, false, topology_v2));
-            assert!(starvation_guard(Some("1"), 8, 0, false, topology_v2));
-            for threads in 13..=16 {
-                assert_eq!(starvation_guard(None, threads, 0, false, topology_v2), topology_v2);
-            }
-            assert!(!starvation_guard(None, 17, 0, false, topology_v2));
-            let limit = if topology_v2 { 16 } else { 12 };
+        // 13 to 16 threads as well: they get no boost as a larger host.
+        for threads in [8, 12, 13, 16] {
+            assert!(starvation_guard(None, threads, false, false));
             for off in ["0", " off ", "FALSE", "no"] {
-                assert!(!starvation_guard(Some(off), limit, 0, false, topology_v2));
+                assert!(!starvation_guard(Some(off), threads, false, false));
             }
-            assert!(!starvation_guard(None, limit, 4, false, topology_v2));
-            assert!(!starvation_guard(None, limit, 0, true, topology_v2));
+            assert!(!starvation_guard(None, threads, true, false));
+            assert!(!starvation_guard(None, threads, false, true));
         }
+        assert!(!starvation_guard(None, 17, false, false));
         for (class, ms, urgent) in [(1, 24, false), (1, 25, true), (2, 7, false), (2, 8, true), (3, 8, true)] {
             let age = Duration::from_millis(ms);
             for reader in 0..4 {
@@ -3483,6 +3499,18 @@ mod queue_tests {
         assert_eq!(ReadBoost::for_read(false, 1, 3, Duration::ZERO, false, true), ReadBoost::None);
         assert_eq!(ReadBoost::for_read(false, 32, 3, Duration::ZERO, false, true), ReadBoost::Normal);
         assert_eq!(ReadBoost::for_read(false, 32, 3, Duration::from_millis(8), true, true), ReadBoost::Normal);
+    }
+
+    #[test]
+    fn a_few_efficiency_cores_do_not_confine_the_readers() {
+        for (ecores, bound) in [(0, false), (4, false), (7, false), (8, true), (16, true)] {
+            assert_eq!(dedicated_ecores(None, ecores), bound);
+            assert_eq!(dedicated_ecores(Some("1"), ecores), ecores != 0);
+            assert!(!dedicated_ecores(Some("0"), ecores));
+        }
+        // 6P+4E: as many readers as before, unbound, with the aged escape.
+        assert_eq!(worker_pool(Some(32), 16, 4, None, false), (4, 0));
+        assert!(starvation_guard(None, 16, dedicated_ecores(None, 4), false));
     }
 
     #[test]

@@ -1,35 +1,43 @@
-# Polar 0.3.2
+# Polar 0.3.3
 
 Camada de compatibilidade que roda no PC a versão de Xbox Series de GTA VI. For Padre Quevedo.
 
 Aqui não há jogo, nem arquivo do jogo: só o programa e o código dele. É preciso ter a própria cópia.
 
-A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 0.8.1, do LarpSandwich Native 0.1.7-beta e da Beddie 2.0. O que mudou e quem fez cada parte está em [CREDITOS.md](CREDITOS.md). Licença [GPL-3.0-or-later](LICENSE), a mesma dos projetos de origem, sem garantia.
+A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 0.8.1, do LarpSandwich Native 0.1.7-beta, da Beddie 2.0 e da VODKA Continued 1.1.1. O que mudou e quem fez cada parte está em [CREDITOS.md](CREDITOS.md). Licença [GPL-3.0-or-later](LICENSE), a mesma dos projetos de origem, sem garantia.
 
 ## Baixar
 
 | Arquivo | Para que serve |
 | --- | --- |
-| [Polar-0.3.2-ryzen.zip](programas/Polar-0.3.2-ryzen.zip) | Para Ryzen 5000 (Zen 3). |
-| [Polar-0.3.2-intel.zip](programas/Polar-0.3.2-intel.zip) | Para Core de 13ª geração ou Core 5 210H. |
+| [Polar-0.3.3-ryzen.zip](programas/Polar-0.3.3-ryzen.zip) | Para Ryzen 5000 (Zen 3). |
+| [Polar-0.3.3-intel.zip](programas/Polar-0.3.3-intel.zip) | Para Core de 13ª geração ou Core 5 210H. |
 
 O passo a passo está no LEIA-ME de cada zip.
 
-## O que mudou da 0.3.1
+## O que mudou da 0.3.2
 
-| Mudança | Onde |
-| --- | --- |
-| Com pouca RAM, procura o cache da NVIDIA mesmo quando a última busca não achou nada | `drivercache.rs` |
-| O registro de congelamento separa a espera pela vez (`FirstBindWait`) da chamada ao driver (`SetPipelineState`) | `stall.rs`, `pipeline/host.rs` |
-| `FirstBind` também nos passes da própria camada | `indirect.rs`, `rrraw/indirect.rs` |
-| Coletor do PGO: um arquivo por gravação, só com o jogo | `larp-hle/src/pgo.rs` |
-| O log mostra o commit de que o programa saiu | `apps/larp/build.rs`, `compilar.sh` |
+| Mudança | Onde | Chave que volta ao que era |
+| --- | --- | --- |
+| Em processador com 4 a 7 núcleos E (Core 5 210H), a leitura de texturas usa qualquer núcleo | `dstorage.rs` | `LARP_DSTORAGE_ECORES=1` |
+| De 13 a 16 threads (Ryzen 7 5700X) e nos híbridos acima, uma leitura atrasada ganha prioridade | `dstorage.rs` | `LARP_DSTORAGE_STARVATION_GUARD=0` |
+| Os 174 MB da placa que todo quadro lê pedem prioridade alta | `residency.rs` | `LARP_RESIDENCY_TITLE_HEAP=0` |
+| Com menos de 6 GB de RAM livre, blocos do jogo que só têm zeros saem da RAM | `emptypages.rs` | `LARP_TRIM_EMPTY_PAGES=0` |
+| Uma partícula de explosão não pede mais trabalho do que a placa aceita de uma vez | `draw.rs`, `indirect.rs` | não tem |
+| Mais vagas para os desenhos de cada lista | `descriptor/host.rs` | não tem |
+| Com processador AMD, quatro peças da 0.3.0 vêm desligadas | `lib.rs` (`amd_cpu`) | `LARP_SPINFIX=1`, `LARP_DRIVER_THREADS=1`, `LARP_CARD_HEAP_AHEAD=1`, `LARP_CARD_RESERVE=1` |
 
-As causas do congelamento de 9,8 s e da queda da 0.3.0 não estão provadas: são mitigações e diagnóstico.
+As seis primeiras vêm da VODKA Continued. Nenhuma foi medida ainda nos PCs da Polar. A última atende a relatos de áudio ruim e memória que cresce no Ryzen a partir da 0.3.0; a causa é suspeita, não provada.
+
+## O que já vinha da 0.3.2
+
+- Com pouca RAM, procura o cache da NVIDIA mesmo quando a última busca não achou nada.
+- O registro de congelamento separa a espera pela vez (`FirstBindWait`) da chamada ao driver (`SetPipelineState`), também nos passes da própria camada.
+- Coletor do PGO: um arquivo por gravação, só com o jogo. O log mostra o commit de que o programa saiu.
 
 ## O que já vinha da 0.3.1
 
-- Em processador com núcleos P e E (Core 5 210H), o trabalho de fundo do driver não fica preso a dois núcleos E. `LARP_DRIVER_THREADS=1` prende de novo. No Ryzen nada muda.
+- Em processador com núcleos P e E (Core 5 210H), o trabalho de fundo do driver não fica preso a dois núcleos E. `LARP_DRIVER_THREADS=1` prende de novo.
 - Sombras de partículas valem no próximo início. Cada variante de reflexos brutos protege a primeira ligação ao driver separadamente.
 - O log resume CPU, filas da placa, apresentação e memória a cada cinco segundos.
 - Dois testes opcionais vêm desligados. `LARP_UI_HALF=1` reduz alvos da interface em saídas de até 1080p e pode afetar mapa e textos. `LARP_RESIDENCY_PRIORITY=1` eleva a prioridade de texturas da geração de quadros, da reconstrução e da nitidez com orçamento apertado.
@@ -54,7 +62,7 @@ python scripts/limpa-exe.py target/release/polar.exe
 
 ### Linux
 
-Foi como saíram os programas desta versão, no Ubuntu 24.04. Precisa de `clang`, `lld` e `llvm` 18, `cmake`, `ninja`, `nasm`, `wine64` e do Rust.
+Os programas desta versão saíram no Windows. No Ubuntu 24.04 também funciona. Precisa de `clang`, `lld` e `llvm` 18, `cmake`, `ninja`, `nasm`, `wine64` e do Rust.
 
 1. Do NuGet, extrair em uma pasta, a `MSVC`: `VisualCppTools.Community.VS2017Layout` 14.11.25547 em `vc`, `Microsoft.Windows.SDK.CPP` 10.0.28000.3231 em `sdk` e `Microsoft.Windows.SDK.CPP.x64` 10.0.28000.3231 em `sdkx64`.
 2. Criar `$MSVC/bin/clang-cl`, atalho para o `clang` 18, `$MSVC/bin/lib.exe`, atalho para o `llvm-lib`, e a pasta `$MSVC/lc/lib`. Rodar `scripts/linux/atalhos1.py` e depois `scripts/linux/atalhos2.py`.
