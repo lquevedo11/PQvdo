@@ -1,0 +1,123 @@
+{
+  "schema": 1,
+  "launcher": [
+    {
+      "versao": "1.2.0",
+      "arquivo": "PadreQuevedo-1.2.0.exe",
+      "tamanho_bytes": 17881670,
+      "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/main/launcher/PadreQuevedo-1.2.0.exe",
+      "git_blob_sha1": "bbc5861615a3856b3141ba7b73cc76ac3da9bd5c"
+    },
+    {
+      "versao": "1.2.1",
+      "arquivo": "PadreQuevedo-1.2.1.exe",
+      "tamanho_bytes": 17892934,
+      "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/main/launcher/PadreQuevedo-1.2.1.exe",
+      "git_blob_sha1": "33ad35709d24ff988bc7f999bc603bd60d0f8472"
+    }
+  ],
+  "versoes": [
+    {
+      "versao": "0.2.5",
+      "ramo": "polar-0.2.5",
+      "pacotes": {
+        "ryzen": {
+          "arquivo": "Polar-0.2.5-ryzen.zip",
+          "tamanho_bytes": 18695970,
+          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.2.5/programas/Polar-0.2.5-ryzen.zip",
+          "git_blob_sha1": "63d8545fe98616632de782a6c92a667e910247dd"
+        }
+      }
+    },
+    {
+      "versao": "0.2.6",
+      "ramo": "polar-0.2.6",
+      "pacotes": {
+        "intel": {
+          "arquivo": "Polar-0.2.6-intel.zip",
+          "tamanho_bytes": 18937515,
+          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.2.6/programas/Polar-0.2.6-intel.zip",
+          "git_blob_sha1": "9a83e7ef78869f73f4923dccae1da3bfde8714fa"
+        },
+        "ryzen": {
+          "arquivo": "Polar-0.2.6-ryzen.zip",
+          "tamanho_bytes": 19118421,
+          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.2.6/programas/Polar-0.2.6-ryzen.zip",
+          "git_blob_sha1": "80055666fc4b80be6aae02b5272637a53ce38622"
+        }
+      }
+    },
+    {
+      "versao": "0.3.0",
+      "ramo": "polar-0.3.0",
+      "pacotes": {
+        "intel": {
+          "arquivo": "Polar-0.3.0-intel.zip",
+          "tamanho_bytes": 18974234,
+          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.3.0/programas/Polar-0.3.0-intel.zip",
+          "git_blob_sha1": "e0893a88686bbe498f3466868c91b1d326413b2b"
+        },
+        "ryzen": {
+          "arquivo": "Polar-0.3.0-ryzen.zip",
+          "tamanho_bytes": 19152604,
+          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.3.0/programas/Polar-0.3.0-ryzen.zip",
+          "git_blob_sha1": "1b2b9cf18db3e5b065cf58a554a583de02803e4d"
+        }
+      }
+    },
+    {
+      "versao": "0.3.1",
+      "ramo": "polar-0.3.1",
+      "pacotes": {
+        "intel": {
+          "arquivo": "Polar-0.3.1-intel.zip",
+          "tamanho_bytes": 18938646,
+          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.3.1/programas/Polar-0.3.1-intel.zip",
+          "git_blob_sha1": "757cf6cec93842b0982ba224dea59402247c595f"
+        },
+        "ryzen": {
+          "arquivo": "Polar-0.3.1-ryzen.zip",
+          "tamanho_bytes": 19118844,
+          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.3.1/programas/Polar-0.3.1-ryzen.zip",
+          "git_blob_sha1": "32d1847d68e01719f77bd4c403bb7c704502a7fb"
+        }
+      }
+    },
+    {
+      "versao": "0.3.2",
+      "ramo": "polar-0.3.2",
+      "pacotes": {
+        "intel": {
+          "arquivo": "Polar-0.3.2-intel.zip",
+          "tamanho_bytes": 18985151,
+          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.3.2/programas/Polar-0.3.2-intel.zip",
+          "git_blob_sha1": "cb53dc47151d560006cd3c34ad36dee69f8407e2"
+        },
+        "ryzen": {
+          "arquivo": "Polar-0.3.2-ryzen.zip",
+          "tamanho_bytes": 19166633,
+          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.3.2/programas/Polar-0.3.2-ryzen.zip",
+          "git_blob_sha1": "7eed89a3e7e9d2c10325736ad1918dd12b826e06"
+        }
+      }
+    },
+    {
+      "versao": "0.4.0",
+      "ramo": "polar-0.4.0",
+      "pacotes": {
+        "intel": {
+          "arquivo": "Polar-0.4.0-intel.zip",
+          "tamanho_bytes": 13393511,
+          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.4.0/programas/Polar-0.4.0-intel.zip",
+          "git_blob_sha1": "eb07e4bc2677febee55c95f8784353981e2cef2d"
+        },
+        "ryzen": {
+          "arquivo": "Polar-0.4.0-ryzen.zip",
+          "tamanho_bytes": 13489732,
+          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.4.0/programas/Polar-0.4.0-ryzen.zip",
+          "git_blob_sha1": "f12f795b6fcb50b9fb6857ffaf204e767293fe06"
+        }
+      }
+    }
+  ]
+}
