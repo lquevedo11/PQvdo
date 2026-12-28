@@ -219,8 +219,54 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
     }
 }
 
+// The compaction pass can walk thousands of live slots under the MIPS read
+// lock. On a full sparse page, a linear rank search scans up to 64 IDs for
+// each slot. Build one small stack index before acquiring that lock; preserve
+// the original candidate rank (including the first occurrence of an ID).
+// The short-page path stays a linear scan rather than paying for sorting.
+struct HeapRanks<'a> {
+    sparse: &'a [u64],
+    sorted: [(u64, usize); COMPACT_HEAPS],
+    indexed: bool,
+}
+
+impl<'a> HeapRanks<'a> {
+    fn new(sparse: &'a [u64]) -> Self {
+        let mut sorted = [(0, 0); COMPACT_HEAPS];
+        let indexed = (9..=COMPACT_HEAPS).contains(&sparse.len());
+        if indexed {
+            for (rank, &id) in sparse.iter().enumerate() {
+                sorted[rank] = (id, rank);
+            }
+            sorted[..sparse.len()].sort_unstable();
+        }
+        Self { sparse, sorted, indexed }
+    }
+
+    fn get(&self, heap: u64) -> Option<usize> {
+        if !self.indexed {
+            return self.sparse.iter().position(|&h| h == heap);
+        }
+        let sorted = &self.sorted[..self.sparse.len()];
+        let at = sorted.partition_point(|&(id, _)| id < heap);
+        sorted.get(at).filter(|&&(id, _)| id == heap).map(|&(_, rank)| rank)
+    }
+}
+
+#[test]
+fn heap_ranks_match_first_linear_position() {
+    for len in [0, 1, 8, 9, COMPACT_HEAPS, COMPACT_HEAPS + 1] {
+        let sparse: Vec<u64> = (0..len).map(|i| ((i * 17 + 3) % 31) as u64).collect();
+        let ranks = HeapRanks::new(&sparse);
+        for id in 0..=32 {
+            assert_eq!(ranks.get(id), sparse.iter().position(|&h| h == id), "len={len}, id={id}");
+        }
+    }
+}
+
 fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let ranks = HeapRanks::new(sparse);
+    let rank = |heap: u64| ranks.get(heap);
     let mut guard = caller.acquire_read(lock)?;
     let has_sparse_kept = guard.as_ref().is_some_and(|m| {
         !m.store.kept.is_empty()
