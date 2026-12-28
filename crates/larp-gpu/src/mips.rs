@@ -2204,6 +2204,33 @@ fn cpu_mip0(
 #[cfg(test)]
 mod cpu_mip_tests;
 
+type CpuDetilePart = (u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
+
+fn cpu_parts_by_slice(parts: &mut [CpuDetilePart], multiple_slices: bool) -> impl Iterator<Item = &[CpuDetilePart]> {
+    if multiple_slices {
+        parts.sort_unstable_by_key(|p| (p.1, p.0));
+    }
+    parts.chunk_by(|a, b| a.1 == b.1)
+}
+
+#[test]
+fn cpu_detile_groups_keep_original_subresource_and_upload_offset() {
+    let mut p = Vec::new();
+    for level in 0..5u32 {
+        for slice in 0..8u32 {
+            if (level + slice) % 3 == 0 { continue; }
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            footprint.Offset = u64::from(level * 8 + slice) * 512;
+            p.push((level, slice, level + slice * 5, footprint, 1, 64, 256));
+        }
+    }
+    let expected: Vec<_> = (0..8).flat_map(|slice| p.iter().filter(move |part| part.1 == slice)
+        .map(|part| (part.0, part.1, part.2, part.3.Offset))).collect();
+    let actual: Vec<_> = cpu_parts_by_slice(&mut p, true).flatten()
+        .map(|part| (part.0, part.1, part.2, part.3.Offset)).collect();
+    assert_eq!(actual, expected);
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -2334,16 +2361,19 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(cpu_parts.len());
-    let slices: BTreeSet<u32> = cpu_parts.iter().map(|p| p.1).collect();
-    for slice in slices {
+    // Each (level, slice) occurs at most once: the pieces loop enumerates
+    // their cartesian grid. Preserve the original per-slice level order and
+    // the offsets assigned above, but group once instead of walking all
+    // parts and allocating an index vector for every array/cube slice.
+    // A 2D texture/volume only has one slice and needs no sorting at all.
+    for these in cpu_parts_by_slice(&mut cpu_parts, !three_d && layout.slices > 1) {
+        let slice = these[0].1;
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
         let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
-            cpu_parts.iter().filter(|p| p.1 == slice).collect();
         let mut cpu_image = None;
         let mut detile_parts = Vec::with_capacity(these.len());
-        for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
+        for &(level, _, _, footprint, rows, row_bytes, n) in these {
             let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
             if cpu && level == 0 && shift == 0 {
                 // SAFETY: the allocation above reserves n bytes at this
@@ -2362,7 +2392,7 @@ fn detile(
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
+        for &(level, slice, sub, f, rows, row_bytes, _) in these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
