@@ -903,13 +903,11 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 /// drain takes. Each lock is released before its arenas leave, and they
 /// leave on the release thread.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let Some(mut released) = trim_unlocked(&FEED, |feed| feed.staging.trim(finished, now)) else {
-        return;
-    };
-    for shard in shards() {
-        released.extend(trim_unlocked(shard, |shard| shard.staging.trim(finished, now)).unwrap_or_default());
-    }
-    released.extend(trim_unlocked(&SUBMIT_COALESCE, |sc| sc.staging.trim(finished, now)).unwrap_or_default());
+    let released = trim_pools(
+        trim_unlocked(&FEED, |feed| feed.staging.trim(finished, now)),
+        shards().iter().map(|shard| trim_unlocked(shard, |s| s.staging.trim(finished, now))),
+        || trim_unlocked(&SUBMIT_COALESCE, |sc| sc.staging.trim(finished, now)),
+    );
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
         // SAFETY: plain queries of live buffers.
@@ -927,9 +925,21 @@ fn trim_unlocked<P, B>(pool: &Mutex<P>, trim: impl FnOnce(&mut P) -> Vec<B>) -> 
     Some(gone)
 }
 
+/// A busy feed or shard must not skip the remaining pools.
+fn trim_pools<B>(
+    feed: Option<Vec<B>>,
+    shards: impl Iterator<Item = Option<Vec<B>>>,
+    submit: impl FnOnce() -> Option<Vec<B>>,
+) -> Vec<B> {
+    let mut released = feed.unwrap_or_default();
+    released.extend(shards.flatten().flatten());
+    released.extend(submit().unwrap_or_default());
+    released
+}
+
 #[cfg(test)]
 mod trim_tests {
-    use super::trim_unlocked;
+    use super::{trim_pools, trim_unlocked};
     use std::sync::{Arc, Mutex, Weak};
 
     /// An arena that fails its test if it is let go while its pool is locked.
@@ -941,6 +951,17 @@ mod trim_tests {
                 assert!(pool.try_lock().is_ok(), "an arena was released under its pool's lock");
             }
         }
+    }
+
+    #[test]
+    fn busy_feed_and_shard_do_not_skip_the_other_pools() {
+        let pools = [0, 1, 2, 3, 4].map(|id| Mutex::new(vec![id]));
+        let feed = pools[0].lock().unwrap();
+        let shard = pools[2].lock().unwrap();
+        let trim = |pool| trim_unlocked(pool, std::mem::take);
+        let released = trim_pools(trim(&pools[0]), pools[1..4].iter().map(trim), || trim(&pools[4]));
+        assert_eq!(released, [1, 3, 4]);
+        assert_eq!((&*feed, &*shard), (&vec![0], &vec![2]));
     }
 
     #[test]
