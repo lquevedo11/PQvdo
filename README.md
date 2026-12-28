@@ -1,4 +1,4 @@
-# Polar 0.3.3
+# Polar 0.3.4
 
 Camada de compatibilidade que roda no PC a versão de Xbox Series de GTA VI. For Padre Quevedo.
 
@@ -10,12 +10,22 @@ A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 
 
 | Arquivo | Para que serve |
 | --- | --- |
-| [Polar-0.3.3-ryzen.zip](programas/Polar-0.3.3-ryzen.zip) | Para Ryzen 5000 (Zen 3). |
-| [Polar-0.3.3-intel.zip](programas/Polar-0.3.3-intel.zip) | Para Core de 13ª geração ou Core 5 210H. |
+| [Polar-0.3.4-ryzen.zip](programas/Polar-0.3.4-ryzen.zip) | Para Ryzen 5000 (Zen 3). |
+| [Polar-0.3.4-intel.zip](programas/Polar-0.3.4-intel.zip) | Para Core de 13ª geração ou Core 5 210H. |
 
 O passo a passo está no LEIA-ME de cada zip.
 
-## O que mudou da 0.3.2
+**Versão de teste.** Ela mede melhor as pausas. Ainda não está provado que joga melhor que a 0.3.0 ou a 0.3.3.
+
+## O que mudou da 0.3.3
+
+O log diz a causa de cada pausa (linhas `Polar PPA`): tradutor sem vaga, no driver, sem processador, em núcleo E, o próprio jogo, páginas que saíram da RAM. `LARP_PPA_LOG=0` desliga. Nada muda na imagem nem na ordem do trabalho.
+
+- [docs/PPA.md](docs/PPA.md): os módulos e o significado de cada campo.
+- [docs/MANIFESTO-0.3.4.md](docs/MANIFESTO-0.3.4.md): base, medições, ensaios recusados e o que falta.
+- [docs/ROLLBACK-0.3.4.md](docs/ROLLBACK-0.3.4.md): como voltar.
+
+## O que já vinha da 0.3.3
 
 | Mudança | Onde | Chave que volta ao que era |
 | --- | --- | --- |
@@ -27,13 +37,13 @@ O passo a passo está no LEIA-ME de cada zip.
 | Mais vagas para os desenhos de cada lista | `descriptor/host.rs` | não tem |
 | Com processador AMD, quatro peças da 0.3.0 vêm desligadas | `lib.rs` (`amd_cpu`) | `LARP_SPINFIX=1`, `LARP_DRIVER_THREADS=1`, `LARP_CARD_HEAP_AHEAD=1`, `LARP_CARD_RESERVE=1` |
 
-As seis primeiras vêm da VODKA Continued. Nenhuma foi medida ainda nos PCs da Polar. A última atende a relatos de áudio ruim e memória que cresce no Ryzen a partir da 0.3.0; a causa é suspeita, não provada.
+As seis primeiras vêm da VODKA Continued. As medições da 0.3.3 no Core 5 210H estão no [manifesto](docs/MANIFESTO-0.3.4.md); no Ryzen ainda não há. A última atende a relatos de áudio ruim e memória que cresce no Ryzen a partir da 0.3.0; a causa é suspeita, não provada.
 
 ## O que já vinha da 0.3.2
 
 - Com pouca RAM, procura o cache da NVIDIA mesmo quando a última busca não achou nada.
 - O registro de congelamento separa a espera pela vez (`FirstBindWait`) da chamada ao driver (`SetPipelineState`), também nos passes da própria camada.
-- Coletor do PGO: um arquivo por gravação, só com o jogo. O log mostra o commit de que o programa saiu (nestes dois programas aparece "desconhecido"; saíram do c9a61dd).
+- Coletor do PGO: um arquivo por gravação, só com o jogo. O log mostra o commit de que o programa saiu.
 
 ## O que já vinha da 0.3.1
 
