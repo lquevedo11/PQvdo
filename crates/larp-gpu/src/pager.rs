@@ -1041,8 +1041,35 @@ fn longest_free(used: u16) -> (u32, u32) {
 
 /// The first run of `n` free slots in a small page's bitmap.
 fn first_fit(used: u16, n: u32) -> Option<u32> {
-    let mask = ((1u32 << n) - 1) as u16;
-    (0..=16 - n).find(|&slot| used & (mask << slot) == 0)
+    if n == 0 { return Some(0); }
+    if n > 16 { return None; }
+    // The set bits mark possible starts of an all-free run. Double the
+    // length covered by each bit with a shift/AND, then cover the exact
+    // remaining length. At most four doublings and one extra AND; no scan
+    // over candidate slots under the pager lock. The lowest set bit is
+    // precisely the same first fit as before.
+    let mut starts = !used;
+    let mut width = 1;
+    while width * 2 <= n {
+        starts &= starts >> width;
+        width *= 2;
+    }
+    if width < n {
+        starts &= starts >> (n - width);
+    }
+    (starts != 0).then(|| starts.trailing_zeros())
+}
+
+#[test]
+fn small_page_bit_fit_matches_linear_scan_for_every_bitmap() {
+    for used in 0..=u16::MAX {
+        for n in 0..=16 {
+            let mask = ((1u32 << n) - 1) as u16;
+            let reference = (0..=16 - n).find(|&slot| used & (mask << slot) == 0);
+            assert_eq!(first_fit(used, n), reference, "used={used:#06x}, n={n}");
+        }
+    }
+    assert_eq!(first_fit(0, 17), None);
 }
 
 /// The buddy allocator over the arena's pages: free blocks by order, each
