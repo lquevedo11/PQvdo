@@ -4028,12 +4028,14 @@ pub(crate) fn host() -> Option<&'static Host> {
     host_for(HostUse::Gameplay).ok()
 }
 
-fn parse_bg_mode(value: &str) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
+fn parse_bg_mode(value: &str) -> Option<(D3D12_BACKGROUND_PROCESSING_MODE, D3D12_MEASUREMENTS_ACTION)> {
+    let keep = |mode| Some((mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL));
     match value.trim() {
         "" | "default" => None,
-        "allowed" => Some(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED),
-        "no-work" => Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK),
-        "no-profiling" => Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM),
+        "allowed" => keep(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED),
+        "forget" => Some((D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS)),
+        "no-work" => keep(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK),
+        "no-profiling" => keep(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM),
         _ => {
             tracing::warn!(value, "Invalid LARP_D3D12_BG_MODE, keeping the D3D12 default");
             None
@@ -4042,17 +4044,40 @@ fn parse_bg_mode(value: &str) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
 }
 
 /// Apply the optional driver override only after the title's pipeline jobs drain.
+///
+/// `forget` tells the driver once a second that what it measured no longer
+/// holds, so it has less reason to compile pipelines again beside the game.
+/// Unlike `no-work` it needs no Developer Mode. A hint: the driver may ignore
+/// it. After `learnt_nothing` of Tequila 0.8.1 (`tequila-pc/src/render/driver.rs`,
+/// GPL-3.0-or-later).
 pub(crate) fn apply_background_mode(host: &Host) {
     static APPLY: std::sync::Once = std::sync::Once::new();
     APPLY.call_once(|| {
         let value = std::env::var("LARP_D3D12_BG_MODE").unwrap_or_default();
-        let Some(mode) = parse_bg_mode(&value) else { return };
+        let Some((mode, action)) = parse_bg_mode(&value) else { return };
         let result = host.device.cast::<ID3D12Device6>().and_then(|device| {
             // SAFETY: a live device, no completion event or output pointer.
-            unsafe { device.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) }
+            unsafe { device.SetBackgroundProcessingMode(mode, action, None, None) }.map(|()| device)
         });
         match result {
-            Ok(()) => tracing::info!(mode = %value, "D3D12 background processing mode applied"),
+            Ok(device) => {
+                tracing::info!(mode = %value, "D3D12 background processing mode applied");
+                if action == D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS {
+                    let again = move || {
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            // SAFETY: as above; the thread holds the device.
+                            if let Err(error) = unsafe { device.SetBackgroundProcessingMode(mode, action, None, None) } {
+                                tracing::warn!(%error, "D3D12 background processing mode: forget stopped");
+                                return;
+                            }
+                        }
+                    };
+                    if let Err(error) = std::thread::Builder::new().name("larp-bg-forget".into()).spawn(again) {
+                        tracing::warn!(%error, "D3D12 background processing mode: forget applied only once");
+                    }
+                }
+            }
             Err(error) => tracing::info!(
                 mode = %value,
                 hresult = ?error.code(),
@@ -4068,9 +4093,13 @@ fn bg_mode_only_overrides_the_driver_for_explicit_modes() {
     for value in ["", "default", "invalid"] {
         assert_eq!(parse_bg_mode(value), None);
     }
-    assert_eq!(parse_bg_mode("allowed"), Some(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED));
-    assert_eq!(parse_bg_mode("no-work"), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK));
-    assert_eq!(parse_bg_mode("no-profiling"), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM));
+    let keep = D3D12_MEASUREMENTS_ACTION_KEEP_ALL;
+    assert_eq!(parse_bg_mode("allowed"), Some((D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, keep)));
+    assert_eq!(parse_bg_mode("no-work"), Some((D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK, keep)));
+    assert_eq!(parse_bg_mode("no-profiling"), Some((D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM, keep)));
+    // The one that must work without Developer Mode: never a DISABLE mode.
+    let forget = (D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS);
+    assert_eq!(parse_bg_mode(" forget "), Some(forget));
 }
 
 /// Called before starting title code, after the usual upscaler probes.
