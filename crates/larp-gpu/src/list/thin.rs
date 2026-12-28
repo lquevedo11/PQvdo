@@ -80,6 +80,7 @@ pub(crate) fn on() -> bool {
             _ => true,
         };
         if !enabled {
+            tracing::info!("deferred lists: off, the title's threads translate their own lists (LARP_DEFER_LISTS)");
             return false;
         }
         // Asked for but no host device yet: said, so a tester does not take a run without it
