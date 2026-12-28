@@ -1,4 +1,4 @@
-# Polar 0.3.3
+# Polar 0.3.5
 
 Camada de compatibilidade que roda no PC a versão de Xbox Series de GTA VI. For Padre Quevedo.
 
@@ -10,12 +10,37 @@ A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 
 
 | Arquivo | Para que serve |
 | --- | --- |
-| [Polar-0.3.3-ryzen.zip](programas/Polar-0.3.3-ryzen.zip) | Para Ryzen 5000 (Zen 3). |
-| [Polar-0.3.3-intel.zip](programas/Polar-0.3.3-intel.zip) | Para Core de 13ª geração ou Core 5 210H. |
+| [Polar-0.3.5-ryzen.zip](programas/Polar-0.3.5-ryzen.zip) | Para Ryzen 5000 (Zen 3). |
+| [Polar-0.3.5-intel.zip](programas/Polar-0.3.5-intel.zip) | Para Core de 13ª geração ou Core 5 210H. |
 
 O passo a passo está no LEIA-ME de cada zip.
 
-## O que mudou da 0.3.2
+## Candidata de teste
+
+A 0.3.5 parte da 0.3.3 e ainda **não foi testada no jogo**. A 0.3.3 continua no ramo dela e não muda. Nada da 0.3.4 entrou aqui.
+
+## O que mudou da 0.3.3
+
+| Mudança | Onde | Medida |
+| --- | --- | --- |
+| Depois que um pipeline passa de 4 s de espera, ele não segura mais até 0,5 s em cada quadro seguinte | `pipeline/make.rs` | teste automático |
+| Uma fila de envio ocupada não impede mais as outras de soltar memória | `heapfeed.rs` | teste automático |
+| A conversão de texturas pelo processador agrupa as fatias uma vez só | `mips.rs` | agrupar 10 níveis de 256 fatias: 304 µs para 42 µs |
+| A arrumação da memória da placa monta o índice antes da trava | `mips/maintenance.rs` | 4000 buscas em 64 blocos: de 79 a 111 µs para 20 a 33 µs |
+| O primeiro espaço livre de uma página é achado por bits | `pager.rs` | 7 a 10 ns para 2 ns |
+
+As medidas são das funções isoladas, não do jogo, e somam pouco em um quadro: não são promessa de FPS. As três últimas são do Foguetero.
+
+Em teste, desligadas:
+
+| Chave | O que faz |
+| --- | --- |
+| `LARP_POLAR_POOL_RESIDENCY=1` ou `2` | com a placa cheia, os blocos dos alvos de desenho saem por último; no `2`, os outros também saem primeiro |
+| `LARP_D3D12_BG_MODE=forget` | o driver esquece a cada segundo o que mediu, para testar se a queda em `SetPipelineState` vem da recompilação em segundo plano |
+
+`LARP_DEFER_LISTS=0` já existia. Com ela, o próprio jogo traduz as listas de desenho, em vez dos threads da Polar. A Tequila e a Beddie vêm assim porque mediram menos engasgos em outros PCs. Na Polar ainda não foi medido, e o padrão não mudou. O log agora diz quando está desligada.
+
+## O que já vinha da 0.3.3
 
 | Mudança | Onde | Chave que volta ao que era |
 | --- | --- | --- |
@@ -33,7 +58,7 @@ As seis primeiras vêm da VODKA Continued. Nenhuma foi medida ainda nos PCs da P
 
 - Com pouca RAM, procura o cache da NVIDIA mesmo quando a última busca não achou nada.
 - O registro de congelamento separa a espera pela vez (`FirstBindWait`) da chamada ao driver (`SetPipelineState`), também nos passes da própria camada.
-- Coletor do PGO: um arquivo por gravação, só com o jogo. O log mostra o commit de que o programa saiu (nestes dois programas aparece "desconhecido"; saíram do c9a61dd).
+- Coletor do PGO: um arquivo por gravação, só com o jogo. O log mostra o commit de que o programa saiu (na 0.3.3 aparecia "desconhecido"; ela saiu do c9a61dd).
 
 ## O que já vinha da 0.3.1
 
@@ -62,7 +87,7 @@ python scripts/limpa-exe.py target/release/polar.exe
 
 ### Linux
 
-Os programas desta versão saíram no Windows. No Ubuntu 24.04 também funciona. Precisa de `clang`, `lld` e `llvm` 18, `cmake`, `ninja`, `nasm`, `wine64` e do Rust.
+Os programas desta versão saíram daqui, no Ubuntu 24.04. Precisa de `clang`, `lld` e `llvm` 18, `cmake`, `ninja`, `nasm`, `wine64` e do Rust.
 
 1. Do NuGet, extrair em uma pasta, a `MSVC`: `VisualCppTools.Community.VS2017Layout` 14.11.25547 em `vc`, `Microsoft.Windows.SDK.CPP` 10.0.28000.3231 em `sdk` e `Microsoft.Windows.SDK.CPP.x64` 10.0.28000.3231 em `sdkx64`.
 2. Criar `$MSVC/bin/clang-cl`, atalho para o `clang` 18, `$MSVC/bin/lib.exe`, atalho para o `llvm-lib`, e a pasta `$MSVC/lc/lib`. Rodar `scripts/linux/atalhos1.py` e depois `scripts/linux/atalhos2.py`.
