@@ -125,24 +125,6 @@
           "git_blob_sha1": "86570c2505777da250ab015575aaedf9b6d1e7c8"
         }
       }
-    },
-    {
-      "versao": "0.4.0",
-      "ramo": "polar-0.4.0",
-      "pacotes": {
-        "intel": {
-          "arquivo": "Polar-0.4.0-intel.zip",
-          "tamanho_bytes": 13393511,
-          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.4.0/programas/Polar-0.4.0-intel.zip",
-          "git_blob_sha1": "eb07e4bc2677febee55c95f8784353981e2cef2d"
-        },
-        "ryzen": {
-          "arquivo": "Polar-0.4.0-ryzen.zip",
-          "tamanho_bytes": 13489732,
-          "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.4.0/programas/Polar-0.4.0-ryzen.zip",
-          "git_blob_sha1": "f12f795b6fcb50b9fb6857ffaf204e767293fe06"
-        }
-      }
     }
   ]
 }

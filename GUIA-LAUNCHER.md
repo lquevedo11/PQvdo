@@ -4,7 +4,7 @@ Para quem for continuar o launcher ou montar uma Polar que ele consiga instalar.
 
 Este repositório é público. O código do launcher **não** está aqui: fica no PC do dono, junto com a chave de assinatura. Não publique nenhum dos dois sem ele pedir.
 
-O [GUIA-LAUNCHER-POLAR.md](GUIA-LAUNCHER-POLAR.md) explica as versões da Polar, e a parte dele sobre a 0.4.0 é a referência para dar suporte a ela. Onde os dois discordarem sobre o launcher, vale este:
+O [GUIA-LAUNCHER-POLAR.md](GUIA-LAUNCHER-POLAR.md) explica as versões da Polar. Onde os dois discordarem sobre o launcher, vale este:
 
 - **Publicar uma Polar não pede mais assinatura.** Basta subir os zips no ramo da versão.
 - **O OneDrive parou em 24/12/2026.** Ele só guarda a passagem dos launchers antigos para o 1.2.0. Não troque nada lá, nem o `polar.json`.
@@ -54,7 +54,6 @@ O nome mostrado é só "Polar X.Y.Z", nunca com a base entre parênteses.
 | 0.2.5 | Testada para Intel e Ryzen. Neste repositório só há o zip do Ryzen: falta o `Polar-0.2.5-intel.zip`. |
 | 0.2.6 | Testada para Intel e Ryzen, a partir deste repositório. |
 | 0.3.0 | Testada para Intel. |
-| 0.4.0 | Testada para Intel, do zip ao programa pronto: 10 minutos. |
 
 Isso é a instalação. No jogo, quem confirma é o dono.
 
@@ -63,24 +62,9 @@ Isso é a instalação. No jogo, quem confirma é o dono.
 A versão nova sempre recebe o que já existe no PC, e é ela que confere e recompila só o que não serve.
 
 - **0.2.x e 0.3.0:** o launcher passa o cache e as listas da versão com mais pipelines, com hard links. Na primeira vez são mais de 200 mil arquivos: leva alguns minutos.
-- **Motor novo (0.4.0 em diante):** todas usam a mesma pasta de cache. O programa confere placa, driver, Direct3D e programas de cada pipeline guardado.
-- **Das antigas para a 0.4.0:** só a lista `created-pipelines.bin` serve, e o launcher a passa. Os shaders já compilados são de outro formato.
 - **Pacote gráfico (`render.pack`):** o launcher entrega o da versão anterior, e o `PREPARAR.cmd` compara o número dele com o `PACOTE` que a versão pede.
 
 **Regra para quem monta a Polar:** mudou o `larp-pack` ou a pasta `shader-replace`? Aumente o `PACOTE` no `PREPARAR.cmd`. Sem isso, a versão nova usa o pacote gráfico antigo. Não mudou? Deixe o número igual, e ninguém espera os 10 minutos de novo.
-
-## Como o launcher trata a 0.4.0
-
-Ele reconhece o motor novo pelo `bin\polar_motor.dll`.
-
-- Ao instalar, pede a pasta do jogo e 30 GB livres, e roda `PREPARAR.cmd "<pasta do jogo>"`. O registro fica em `preparar.log`, nos logs do launcher.
-- **O `bin\polar.exe` é o próprio jogo.** Não tem `run` nem `--help`: qualquer chamada abre o jogo. O launcher nunca pergunta nada a ele.
-- Para jogar, chama `bin\polar.exe -skipToIIS` com o ambiente do `JOGAR.cmd`. Valem, nesta ordem, `bin\polar-ambiente.ini`, o `larp-ambiente.ini` da pasta da Polar e o do launcher.
-- Os saves são copiados uma vez, na primeira instalação, e seguem separados dos das outras versões. O `settings.ini` começa pelo `ajustes.ini` do pacote. Tudo isso fica fora da pasta da versão, e apagar a versão não leva os saves.
-- As opções do F10 são lidas da tabela dentro do `polar_motor.dll`.
-- O ajuste automático por máquina não mexe nela: valem os ajustes de fábrica do pacote.
-
-`bin\polar.exe`, `bin\render.pack` e `bin\render.pipelines` saem do jogo de cada um. Nunca entram em zip nem em repositório.
 
 ## Mudar a versão do launcher
 
