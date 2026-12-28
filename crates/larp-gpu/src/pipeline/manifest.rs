@@ -62,6 +62,8 @@ const RECORD: usize = 32;
 const RUNTIME_ONLY: &[&str] = &[
     "LARP_UI_HALF",
     "LARP_RESIDENCY_PRIORITY",
+    // Which heaps leave the card first: reaches no shader or pipeline.
+    "LARP_POLAR_POOL_RESIDENCY",
     "LARP_MESH_DRAIN",
     "LARP_QUEUE_COALESCE",
     "LARP_CACHE_GC",
@@ -1548,7 +1550,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
-            "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
+            "LARP_POLAR_POOL_RESIDENCY", "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
             "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
             "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS", "LARP_ANISO_16", "LARP_FULL_REFLECTIONS",
         ] {

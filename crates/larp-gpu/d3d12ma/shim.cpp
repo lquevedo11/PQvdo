@@ -79,6 +79,26 @@ extern std::atomic<bool> g_LarpTlsfNarrowSearch;
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
 static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
+static const UINT32 LARP_D3D12MA_TARGET_POOL_HIGH = 4;
+static const UINT32 LARP_D3D12MA_NON_TARGET_POOL_LOW = 8;
+
+// Beddie/Darner tiered residency idea (GPL-3.0-or-later), split into
+// separate experimental modes by Polar. Pool 1 is RT/DS; other pools are
+// non-RT/DS, not necessarily read-only. DEFAULT leaves the previous value.
+static constexpr D3D12_RESIDENCY_PRIORITY pool_residency(UINT32 flags, int pool) {
+    return pool == 1 && (flags & LARP_D3D12MA_TARGET_POOL_HIGH) != 0
+        ? D3D12_RESIDENCY_PRIORITY_HIGH
+        : pool != 1 && (flags & LARP_D3D12MA_NON_TARGET_POOL_LOW) != 0
+            ? D3D12_RESIDENCY_PRIORITY_LOW : D3D12_RESIDENCY_PRIORITY(0);
+}
+static_assert(pool_residency(0, 1) == D3D12_RESIDENCY_PRIORITY(0));
+static_assert(pool_residency(4, 1) == D3D12_RESIDENCY_PRIORITY_HIGH);
+static_assert(pool_residency(4, 2) == D3D12_RESIDENCY_PRIORITY(0));
+static_assert(pool_residency(12, 1) == D3D12_RESIDENCY_PRIORITY_HIGH);
+static_assert(pool_residency(12, 0) == D3D12_RESIDENCY_PRIORITY_LOW);
+static_assert(pool_residency(12, 2) == D3D12_RESIDENCY_PRIORITY_LOW);
+static_assert(pool_residency(12, 3) == D3D12_RESIDENCY_PRIORITY_LOW);
+static_assert(pool_residency(12, 4) == D3D12_RESIDENCY_PRIORITY_LOW);
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -269,6 +289,7 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = made->sizes[i];
+        pool.ResidencyPriority = pool_residency(flags, i);
         hr = made->allocator->CreatePool(&pool, &made->pools[i]);
     }
     if (FAILED(hr)) {

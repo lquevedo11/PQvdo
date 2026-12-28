@@ -75,6 +75,30 @@ unsafe extern "C" {
 /// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
 const INFO_CACHE: u32 = 1;
 const NARROW_SEARCH: u32 = 2;
+// Experiment adapted from Beddie/Darner (GPL-3.0-or-later). Unlike Beddie,
+// default to the prior behavior and separate targets-only from the more
+// aggressive non-target LOW experiment. Non-RT/DS pools can also hold UAVs.
+const TARGET_POOL_HIGH: u32 = 4;
+const NON_TARGET_POOL_LOW: u32 = 8;
+
+fn residency_flags(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("1" | "targets") => TARGET_POOL_HIGH,
+        Some("2" | "tiers") => TARGET_POOL_HIGH | NON_TARGET_POOL_LOW,
+        _ => 0,
+    }
+}
+
+fn pool_residency_flags() -> u32 {
+    static FLAGS: OnceLock<u32> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let flags = residency_flags(std::env::var("LARP_POLAR_POOL_RESIDENCY").ok().as_deref());
+        tracing::info!(target_high = flags & TARGET_POOL_HIGH != 0,
+            non_target_low = flags & NON_TARGET_POOL_LOW != 0,
+            "polar experimental pool residency (LARP_POLAR_POOL_RESIDENCY: 0=baseline, 1=targets, 2=tiers)");
+        flags
+    })
+}
 
 /// Whether the device's answers for a description are kept, and a
 /// texture's bytes taken from its placing.
@@ -90,7 +114,7 @@ fn narrow_search() -> bool {
 }
 
 fn allocator_flags() -> u32 {
-    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH | pool_residency_flags()
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
@@ -370,6 +394,18 @@ fn sample_blocks(allocator: Option<&Allocator>) -> Option<([u64; 4], PoolBytes)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_residency_is_opt_in_and_flags_do_not_collide() {
+        for value in [None, Some(""), Some("0"), Some("off"), Some("invalid")] {
+            assert_eq!(residency_flags(value), 0);
+        }
+        assert_eq!(residency_flags(Some(" 1 ")), TARGET_POOL_HIGH);
+        assert_eq!(residency_flags(Some("targets")), TARGET_POOL_HIGH);
+        assert_eq!(residency_flags(Some("2")), TARGET_POOL_HIGH | NON_TARGET_POOL_LOW);
+        assert_eq!(residency_flags(Some("tiers")), TARGET_POOL_HIGH | NON_TARGET_POOL_LOW);
+        assert_eq!(residency_flags(Some("tiers")) & (INFO_CACHE | NARROW_SEARCH), 0);
+    }
 
     #[test]
     fn missing_allocator_has_no_pool_sample() {
