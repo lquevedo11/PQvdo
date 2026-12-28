@@ -13,7 +13,7 @@ A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 
 | [Polar-0.3.5-ryzen.zip](programas/Polar-0.3.5-ryzen.zip) | Para Ryzen 5000 (Zen 3). |
 | [Polar-0.3.5-intel.zip](programas/Polar-0.3.5-intel.zip) | Para Core de 13ª geração ou Core 5 210H. |
 
-O passo a passo está no LEIA-ME de cada zip.
+O passo a passo está no LEIA-ME de cada zip. As somas SHA-256 estão em [Polar-0.3.5-SHA256SUMS.txt](programas/Polar-0.3.5-SHA256SUMS.txt) e, arquivo por arquivo, no [manifesto](programas/Polar-0.3.5-manifesto.json).
 
 ## Candidata de teste
 
