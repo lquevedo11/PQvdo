@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Experimental fixed-camera ROI texture readiness, not an automatic fidelity verdict."""
+from __future__ import annotations
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import numpy as np
+from PIL import Image
+
+
+def load_crop(root, path, roi):
+    p = (root / path).resolve()
+    if not p.is_relative_to(root.resolve()):
+        raise ValueError('capture outside manifest directory')
+    with Image.open(p) as im:
+        if im.format != 'PNG' or im.n_frames != 1:
+            raise ValueError('expected single-frame PNG')
+        x,y,w,h=roi
+        if min(x,y)<0 or min(w,h)<8 or x+w>im.width or y+h>im.height:
+            raise ValueError('ROI outside image or too small')
+        arr=np.asarray(im.convert('L').crop((x,y,x+w,y+h)),dtype=np.float64)
+        return arr, im.size, hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def edges(im):
+    return np.concatenate((np.diff(im,axis=0).ravel(),np.diff(im,axis=1).ravel()))
+
+
+def score(im, ref):
+    g,h=edges(im),edges(ref)
+    den=float(np.linalg.norm(h))
+    if den<1e-9:
+        raise ValueError('reference has no measurable edges')
+    norm=float(np.linalg.norm(g))
+    corr=float(np.dot(g,h)/(norm*den)) if norm>0 else 0.0
+    return dict(edge_ratio=norm/den, edge_correlation=corr, mae=float(np.mean(np.abs(im-ref))))
+
+
+def event(rows, limits, consecutive, max_gap_ms):
+    start=None; count=0; prev=None
+    for r in rows:
+        ok=(limits['min_edge_ratio']<=r['edge_ratio']<=limits['max_edge_ratio'] and
+            r['edge_correlation']>=limits['min_edge_corr'] and r['mae']<=limits['max_mae'])
+        if prev is not None and r['ms']-prev>max_gap_ms:
+            start=None; count=0
+        if ok:
+            if count==0: start=r['ms']
+            count+=1
+            if count>=consecutive: return {'first_ms':start,'confirmed_ms':r['ms']}
+        else: start=None; count=0
+        prev=r['ms']
+    return None
+
+
+def analyze(root, data):
+    # Metadata are declarations from operator, not proof of alignment or hardware.
+    for key in ('scenario_id','settings_sha256','hardware_id','reference','roi','runs'):
+        if key not in data: raise ValueError('missing '+key)
+    if not data['scenario_id'] or not data['hardware_id'] or len(data['settings_sha256'])!=64:
+        raise ValueError('invalid capture identity')
+    roi=data['roi'];
+    if len(roi)!=4 or any(type(v) is not int for v in roi): raise ValueError('invalid ROI')
+    limits=dict(min_edge_ratio=.85,max_edge_ratio=1.2,min_edge_corr=.9,max_mae=8.)
+    limits.update(data.get('limits',{}))
+    if set(limits)!={'min_edge_ratio','max_edge_ratio','min_edge_corr','max_mae'} or any(not math.isfinite(v) for v in limits.values()) or not(0<limits['min_edge_ratio']<=limits['max_edge_ratio'] and -1<=limits['min_edge_corr']<=1 and limits['max_mae']>=0): raise ValueError('invalid limits')
+    consecutive=data.get('consecutive',3); gap=data.get('max_gap_ms',250)
+    if type(consecutive) is not int or consecutive<2 or not math.isfinite(gap) or gap<=0: raise ValueError('invalid confirmation window')
+    ref, size, ref_sha=load_crop(root,data['reference'],roi)
+    if float(np.linalg.norm(edges(ref)))<1e-9: raise ValueError('reference has no measurable edges')
+    out={}
+    if set(data['runs'])!={'reference','control','candidate'}: raise ValueError('three independent runs required')
+    for role,run in data['runs'].items():
+        if any(run.get(k)!=data[k] for k in ('scenario_id','settings_sha256','hardware_id')):
+            raise ValueError('unmatched capture identity: '+role)
+        rows=[]; prev=-1
+        for row in run['samples']:
+            ms=row['ms'];
+            if not isinstance(ms,(int,float)) or not math.isfinite(ms) or ms<0 or ms<=prev: raise ValueError('unordered or invalid samples')
+            im,dim,sha=load_crop(root,row['png'],roi)
+            if dim!=size: raise ValueError('unequal screenshot dimensions')
+            rows.append(dict(ms=ms,sha256=sha,**score(im,ref)));prev=ms
+        if len(rows)<consecutive: raise ValueError('too few samples')
+        out[role]={'samples':rows,'readiness':event(rows,limits,consecutive,gap)}
+    r,c,b=[out[k]['readiness'] for k in ('reference','control','candidate')]
+    status='manual_review_required'
+    if not (r and c): status='invalid_reference_or_control'
+    elif not b: status='candidate_not_ready_within_capture'
+    else: status='candidate_ready_review_alignment'
+    return dict(status=status, scenario_id=data['scenario_id'],settings_sha256=data['settings_sha256'],hardware_id=data['hardware_id'],roi=roi,reference_sha256=ref_sha,limits=limits,consecutive=consecutive,max_gap_ms=gap,runs=out,reference_repeat_spread_ms=abs(r['first_ms']-c['first_ms']) if r and c else None,candidate_delta_vs_reference_ms=b['first_ms']-r['first_ms'] if b and r and c else None,warning='Fixed camera, matching exposure/AA, same game state and time origin required. Noise/sharpening cannot substitute for matching reference edges. Review paired images manually; no automatic visual-grade or FPS claim.')
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('manifest',type=Path);p.add_argument('--out',type=Path,required=True);args=p.parse_args()
+    result=analyze(args.manifest.parent,json.loads(args.manifest.read_text(encoding='utf-8')))
+    args.out.write_text(json.dumps(result,indent=2,allow_nan=False),encoding='utf-8')
+    print(result['status'])
+if __name__=='__main__': main()
