@@ -38,11 +38,15 @@ def score(im, ref):
     return dict(edge_ratio=norm/den, edge_correlation=corr, mae=float(np.mean(np.abs(im-ref))))
 
 
+def is_ready(row, limits):
+    return (limits['min_edge_ratio'] <= row['edge_ratio'] <= limits['max_edge_ratio'] and
+            row['edge_correlation'] >= limits['min_edge_corr'] and row['mae'] <= limits['max_mae'])
+
+
 def event(rows, limits, consecutive, max_gap_ms):
     start=None; count=0; prev=None
     for r in rows:
-        ok=(limits['min_edge_ratio']<=r['edge_ratio']<=limits['max_edge_ratio'] and
-            r['edge_correlation']>=limits['min_edge_corr'] and r['mae']<=limits['max_mae'])
+        ok=is_ready(r,limits)
         if prev is not None and r['ms']-prev>max_gap_ms:
             start=None; count=0
         if ok:
@@ -52,6 +56,43 @@ def event(rows, limits, consecutive, max_gap_ms):
         else: start=None; count=0
         prev=r['ms']
     return None
+
+
+def stability(rows, limits, consecutive, max_gap_ms, readiness):
+    if readiness is None:
+        return {'status':'not_confirmed','losses':[], 'unknown_gap_ms':None}
+    tail=[r for r in rows if r['ms']>=readiness['first_ms']]
+    losses=[]; gap_ms=0.; observed_ready_ms=0.; observed_blur_ms=0.; first=None; last=None; count=0
+    for i,r in enumerate(tail):
+        t=r['ms']; ok=is_ready(r,limits)
+        if last is not None:
+            delta=t-last['ms']
+            if delta>max_gap_ms:
+                gap_ms+=delta
+                if first is not None:
+                    losses.append({'start_ms':first,'last_blurred_ms':last['ms'],'recovery_ms':None,'end_reason':'capture_gap','samples':count})
+                first=None; count=0
+            else:
+                # Hold the previous sample until the next one; this is an interval estimate.
+                if is_ready(last,limits): observed_ready_ms+=delta
+                else: observed_blur_ms+=delta
+        if not ok:
+            if first is None: first=t; count=0
+            count+=1
+        elif first is not None:
+            losses.append({'start_ms':first,'last_blurred_ms':last['ms'],'recovery_ms':t,'end_reason':'next_ready_sample','samples':count})
+            first=None; count=0
+        last=r
+    if first is not None:
+        losses.append({'start_ms':first,'last_blurred_ms':last['ms'],'recovery_ms':None,'end_reason':'capture_ended','samples':count})
+    # Confirm the final contiguous ready segment independently, without treating gaps as clear intervals.
+    final_count=0; start_final=None; next_time=None
+    for r in reversed(tail):
+        if not is_ready(r,limits) or (next_time is not None and next_time-r['ms']>max_gap_ms): break
+        final_count+=1;start_final=r['ms'];next_time=r['ms']
+    known=observed_ready_ms+observed_blur_ms
+    status='stable_in_observed_samples' if not losses and gap_ms==0 and final_count>=consecutive else 'nitidity_lost_or_coverage_gap'
+    return {'status':status,'losses':losses,'unknown_gap_ms':gap_ms,'estimated_blurred_ms':observed_blur_ms,'estimated_ready_fraction':observed_ready_ms/known if known else None,'final_contiguous_ready_ms':start_final if final_count>=consecutive else None, 'last_sample_ready':is_ready(tail[-1],limits)}
 
 
 def analyze(root, data):
@@ -82,11 +123,15 @@ def analyze(root, data):
             if dim!=size: raise ValueError('unequal screenshot dimensions')
             rows.append(dict(ms=ms,sha256=sha,**score(im,ref)));prev=ms
         if len(rows)<consecutive: raise ValueError('too few samples')
-        out[role]={'samples':rows,'readiness':event(rows,limits,consecutive,gap)}
+        readiness=event(rows,limits,consecutive,gap)
+        out[role]={'samples':rows,'readiness':readiness,'stability':stability(rows,limits,consecutive,gap,readiness),'experiment':run.get('experiment',{})}
     r,c,b=[out[k]['readiness'] for k in ('reference','control','candidate')]
     status='manual_review_required'
     if not (r and c): status='invalid_reference_or_control'
     elif not b: status='candidate_not_ready_within_capture'
+    elif any(out[k]['stability']['status']!='stable_in_observed_samples' for k in ('reference','control')):
+        status='reference_or_control_unstable_review_all_runs'
+    elif out['candidate']['stability']['status']!='stable_in_observed_samples': status='candidate_ready_but_lost_nitidity_or_coverage'
     else: status='candidate_ready_review_alignment'
     return dict(status=status, scenario_id=data['scenario_id'],settings_sha256=data['settings_sha256'],hardware_id=data['hardware_id'],roi=roi,reference_sha256=ref_sha,limits=limits,consecutive=consecutive,max_gap_ms=gap,runs=out,reference_repeat_spread_ms=abs(r['first_ms']-c['first_ms']) if r and c else None,candidate_delta_vs_reference_ms=b['first_ms']-r['first_ms'] if b and r and c else None,warning='Fixed camera, matching exposure/AA, same game state and time origin required. Noise/sharpening cannot substitute for matching reference edges. Review paired images manually; no automatic visual-grade or FPS claim.')
 
