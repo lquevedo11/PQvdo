@@ -11,8 +11,15 @@ const CAPACITY: usize = 64;
 
 #[cfg(windows)]
 fn thread_cycles() -> Option<u64> {
+    // SAFETY: the pseudo-handle is valid on this thread.
+    unsafe { cycles_of(windows_sys::Win32::System::Threading::GetCurrentThread()) }
+}
+
+/// # Safety
+/// `thread` is open for the call, with the right to query it.
+#[cfg(windows)]
+pub(super) unsafe fn cycles_of(thread: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
     use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::Threading::GetCurrentThread;
 
     // The windows-sys binding needs the separate WindowsProgramming feature.
     #[link(name = "kernel32")]
@@ -20,9 +27,9 @@ fn thread_cycles() -> Option<u64> {
         fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
     }
     let mut cycles = 0;
-    // SAFETY: the pseudo-handle is valid on this thread and the output is
-    // writable for the duration of the synchronous query.
-    let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    // SAFETY: the caller's handle, and an output writable for the
+    // duration of the synchronous query.
+    let ok = unsafe { QueryThreadCycleTime(thread, &mut cycles) };
     (ok != 0).then_some(cycles)
 }
 

@@ -60,6 +60,7 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_PPA_LOG",
     "LARP_UI_HALF",
     "LARP_RESIDENCY_PRIORITY",
     "LARP_MESH_DRAIN",
@@ -1470,6 +1471,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
+            "LARP_PPA_LOG",
             "LARP_CACHE_GC", "LARP_CACHE_GC_GRACE_DAYS",
             "LARP_D3D12_DRED",
             "LARP_MESH_DRAIN",

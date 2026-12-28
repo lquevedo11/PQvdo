@@ -88,6 +88,7 @@ pub mod uihalf;
 mod driver_threads;
 mod drivercache;
 mod emptypages;
+mod ppa;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

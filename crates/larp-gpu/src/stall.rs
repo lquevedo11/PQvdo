@@ -172,6 +172,17 @@ fn slot() -> Option<&'static Slot> {
     i.ok().and_then(|i| SLOT.get(i as usize))
 }
 
+/// This thread's place among the slots, for [`seen`].
+pub(crate) fn my_slot() -> Option<u32> {
+    slot()?;
+    MINE.try_with(std::cell::Cell::get).ok()
+}
+
+/// What the thread at place `i` ([`my_slot`]) notes now.
+pub(crate) fn seen(i: u32) -> Doing {
+    SLOT.get(i as usize).map_or(Doing::Nothing, |s| Doing::from(s.what.load(Relaxed)))
+}
+
 /// Avoid a clock read per PSO switch when the watchdog is disabled.
 #[inline]
 pub(crate) fn pipeline_note(what: Doing, key: usize) -> Option<Noted> {

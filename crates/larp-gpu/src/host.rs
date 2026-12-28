@@ -22501,7 +22501,16 @@ impl Meter {
                 present_us: h_us[HITCH_PRESENT],
                 paced_us,
             });
-            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
+            let long = thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active();
+            crate::ppa::frame(now, crate::ppa::Parts {
+                frame: u64::from(dt_us),
+                present: h_us[HITCH_PRESENT],
+                lists: h_us[HITCH_THIN_WAIT],
+                card: h_us[HITCH_GPU_WAIT],
+                prepare: h_us[HITCH_PREP] + h_us[HITCH_PRE_PREP],
+                paced: paced_us + h_us[HITCH_ADAPTIVE_WAIT] + h_us[HITCH_REFLEX],
+            }, long);
+            if long {
                 let (recovers, wait_us) = FRAME_BATCH_STATS.get().map_or((0, 0), |take| take());
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.

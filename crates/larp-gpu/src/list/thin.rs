@@ -1559,7 +1559,7 @@ pub(crate) fn unpack_owner(packed: u64) -> Option<(usize, u64)> {
 #[cfg(windows)]
 fn duplicate_current_thread_handle() -> usize {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, THREAD_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION};
     let mut handle: HANDLE = std::ptr::null_mut();
     // SAFETY: pseudo-handles refer to the current process/thread. The slot
     // owns the duplicate until the worker registration drops.
@@ -1570,7 +1570,7 @@ fn duplicate_current_thread_handle() -> usize {
             GetCurrentThread(),
             proc,
             &raw mut handle,
-            THREAD_SET_INFORMATION,
+            THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
             0,
             0,
         )
@@ -1665,6 +1665,7 @@ pub(crate) struct WorkerSlot {
     epoch: AtomicU64,
     boosted: AtomicBool,
     ctrl: Mutex<WorkerCtrl>,
+    seen: crate::ppa::Seen,
 }
 
 impl WorkerSlot {
@@ -1673,6 +1674,7 @@ impl WorkerSlot {
             epoch: AtomicU64::new(0),
             boosted: AtomicBool::new(false),
             ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false, compiling: false, tail: None }),
+            seen: crate::ppa::Seen::new(),
         }
     }
 
@@ -1680,7 +1682,15 @@ impl WorkerSlot {
         let mut ctrl = held(&self.ctrl);
         debug_assert_eq!(ctrl.handle, 0);
         ctrl.handle = duplicate_current_thread_handle();
+        self.seen.started();
         WorkerRegistration(self)
+    }
+
+    /// The processor time of its thread so far (`crate::ppa`).
+    fn cycles(&self) -> Option<u64> {
+        let ctrl = held(&self.ctrl);
+        // SAFETY: the slot's handle, which stays open while its lock is held.
+        (ctrl.handle != 0).then(|| unsafe { trace::cycles_of(ctrl.handle as _) }).flatten()
     }
 
     #[inline]
@@ -3074,6 +3084,9 @@ impl Recording {
                     slot.boost_if_epoch(ep, true, waiting);
                 }
             }
+            if let Some(s) = slot {
+                WORKER_SLOTS[s].seen.here();
+            }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
             let (calls, closed) = translate(back, &chunk, self);
@@ -4229,9 +4242,10 @@ impl Batch {
                 }
             }
             let mut run_inline = |rec: Arc<Recording>| {
-                let start = (threshold != 0).then(std::time::Instant::now);
+                let start = std::time::Instant::now();
                 rec.run_guarded();
-                if let Some(start) = start {
+                crate::ppa::waited(crate::ppa::Wait::Own, start.elapsed());
+                if threshold != 0 {
                     inline_us += start.elapsed().as_micros() as u64;
                     inline_lists += 1;
                 }
@@ -4311,7 +4325,9 @@ impl Batch {
                     {
                         let inner = held(&rec.inner);
                         if !settled_unlocked(rec, &inner, placer) {
+                            let start = std::time::Instant::now();
                             rec.wait_for_change(inner, true, std::time::Duration::from_millis(2));
+                            crate::ppa::waited(crate::ppa::Wait::Other, start.elapsed());
                         }
                     }
                     continue;
@@ -4343,7 +4359,12 @@ impl Batch {
                 if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
                     let candidate = tail_boost().map(|tail| (tail, target.owner.load(Acquire)));
                     let start = (threshold != 0).then(std::time::Instant::now);
+                    let owner = unpack_owner(target.owner.load(Acquire)).map(|(slot, _)| &WORKER_SLOTS[slot]);
+                    let watch = crate::ppa::Watch::begin(owner.map(|o| (&o.seen, o.cycles())));
                     let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
+                    if let Some(watch) = watch {
+                        watch.end(owner.and_then(WorkerSlot::cycles));
+                    }
                     if let Some(start) = start {
                         sleep_us += start.elapsed().as_micros() as u64;
                         waits += 1;
@@ -4384,6 +4405,7 @@ impl Batch {
         // submits does once the queue has taken these lists: [`Placing`].)
         let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
         crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+        crate::ppa::sent(thin_t0);
         if threshold != 0 && total_us >= threshold {
             tracing::info!(
                 total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
@@ -9502,6 +9524,56 @@ mod table_lock_tests {
     /// No lock of table `i` is held for writing.
     fn free(i: usize) -> bool {
         LOCKS[i][..lanes()].iter().all(|s| s.0.try_read().is_ok())
+    }
+
+    /// On every processor of this PC, both kinds of a hybrid one.
+    #[test]
+    fn a_waiting_submission_tells_a_running_translator_from_a_stopped_one() {
+        use crate::ppa::{Wait, Watch};
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+        let cpus = std::thread::available_parallelism().unwrap().get().min(64);
+        let mut told = Vec::new();
+        for cpu in 0..cpus {
+            static STATE: AtomicUsize = AtomicUsize::new(0);
+            STATE.store(0, Release);
+            let slot = WorkerSlot::new();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    // SAFETY: a plain call on this thread.
+                    unsafe { SetThreadAffinityMask(GetCurrentThread(), 1 << cpu) };
+                    let _registered = slot.register_current_thread();
+                    slot.seen.here();
+                    STATE.store(1, Release);
+                    while STATE.load(Acquire) != 2 {
+                        std::hint::spin_loop();
+                    }
+                    STATE.store(3, Release);
+                    while STATE.load(Acquire) != 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                });
+                let look = || {
+                    let watch = Watch::begin(Some((&slot.seen, slot.cycles()))).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    watch.end(slot.cycles())
+                };
+                while STATE.load(Acquire) != 1 {
+                    std::thread::yield_now();
+                }
+                let ran = look();
+                STATE.store(2, Release);
+                while STATE.load(Acquire) != 3 {
+                    std::thread::yield_now();
+                }
+                let slept = look();
+                STATE.store(4, Release);
+                told.push((ran, slept));
+            });
+        }
+        println!("{told:?}");
+        // Another test can hold a processor for the whole of a look.
+        let right = told.iter().filter(|(ran, slept)| matches!(ran, Wait::Fast | Wait::Slow) && *slept == Wait::Stopped).count();
+        assert!(right * 3 >= cpus * 2, "{told:?}");
     }
 
     #[test]
