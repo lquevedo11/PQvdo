@@ -4,7 +4,7 @@ use std::ffi::c_void;
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, E_UNEXPECTED};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::{GUID, HRESULT, Interface};
+use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 // A função pública aceita um IID dinâmico e devolve o HRESULT bruto. A
 // projeção genérica da crate windows escolhe IID de compilação e converte
@@ -25,9 +25,10 @@ fn obter_com(
     iid: *const GUID, saida: *mut *mut c_void,
     sistema: impl FnOnce(*const GUID, *mut *mut c_void) -> HRESULT,
 ) -> HRESULT {
-    if saida.is_null() { return E_POINTER; }
-    // SAFETY: saída do programa, conferida não nula.
-    unsafe { *saida = std::ptr::null_mut() };
+    if !saida.is_null() {
+        // SAFETY: saída do programa, conferida não nula.
+        unsafe { *saida = std::ptr::null_mut() };
+    }
     if iid.is_null() { return E_POINTER; }
     // SAFETY: IID público informado pelo programa como em D3D12GetDebugInterface.
     if !PERMITIDAS.contains(unsafe { &*iid }) { return E_NOINTERFACE; }
@@ -40,6 +41,13 @@ fn obter_com(
         return hr;
     }
     if p.is_null() { return E_UNEXPECTED; }
+    if saida.is_null() {
+        // Opcional na documentação: quem só pergunta tem a resposta, e a
+        // referência é solta. Nulo não vai ao sistema: há D3D12 que cai com ele.
+        // SAFETY: a referência que acabou de vir.
+        drop(unsafe { IUnknown::from_raw(p) });
+        return hr;
+    }
     // SAFETY: houve sucesso do sistema, que devolveu uma referência COM do
     // IID pedido. Passamos essa referência (sem QI, AddRef ou envoltório).
     unsafe { *saida = p };
@@ -61,7 +69,7 @@ mod testes {
     use super::*;
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
     use windows::Win32::{Foundation::{E_FAIL, E_OUTOFMEMORY, S_FALSE, S_OK}, Graphics::Dxgi::DXGI_ERROR_SDK_COMPONENT_MISSING};
-    use windows::core::{IUnknown, implement};
+    use windows::core::implement;
 
     #[implement(ID3D12Debug)]
     struct DebugSimulado(Arc<AtomicUsize>);
@@ -147,7 +155,15 @@ mod testes {
         saida = std::ptr::dangling_mut();
         assert_eq!(obter_com(std::ptr::null(), &mut saida, |_, _| panic!("IID nulo")), E_POINTER);
         assert!(saida.is_null());
-        assert_eq!(obter_com(&ID3D12Debug::IID, std::ptr::null_mut(), |_, _| panic!("saída nula")), E_POINTER);
+        assert_eq!(obter_com(&ID3D12Device::IID, std::ptr::null_mut(), |_, _| panic!("IID fora da lista chegou ao host")), E_NOINTERFACE);
+        let vida = Arc::new(AtomicUsize::new(0));
+        for hr in [S_OK, DXGI_ERROR_SDK_COMPONENT_MISSING] {
+            assert_eq!(obter_com(&ID3D12Debug::IID, std::ptr::null_mut(), |_, s| {
+                if hr.is_ok() { unsafe { *s = ID3D12Debug::from(DebugSimulado(vida.clone())).into_raw() }; }
+                hr
+            }), hr);
+            assert_eq!(Arc::strong_count(&vida), 1, "sem saída, a referência ficou presa");
+        }
     }
 
     #[test]
@@ -166,6 +182,7 @@ mod testes {
             let hr = unsafe { D3D12GetDebugInterface(iid, &mut real) };
             let nosso = f(iid, &mut fruki);
             assert_eq!(hr, nosso, "IID {iid:?}");
+            assert_eq!(hr, f(iid, std::ptr::null_mut()), "sem saída, IID {iid:?}");
             if hr.is_ok() {
                 assert!(!real.is_null() && !fruki.is_null());
                 unsafe {

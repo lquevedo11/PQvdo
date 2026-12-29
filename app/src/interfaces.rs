@@ -28,6 +28,7 @@ const LADO: u32 = 64;
 const N: u32 = 4096;
 
 pub type Criar = extern "system" fn(*mut c_void, D3D_FEATURE_LEVEL, *const GUID, *mut *mut c_void) -> HRESULT;
+type Obter = extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
 pub type R<T> = Result<T, String>;
 
 /// O nome de cada passo e o código que ele deu.
@@ -260,14 +261,40 @@ fn cercas(d: &ID3D12Device1, pula: bool, p: &mut Placar) -> R<bool> {
     }
 }
 
-/// O contrato só muda a residência de quatro tipos: blocos, recursos próprios,
-/// descritores e consultas (documentação de `MakeResident`). Herdar
-/// `ID3D12Pageable` não promete nada, e um pipeline herda. Cada objeto vai
-/// sozinho, para o código dizer qual o sistema recusou; dos que não estão nos
-/// quatro só se compara a resposta. Volta com os dos quatro que foram recusados.
+/// Só pede e solta os controladores de diagnóstico: nada é ligado.
+fn controladores(obter: Obter, p: &mut Placar) -> R<()> {
+    let todos = [
+        ("ID3D12Debug", ID3D12Debug::IID),
+        ("ID3D12Debug1", ID3D12Debug1::IID),
+        ("ID3D12Debug2", ID3D12Debug2::IID),
+        ("ID3D12Debug3", ID3D12Debug3::IID),
+        ("ID3D12Debug4", ID3D12Debug4::IID),
+        ("ID3D12Debug5", ID3D12Debug5::IID),
+        ("ID3D12Debug6", ID3D12Debug6::IID),
+        ("DRED Settings", ID3D12DeviceRemovedExtendedDataSettings::IID),
+        ("DRED Settings1", ID3D12DeviceRemovedExtendedDataSettings1::IID),
+        ("DRED Settings2", ID3D12DeviceRemovedExtendedDataSettings2::IID),
+    ];
+    for (nome, iid) in todos {
+        let mut s = std::ptr::null_mut();
+        let r = obter(&iid, &mut s);
+        p.nota(nome, r);
+        // SAFETY: a referência que acabou de vir, se veio.
+        let veio = (!s.is_null()).then(|| unsafe { IUnknown::from_raw(s) });
+        certo(veio.is_some() == r.is_ok(), &format!("{nome}: o código e a saída não combinam"))?;
+    }
+    Ok(())
+}
+
+/// A documentação só fala de prioridade de blocos e de recursos ([Residency]).
+/// Descritores, consultas e pipelines herdam `ID3D12Pageable`, mas a RTX 4050 os
+/// recusou, e no fim o dispositivo estava removido: não se pede para eles.
+/// `PRIORITY_MAXIMUM` também não é garantida. Volta com o que foi recusado.
 ///
 /// A prioridade não se lê de volta: quem chega ao driver é conferido em teste.
-fn prioridade(d: &ID3D12Device1, pso: &ID3D12PipelineState, p: &mut Placar) -> R<Vec<String>> {
+///
+/// [Residency]: https://learn.microsoft.com/en-us/windows/win32/direct3d12/residency
+fn prioridade(d: &ID3D12Device1, p: &mut Placar) -> R<Vec<String>> {
     let erro = no("prioridade");
     // SAFETY: objetos nossos.
     unsafe {
@@ -284,51 +311,25 @@ fn prioridade(d: &ID3D12Device1, pso: &ID3D12PipelineState, p: &mut Placar) -> R
             d.CreateCommittedResource(&em, D3D12_HEAP_FLAG_NONE, &x, D3D12_RESOURCE_STATE_COMMON, None, &mut r).map_err(&erro)?;
             r.ok_or("prioridade: sem recurso")?
         };
-        let descritores = |f| {
-            let x = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 4, Flags: f, ..Default::default() };
-            d.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&x).map_err(&erro)
-        };
-        let consultas: ID3D12QueryHeap = {
-            let mut q = None;
-            d.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 4, NodeMask: 0 }, &mut q).map_err(&erro)?;
-            q.ok_or("prioridade: sem consultas")?
-        };
-        const NO_CONTRATO: usize = 4;
-        let todos = [
-            ("bloco", bloco.cast()),
-            ("recurso próprio", recurso.cast()),
-            ("descritores dos shaders", descritores(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?.cast()),
-            ("consultas", consultas.cast()),
-            ("descritores só da CPU", descritores(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?.cast()),
-            ("pipeline", pso.cast()),
-        ];
-        let todos: Vec<(&str, Option<ID3D12Pageable>)> = todos.into_iter().map(|(n, o)| Ok((n, Some(o.map_err(&erro)?)))).collect::<R<_>>()?;
-        let pede = |o: &[Option<ID3D12Pageable>], v: &[D3D12_RESIDENCY_PRIORITY]| codigo(&d.SetResidencyPriority(o.len() as u32, o.as_ptr(), v.as_ptr()));
+        let dois: [Option<ID3D12Pageable>; 2] = [Some(bloco.cast().map_err(&erro)?), Some(recurso.cast().map_err(&erro)?)];
         let mut fora = Vec::new();
-        let mut ve = |nome: String, r: HRESULT, contrato: bool| {
+        let mut pede = |nome: String, o: &[Option<ID3D12Pageable>], v: &[D3D12_RESIDENCY_PRIORITY]| {
+            let r = codigo(&d.SetResidencyPriority(o.len() as u32, o.as_ptr(), v.as_ptr()));
             p.nota(&nome, r);
-            if contrato && r != OK {
+            if r != OK {
                 fora.push(format!("{nome} ({:#010x})", r.0));
             }
+            // Na hora, e não no fim: o próximo passo num dispositivo removido
+            // não prova nada, e assim se sabe qual chamada o derrubou.
+            let motivo = codigo(&d.GetDeviceRemovedReason());
+            certo(motivo == OK, &format!("{nome}: o dispositivo foi removido ({:#010x})", motivo.0))
         };
-        for (i, (n, o)) in todos.iter().enumerate() {
-            ve(format!("prioridade de {n}"), pede(std::slice::from_ref(o), &[D3D12_RESIDENCY_PRIORITY_NORMAL]), i < NO_CONTRATO);
+        for (o, nome) in dois.iter().zip(["bloco", "recurso próprio"]) {
+            for v in [D3D12_RESIDENCY_PRIORITY_MINIMUM, D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_NORMAL] {
+                pede(format!("prioridade {:#010x} de {nome}", v.0), std::slice::from_ref(o), &[v])?;
+            }
         }
-        let valores = [
-            D3D12_RESIDENCY_PRIORITY_MINIMUM,
-            D3D12_RESIDENCY_PRIORITY_LOW,
-            D3D12_RESIDENCY_PRIORITY_HIGH,
-            D3D12_RESIDENCY_PRIORITY_MAXIMUM,
-            D3D12_RESIDENCY_PRIORITY_NORMAL,
-        ];
-        for v in valores {
-            ve(format!("prioridade {:#010x} no recurso próprio", v.0), pede(std::slice::from_ref(&todos[1].1), &[v]), true);
-        }
-        let objetos: Vec<_> = todos.into_iter().map(|(_, o)| o).collect();
-        ve("prioridade dos quatro juntos".into(), pede(&objetos[..NO_CONTRATO], &valores[..NO_CONTRATO]), true);
-        ve("prioridade dos quatro com um pipeline".into(), pede(&[&objetos[..NO_CONTRATO], &objetos[5..]].concat(), &valores), false);
-        // Uma recusa não pode custar o dispositivo.
-        p.quer("dispositivo depois das prioridades", codigo(&d.GetDeviceRemovedReason()), OK)?;
+        pede("prioridade dos dois juntos".into(), &dois, &[D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_NORMAL])?;
         Ok(fora)
     }
 }
@@ -410,13 +411,19 @@ struct Corrida {
     biblioteca: Option<usize>,
     /// Esperar por todas as cercas sem evento voltou.
     sem_evento: bool,
-    /// Prioridades que o contrato admite e que foram recusadas.
+    /// Prioridades documentadas que foram recusadas.
     prioridades: Vec<String>,
 }
 
-fn correr(quem: &'static str, criar: Criar, pula: bool) -> R<Corrida> {
+fn correr(quem: &'static str, criar: Criar, obter: Obter, pula: bool) -> R<Corrida> {
     let mut p = Placar(quem, Vec::new());
+    controladores(obter, &mut p)?;
     let d = novo(criar)?;
+    let vivo = |depois: &str| {
+        // SAFETY: consulta.
+        let r = codigo(&unsafe { d.GetDeviceRemovedReason() });
+        certo(r == OK, &format!("{depois}: o dispositivo foi removido ({:#010x})", r.0))
+    };
     identidade(&d, criar, &mut p)?;
     let mut f = D3D12_FEATURE_DATA_SHADER_CACHE::default();
     // SAFETY: consultas e descrições nossas.
@@ -431,8 +438,10 @@ fn correr(quem: &'static str, criar: Criar, pula: bool) -> R<Corrida> {
     let imagens = usar(&d, &raiz, &c, &g).map_err(no("usar"))?;
     certo(imagens.iter().all(|i| i.chunks(4).any(|x| x != &i[..4])), "a imagem saiu lisa: a comparação não provaria nada")?;
     let sem_evento = cercas(&d, pula, &mut p)?;
-    let prioridades = prioridade(&d, &c, &mut p)?;
+    vivo("imagens e cercas")?;
+    let prioridades = prioridade(&d, &mut p)?;
     let biblioteca = biblioteca(&d, &raiz, [&c, &g], &imagens, &mut p)?;
+    vivo("biblioteca")?;
     Ok(Corrida { placar: p, imagens, biblioteca, sem_evento, prioridades })
 }
 
@@ -540,8 +549,11 @@ fn tudo(pasta: Option<&Path>) -> R<Vec<String>> {
     let funcao = |f: Option<u64>| f.map(|f| unsafe { std::mem::transmute::<*const c_void, Criar>(f as *const c_void) }).ok_or("sem D3D12CreateDevice");
     let fruki = funcao(nomes("D3D12CreateDevice"))?;
     let sistema = funcao(conferir::do_sistema("d3d12.dll", Nome::Texto("D3D12CreateDevice")))?;
-    let a = correr("sistema", sistema, false).map_err(|e| format!("sistema: {e}"))?;
-    let b = correr("fruki", fruki, !a.sem_evento).map_err(|e| format!("fruki: {e}"))?;
+    // SAFETY: idem.
+    let funcao = |f: Option<u64>| f.map(|f| unsafe { std::mem::transmute::<*const c_void, Obter>(f as *const c_void) }).ok_or("sem D3D12GetDebugInterface");
+    let (diz_f, diz_s) = (funcao(nomes("D3D12GetDebugInterface"))?, funcao(conferir::do_sistema("d3d12.dll", Nome::Texto("D3D12GetDebugInterface")))?);
+    let a = correr("sistema", sistema, diz_s, false).map_err(|e| format!("sistema: {e}"))?;
+    let b = correr("fruki", fruki, diz_f, !a.sem_evento).map_err(|e| format!("fruki: {e}"))?;
     certo(vivos() == 0, "sobrou objeto vivo")?;
     if a.sem_evento {
         certo(b.sem_evento, "esperar por todas as cercas sem evento volta no sistema e não na Fruki")?;
@@ -558,7 +570,7 @@ fn tudo(pasta: Option<&Path>) -> R<Vec<String>> {
     println!("fruki: recusas certas, e um dispositivo só com 8 fios juntos");
     let mut falta = Vec::new();
     if !a.prioridades.is_empty() {
-        falta.push(format!("o sistema recusou prioridade em objeto que o contrato admite: {}", a.prioridades.join(", ")));
+        falta.push(format!("o sistema recusou prioridade de bloco ou de recurso: {}", a.prioridades.join(", ")));
     }
     let Some(n) = b.biblioteca else {
         falta.push("este driver não oferece biblioteca de pipelines".into());
@@ -590,6 +602,7 @@ pub mod provas {
 
     use fruki_contrato::NaPlaca;
     use fruki_d3d12::envolver;
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL;
 
     use super::*;
 
@@ -600,54 +613,65 @@ pub mod provas {
     static CERTA: OnceLock<Prioridade> = OnceLock::new();
     static RECUSA: Mutex<GUID> = Mutex::new(GUID::zeroed());
 
-    /// Um sistema que recusa o lote inteiro se nele há um objeto do tipo de `RECUSA`.
+    static REMOVIDO: Mutex<HRESULT> = Mutex::new(OK);
+
+    /// Um sistema que recusa o tipo de `RECUSA` e, como a RTX 4050, perde o
+    /// dispositivo se lhe pedem para o que não é bloco nem recurso.
     unsafe extern "system" fn exigente(d: *mut c_void, n: u32, o: *const *mut c_void, p: *const D3D12_RESIDENCY_PRIORITY) -> HRESULT {
-        let tipo = *RECUSA.lock().unwrap();
+        let recusa = *RECUSA.lock().unwrap();
         // SAFETY: `n` objetos vivos, e os argumentos do sistema para o sistema.
         unsafe {
-            let tem = std::slice::from_raw_parts(o, n as usize).iter().any(|o| {
+            let e = |o: &*mut c_void, tipo: &GUID| {
                 let mut s = std::ptr::null_mut();
-                let e = IUnknown::from_raw_borrowed(o).unwrap().query(&tipo, &mut s).is_ok();
+                let e = IUnknown::from_raw_borrowed(o).unwrap().query(tipo, &mut s).is_ok();
                 drop((!s.is_null()).then(|| IUnknown::from_raw(s)));
                 e
-            });
-            if tem { E_INVALIDARG } else { CERTA.get().unwrap()(d, n, o, p) }
+            };
+            let o_s = std::slice::from_raw_parts(o, n as usize);
+            if o_s.iter().any(|o| !e(o, &ID3D12Heap::IID) && !e(o, &ID3D12Resource::IID)) {
+                *REMOVIDO.lock().unwrap() = DXGI_ERROR_INVALID_CALL;
+                return E_INVALIDARG;
+            }
+            if o_s.iter().any(|o| e(o, &recusa)) { E_INVALIDARG } else { CERTA.get().unwrap()(d, n, o, p) }
         }
+    }
+    unsafe extern "system" fn motivo(_: *mut c_void) -> HRESULT {
+        *REMOVIDO.lock().unwrap()
     }
 
     #[test]
-    fn pipeline_recusado_nao_e_defeito_e_objeto_do_contrato_recusado_aparece() {
+    fn prioridade_so_pede_o_documentado_e_para_se_o_dispositivo_cai() {
         let _um = UM_POR_VEZ.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: a tabela do sistema é trocada por uma cópia e devolvida no fim.
         unsafe {
             let mut hosp: Option<ID3D12Device1> = None;
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut hosp).unwrap();
             let hosp = hosp.unwrap();
-            let nosso: ID3D12Device1 = envolver(ID3D12Device::clone(&hosp), Box::new(NaPlaca)).unwrap().cast().unwrap();
+            let nosso: ID3D12Device1 = envolver(hosp.cast().unwrap(), Box::new(NaPlaca)).unwrap().cast().unwrap();
             let lugar = hosp.as_raw().cast::<*const ID3D12Device1_Vtbl>();
             let certa = *lugar;
             CERTA.set((*certa).SetResidencyPriority).unwrap();
             let mut espia = certa.read();
             espia.SetResidencyPriority = exigente;
+            espia.base__.GetDeviceRemovedReason = motivo;
             *lugar = &espia;
-            let vez = |tipo: GUID| {
+            let vez = |tipo: GUID, removido: HRESULT| {
                 *RECUSA.lock().unwrap() = tipo;
-                let mut lados = [&hosp, &nosso].map(|d| {
-                    let raiz: ID3D12RootSignature = d.CreateRootSignature(0, CS).unwrap();
-                    let pso = d.CreateComputePipelineState(&desc_c(&raiz)).unwrap();
+                let lados = [&hosp, &nosso].map(|d| {
+                    *REMOVIDO.lock().unwrap() = removido;
                     let mut p = Placar("teste", Vec::new());
-                    (prioridade(d, &pso, &mut p).unwrap(), p.1)
+                    (prioridade(d, &mut p), p.1)
                 });
                 assert_eq!(lados[0], lados[1], "a Fruki respondeu diferente do sistema");
-                std::mem::take(&mut lados[0])
+                lados.into_iter().next().unwrap()
             };
-            let (pso, bloco) = (vez(ID3D12PipelineState::IID), vez(ID3D12Heap::IID));
+            let (tudo, bloco, caiu) = (vez(GUID::zeroed(), OK), vez(ID3D12Heap::IID, OK), vez(GUID::zeroed(), DXGI_ERROR_INVALID_CALL));
             *lugar = certa;
-            // O que a RTX 4050 respondeu ao lote que tinha um pipeline.
-            assert!(pso.0.is_empty(), "{:?}", pso.0);
-            let recusados: Vec<_> = pso.1.iter().filter(|(_, r)| *r == E_INVALIDARG.0).map(|(n, _)| n.as_str()).collect();
-            assert_eq!(recusados, ["prioridade de pipeline", "prioridade dos quatro com um pipeline"]);
-            assert_eq!(bloco.0, ["prioridade de bloco (0x80070057)", "prioridade dos quatro juntos (0x80070057)"]);
+            assert_eq!(tudo.0, Ok(vec![]));
+            assert!(tudo.1.len() == 9 && tudo.1.iter().all(|(_, r)| *r == 0), "{:?}", tudo.1);
+            assert_eq!(bloco.0.unwrap().len(), 5, "os quatro do bloco e o par");
+            assert_eq!(caiu.1.len(), 1, "seguiu com o dispositivo removido");
+            assert!(caiu.0.unwrap_err().contains("removido (0x887a0001)"));
         }
     }
 }

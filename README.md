@@ -135,7 +135,7 @@ Limites: não há como saber pelo Windows que dois aparelhos são o mesmo, só q
 
 `fruki.exe dxgi` abre janelas e percorre a apresentação no sistema e na Fruki com a mesma função: criar pelas duas formas, 59 quadros lidos de volta, quatro deles com dez bits por cor, mudar de tamanho 42 vezes, metadados de HDR, recusas e quem é dono de quem. Os códigos têm de ser os mesmos.
 
-Isto **não é prova de HDR na tela**. Metadado não se lê de volta, a Microsoft [não promete que chegue ao monitor](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_5/nf-dxgi1_5-idxgiswapchain4-sethdrmetadata) e hoje aconselha a não usá-lo; a Fruki só o repassa a quem ainda o usa. O espaço de cor do HDR10 só é ligado no teste se a tela disser que o aceita, e nenhuma disse até agora. O aviso de placa também nunca foi visto funcionar: o DXGI de teste responde `E_NOTIMPL`.
+Isto **não é prova de HDR na tela**. Metadado não se lê de volta, a Microsoft [não promete que chegue ao monitor](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_5/nf-dxgi1_5-idxgiswapchain4-sethdrmetadata) e hoje aconselha a não usá-lo; a Fruki só o repassa a quem ainda o usa. O espaço de cor do HDR10 só é ligado no teste se a tela disser que o aceita: na RTX 4050 ela disse, e ele foi ligado igual nos dois lados. Do aviso de placa está provado o registro, também nela; um aviso chegando, nunca.
 
 Pedir a mesma tela duas vezes dá o mesmo objeto COM enquanto alguém o segura, também com vários fios pedindo juntos. A Fruki só o lembra por referência fraca: soltas as telas, `ResizeBuffers` é aceito, e com uma na mão é recusado, como no sistema. O próprio comando confere primeiro que o sistema se comporta assim; se numa máquina não for, ele para no lado do sistema.
 
@@ -157,7 +157,15 @@ Pedir a mesma tela duas vezes dá o mesmo objeto COM enquanto alguém o segura, 
 - Os bytes do nosso cache ficam presos à biblioteca do sistema (`fruki_d3d12::biblioteca`), e só somem quando ela sumir, mesmo que ele a segure além da nossa última referência.
 - O arquivo vai até 64 MB, com o cabeçalho, na escrita e na leitura. O que passaria disso é recusado antes de ser alocado, e o arquivo anterior fica.
 - Sem biblioteca no sistema, ou com cada leitura recusada, os pipelines são criados toda vez e nada mais muda.
-- **Até agora só custa.** Na RTX 4050 (driver 32.0.16.2147), três medições de `medir`: 1,6 a 1,9 ms sem o arquivo e 2,5 a 2,6 ms lendo dele, com o cache do próprio driver já cheio. O arquivo só valeria se o do driver sumisse e o nosso não: driver novo invalida os dois. Fica desligado.
+- **O arquivo não compensa.** Três corridas do `cache` na RTX 4050 (driver 32.0.16.2147, cache do driver já cheio), 36 pares cada, mediana do par:
+
+  | Comparação | Diferença | Mais lento em |
+  |---|---|---|
+  | do arquivo contra direto | +209, +173, +238 us | 24, 20 e 24 de 36: pelo nosso critério (27), sem diferença que se afirme |
+  | do arquivo contra sem arquivo | +714, +724, +917 us | 25, 31 e 31 de 36 |
+  | sem arquivo contra direto | -686, -794, -643 us | 8, 8 e 6 de 36: mais rápido nas três |
+
+  A última linha **não é um cache de memória que acertou**: nesse caminho a biblioteca nasce vazia, os dois pipelines são criados do mesmo jeito e nenhum é lido. Por que ainda assim sai antes, não se sabe; pode ser só a ordem em que o driver acorda. Um modo só de memória só ganharia ao pedir o mesmo pipeline duas vezes no mesmo processo, e nada na Fruki faz isso. Por isso ele não existe, e o cache segue desligado.
 - `fruki.exe cache <pasta>` diz em que passo o tempo vai (ler, conferir, abrir a biblioteca, pedir, criar) e compara com criar direto, sem cache nenhum, que é a referência. Escreve `cache.csv` na pasta. Não mede o primeiro uso da vida de um pipeline.
 
 ## O que o runtime recusa
@@ -182,9 +190,13 @@ A segunda, com memória própria: RTX 4050 Laptop, driver 621.47 (32.0.16.2147),
 | `c229121` | `conferir`, `transbordo`, `ensaio` | `CERTO` |
 | `c229121` | `interfaces cache` | `ERRO` no lado do sistema, antes de chegar à Fruki: a premissa era do teste, e estava errada (abaixo) |
 | `b5a2d77` | `device10`, `dxgi` | `CERTO` |
+| `4050f67` | `device10` | `CERTO`: 10 códigos iguais, 5 recursos, 0 vivos |
+| `4050f67` | `dxgi` | `CERTO`: 36 códigos iguais, 59 quadros certos e 40 mudanças de tamanho de cada lado, 0 vivos. O registro do aviso de placa e `SetColorSpace1` do HDR10 deram `S_OK` nos dois |
+| `4050f67` | `interfaces` | `ERRO` no lado do sistema, antes de chegar à Fruki: outra vez o defeito era do teste (abaixo) |
+| `4050f67` | `cache`, três vezes | `CERTO`; os tempos estão em [Cache de pipelines](#cache-de-pipelines) |
 | `c84438f` | `medir`, três vezes | `CERTO`. Sem diferença entre com e sem o controlador que passe do ruído |
 
-O teste `interfaces` pedia prioridade de residência também para um pipeline e exigia que o sistema aceitasse. O contrato só muda a residência de blocos, recursos próprios, descritores e consultas; herdar `ID3D12Pageable` [não promete isso](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-makeresident). Agora cada objeto vai sozinho, com o código na saída, e a Fruki tem de responder o mesmo que o sistema em todos. Um dos quatro recusado pelo sistema dá `NÃO PROVADO`, com o nome dele. **O teste novo e o `cache` ainda não rodaram em placa física**: que o recusado foi o pipeline é a explicação provável, não medida.
+O `interfaces` pedia prioridade de residência para tudo o que herda `ID3D12Pageable`. Na RTX, bloco e recurso próprio deram `S_OK`; descritores, consultas, pipeline e os lotes com eles deram `E_INVALIDARG`, e no fim `GetDeviceRemovedReason` era `0x887a0001` (`DXGI_ERROR_INVALID_CALL`): **o próprio teste derrubou o dispositivo**. Qual das chamadas foi, não se sabe, porque ele só perguntava no fim. A [documentação](https://learn.microsoft.com/en-us/windows/win32/direct3d12/residency) só fala de prioridade de blocos e recursos. Agora o teste só pede para esses dois, com os quatro valores que ela garante (`MAXIMUM` não é), e pergunta o motivo depois de cada chamada: se o dispositivo cair, para ali e diz em qual. **O teste corrigido ainda não rodou em placa física.** Um programa que peça o que o sistema não aceita recebe pela Fruki o mesmo erro, e pode perder o dispositivo do mesmo jeito.
 
 | Opção | Estado | Onde aparece |
 |---|---|---|
