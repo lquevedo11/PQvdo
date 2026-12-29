@@ -1,0 +1,18 @@
+# Fruki, bancada do interfaces e do cache. Teste sintético; não roda jogo.
+# fonte:       fruki-interfaces-cache-exp d3a24c685dfd6e656c0bd277d090f58059dfa43a
+# nucleo:      a62dc298b2e6f0b944d83a1d3c16165011d6332c
+# fruki.exe:   1442816 bytes, PE32+ x86-64, console, sem assinatura
+# compilado:   Rust 1.97.0, lld 18.1.3, DXC 1.8.2502.11, como no CONSTRUIR.md do fonte
+# importa so DLLs do Windows:
+#   KERNEL32.dll api-ms-win-core-synch-l1-2-0.dll bcryptprimitives.dll combase.dll d3d12.dll dxgi.dll gdi32.dll hid.dll ntdll.dll oleaut32.dll user32.dll xinput1_4.dll 
+# conferir tudo: sha256sum -c MANIFESTO-SHA256.txt   (no Windows, um a um: certutil -hashfile <arquivo> SHA256)
+c84cc49577f3e3ad68bc5bc12cf0f4a3549648458b8086df6b183c3ec270bb11  fruki.exe
+79ff0278df110c5b60b232e1be8fdbc877d46bda63017fc230243b77ecad9456  gerado/cena.h
+c52dc05136061168170c4014fba2eda6e9adae7f8724edbe0daee8e3c7ac3076  gerado/interfaces_cs.dxil
+9fc5be0203d1a3fc44b3fcc85cf265eb73dff7801aabf313308010024d2814d7  gerado/interfaces_ps.dxil
+041293d331fc845581006201e3d8efdfecb550d423b862abf5357b6b975850db  gerado/interfaces_vs.dxil
+506150cffbb9c4fc74e727dae7a5f76b77eb3949cb22844b733aac66e6a35a33  gerado/painel_ps.dxil
+675b57469ec208748c87013add0baf1a707282f2c4bd6ff023f656c4cbd449bd  gerado/painel_vs.dxil
+dc6f8abe0a72ff3d25ddbfdd29a601a804bb103acbd8f447738ed55cf8aa3d22  gerado/prova.bin
+f029c24dd05889fbb634f87d578ff8e52d2d71df19a02148f562ce3eb651a871  LEIA-ME.md
+705fd4d6451a31d36b3df7de96f83f30ac976c9b4a6d1e51671d8e2f33e2d0da  .gitattributes
