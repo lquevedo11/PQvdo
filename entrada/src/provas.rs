@@ -113,6 +113,17 @@ fn o_painel_rapido_so_mostra_e_o_jogo_continua() {
 }
 
 #[test]
+fn o_completo_toma_o_controle_ja_no_quadro_em_que_abre() {
+    let mut m = Mesa::nova();
+    m.segura(com(&[B::South]), 3);
+    m.jogo.clear();
+    let q = m.cru(Some((D, com(&[B::South, B::Touchpad]))), true);
+    assert_eq!((q.atalho, q.jogo), (Some(F10), Some(Controle::default())));
+    m.segura(com(&[B::South]), 3);
+    m.nada_vazou();
+}
+
+#[test]
 fn do_rapido_para_o_completo_o_controle_muda_de_dono() {
     let mut m = Mesa::nova();
     m.tecla(F9);

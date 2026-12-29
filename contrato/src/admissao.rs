@@ -325,6 +325,19 @@ mod testes {
     }
 
     #[test]
+    fn saindo_de_um_aperto_o_pc_ainda_nao_recebe() {
+        let a = Admissao::nova(0, 0);
+        let bom = no_pc(0);
+        let ruim = Conta { pc: Some(FrukiHostMemory { physical_free: 100 * MIB, ..bom.pc.unwrap() }), ..bom };
+        assert_eq!(a.colocar(&textura(1, 1), &|| ruim), Some(Onde::Placa));
+        std::thread::sleep(std::time::Duration::from_millis(PC_A_CADA_MS + 10));
+        // Há folga, mas o guarda ainda não a deu por estável.
+        assert_eq!(a.colocar(&textura(2, 1), &|| bom), Some(Onde::Placa));
+        let d = a.dentro();
+        assert_eq!(d.pc.state(d.agora()), FrukiHostState::Recovering);
+    }
+
+    #[test]
     fn so_deixa_de_contar_quando_os_tres_contadores_mostram() {
         let mut t = Transbordo::default();
         let mut agora = 0;
