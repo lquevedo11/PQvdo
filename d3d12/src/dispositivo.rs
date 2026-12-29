@@ -338,7 +338,7 @@ impl ID3D12Device_Impl for Dispositivo_Impl {
     }
     fn CreateFence(&self, v: u64, f: D3D12_FENCE_FLAGS, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
         let h = criar(|g, s| no_hosp!(self.hosp, CreateFence, v, f, g, s))?;
-        entregar(Cerca::novo(self.eu(), h), riid, s)
+        entregar(Cerca::novo(self.eu(), h)?, riid, s)
     }
     fn GetDeviceRemovedReason(&self) -> Result<()> {
         no_hosp!(self.hosp, GetDeviceRemovedReason).ok()

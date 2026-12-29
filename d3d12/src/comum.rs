@@ -368,8 +368,8 @@ macro_rules! prefixos_hospedeiro {
 
 /// Cada nível recusado tem sua própria expansão (e portanto suas próprias
 /// tabelas OnceLock). O nível de um objeto não pode alterar as tabelas que
-/// outro objeto já está usando. Vale também para a `IFruki`, que dispositivo e
-/// lista têm.
+/// outro objeto já está usando. Vale também para a `IFruki`, que dispositivo,
+/// lista e cerca têm.
 macro_rules! sem_interfaces_acima {
     ($obj:expr, $vt:ty, $iids:expr, $nivel:expr, $base:literal, $topo:literal; $($n:literal),+ $(,)?) => {{
         let obj = $obj;

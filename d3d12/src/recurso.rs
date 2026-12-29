@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use fruki_contrato::{FrukiClass, Onde, Pedido, Politica, Uso};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{E_NOINTERFACE, HANDLE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, Ref, Result, implement, interface};
@@ -300,13 +300,51 @@ pub fn biblioteca(disp: &ID3D12Device1, dados: Vec<u8>) -> Result<ID3D12Pipeline
     }
     Ok(b)
 }
-#[implement(ID3D12Fence, IFruki)]
+#[implement(ID3D12Fence1, IFruki)]
 pub(crate) struct Cerca {
     pub hosp: ID3D12Fence,
+    // Flags de criação são imutáveis. Consultamos o host uma única vez,
+    // e não guardamos uma segunda referência COM nem fazemos QI por sinal.
+    flags: Option<D3D12_FENCE_FLAGS>,
     disp: ID3D12Device,
     _vivo: Vivo,
 }
-simples!(Cerca, Cerca_Impl, ID3D12Fence, ID3D12Pageable_Impl);
+impl Cerca {
+    pub fn novo(disp: ID3D12Device, hosp: ID3D12Fence) -> Result<ID3D12Fence> {
+        let flags = match hosp.cast::<ID3D12Fence1>() {
+            // SAFETY: consulta das flags da cerca que acabou de nascer.
+            Ok(f) => Some(unsafe { f.GetCreationFlags() }),
+            Err(e) if e.code() == E_NOINTERFACE => None,
+            Err(e) => return Err(e),
+        };
+        let nivel = usize::from(flags.is_some());
+        let nosso: ID3D12Fence1 = Self { hosp, flags, disp, _vivo: Vivo::novo() }.into();
+        let nosso = sem_interfaces_acima!(nosso, ID3D12Fence1_Vtbl, [ID3D12Fence1::IID], nivel, 0, 1; 0);
+        // O prefixo herdado usa a mesma tabela (inclusive o filtro).
+        Ok(nosso.into())
+    }
+}
+// A macro implement fornece AsImpl só para o tipo declarado. A fila e a
+// residência recebem o prefixo ID3D12Fence, no mesmo ponteiro da nossa
+// tabela Fence1 até quando o QI desta última está recusado. Não fazem QI.
+impl windows::core::AsImpl<Cerca> for ID3D12Fence {
+    unsafe fn as_impl_ptr(&self) -> std::ptr::NonNull<Cerca> {
+        // SAFETY: exigência de AsImpl: o chamador já garante que é Cerca.
+        // A hierarquia simples de ID3D12Fence1 começa por ID3D12Fence.
+        unsafe {
+            let completo = std::mem::transmute::<&ID3D12Fence, &ID3D12Fence1>(self);
+            windows::core::AsImpl::as_impl_ptr(completo)
+        }
+    }
+}
+filho!(Cerca_Impl, ID3D12Pageable_Impl);
+impl ID3D12Fence1_Impl for Cerca_Impl {
+    fn GetCreationFlags(&self) -> D3D12_FENCE_FLAGS {
+        // Quem recebeu ID3D12Fence1 por QI tem necessariamente flags do host.
+        self.flags.expect("ID3D12Fence1 só é exposta com flags reais")
+    }
+}
+
 impl ID3D12Fence_Impl for Cerca_Impl {
     fn GetCompletedValue(&self) -> u64 {
         no_hosp!(self.hosp, GetCompletedValue)
@@ -360,4 +398,210 @@ pub(crate) fn descritores(disp: ID3D12Device, hosp: ID3D12DescriptorHeap) -> ID3
         GetCPUDescriptorHandleForHeapStart() -> D3D12_CPU_DESCRIPTOR_HANDLE,
         GetGPUDescriptorHandleForHeapStart() -> D3D12_GPU_DESCRIPTOR_HANDLE
     )
+}
+
+#[cfg(test)]
+mod testes_cerca {
+    use super::*;
+    use crate::{comum::vivos, dispositivo::envolver};
+    use fruki_contrato::NaPlaca;
+    use std::sync::{PoisonError, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}};
+    use windows::Win32::{Foundation::{E_NOTIMPL, E_OUTOFMEMORY}, Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0};
+
+    fn dispositivo() -> ID3D12Device {
+        let mut d = None;
+        // SAFETY: cria somente dispositivo PC.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut d) }.unwrap();
+        d.unwrap()
+    }
+
+    #[test]
+    fn cerca1_flags_reais_identidade_e_sinal_da_fila() {
+        let _um = crate::UM_POR_VEZ.lock().unwrap_or_else(PoisonError::into_inner);
+        let antes = vivos();
+        {
+            let hosp = dispositivo();
+            let d = envolver(hosp.clone(), Box::new(NaPlaca)).unwrap();
+            // O teste requer Fence1 real no Windows de controle.
+            for flags in [D3D12_FENCE_FLAG_NONE, D3D12_FENCE_FLAG_SHARED] {
+                let controle = unsafe { hosp.CreateFence::<ID3D12Fence>(3, flags) };
+                let nosso = unsafe { d.CreateFence::<ID3D12Fence1>(3, flags) };
+                // O erro de criação do host também deve ser encaminhado.
+                if let Err(e) = controle {
+                    assert_eq!(nosso.unwrap_err().code(), e.code());
+                    assert_ne!(flags, D3D12_FENCE_FLAG_NONE);
+                    println!("o sistema recusa as flags {:#x} com {:#x}, e a Fruki também", flags.0, e.code().0);
+                    continue;
+                }
+                let controle = controle.unwrap().cast::<ID3D12Fence1>().unwrap();
+                let nosso = nosso.unwrap();
+                unsafe {
+                    assert_eq!(nosso.GetCreationFlags(), controle.GetCreationFlags());
+                    assert_eq!(nosso.GetCompletedValue(), 3);
+                    assert_eq!(nosso.GetCreationFlags(), controle.GetCreationFlags());
+                    let identidade = nosso.cast::<IUnknown>().unwrap();
+                    let base = nosso.cast::<ID3D12Fence>().unwrap();
+                    let obj = nosso.cast::<ID3D12Object>().unwrap();
+                    let filho = nosso.cast::<ID3D12DeviceChild>().unwrap();
+                    let pag = nosso.cast::<ID3D12Pageable>().unwrap();
+                    let fruki = nosso.cast::<IFruki>().unwrap();
+                    for outro in [
+                        base.cast::<IUnknown>().unwrap(), obj.cast().unwrap(), filho.cast().unwrap(),
+                        pag.cast().unwrap(), fruki.cast().unwrap(),
+                    ] {
+                        assert_eq!(outro.as_raw(), identidade.as_raw());
+                        assert_eq!(outro.cast::<ID3D12Fence1>().unwrap().as_raw(), nosso.as_raw());
+                    }
+                    assert_eq!(fruki.cast::<ID3D12Fence1>().unwrap().as_raw(), nosso.as_raw());
+                    let mut pai: Option<ID3D12Device> = None;
+                    filho.GetDevice(&mut pai).unwrap();
+                    assert_eq!(pai.unwrap().cast::<IUnknown>().unwrap().as_raw(), d.cast::<IUnknown>().unwrap().as_raw());
+                    let fraca = nosso.downgrade().unwrap();
+                    assert_eq!(fraca.upgrade().unwrap().as_raw(), nosso.as_raw());
+                    base.Signal(4).unwrap();
+                    assert_eq!(base.GetCompletedValue(), 4);
+                    let fila: ID3D12CommandQueue = d.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+                    fila.Wait(&base, 4).unwrap();
+                    fila.Signal(&base, 5).unwrap();
+                    let fim = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while base.GetCompletedValue() < 5 && std::time::Instant::now() < fim {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    assert_eq!(base.GetCompletedValue(), 5);
+                    assert_eq!(nosso.GetCreationFlags(), controle.GetCreationFlags());
+                    drop((base, obj, filho, pag, fruki, identidade, nosso));
+                    assert!(fraca.upgrade().is_none());
+                }
+            }
+        }
+        assert_eq!(vivos(), antes);
+    }
+
+    // Um host sintético SOMENTE ID3D12Fence, não uma cerca Fruki filtrada.
+    // Métodos de sincronização delegam à cerca real de controle.
+    #[implement(ID3D12Fence)]
+    struct Antiga {
+        hosp: ID3D12Fence,
+        _vida: Arc<()>,
+    }
+    impl ID3D12Object_Impl for Antiga_Impl {
+        fn GetPrivateData(&self, _: *const GUID, _: *mut u32, _: *mut c_void) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn SetPrivateData(&self, _: *const GUID, _: u32, _: *const c_void) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn SetPrivateDataInterface(&self, _: *const GUID, _: Ref<IUnknown>) -> Result<()> { Err(E_NOTIMPL.into()) }
+        fn SetName(&self, _: &PCWSTR) -> Result<()> { Err(E_NOTIMPL.into()) }
+    }
+    impl ID3D12DeviceChild_Impl for Antiga_Impl {
+        fn GetDevice(&self, _: *const GUID, _: *mut *mut c_void) -> Result<()> { Err(E_NOTIMPL.into()) }
+    }
+    impl ID3D12Pageable_Impl for Antiga_Impl {}
+    impl ID3D12Fence_Impl for Antiga_Impl {
+        fn GetCompletedValue(&self) -> u64 { no_hosp!(self.hosp, GetCompletedValue) }
+        fn SetEventOnCompletion(&self, v: u64, evento: HANDLE) -> Result<()> { no_hosp!(self.hosp, SetEventOnCompletion, v, evento).ok() }
+        fn Signal(&self, v: u64) -> Result<()> { no_hosp!(self.hosp, Signal, v).ok() }
+    }
+
+    type Consulta = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    static ORIGINAL: OnceLock<Consulta> = OnceLock::new();
+    static CONSULTAS: AtomicUsize = AtomicUsize::new(0);
+    static FALHA: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn consulta(eu: *mut c_void, riid: *const GUID, s: *mut *mut c_void) -> HRESULT {
+        // SAFETY: teste usa ponteiros QI válidos; preserva QI original do mock.
+        unsafe {
+            CONSULTAS.fetch_add(1, Relaxed);
+            if *riid == ID3D12Fence1::IID && FALHA.load(Relaxed) != 0 {
+                *s = std::ptr::null_mut();
+                return E_OUTOFMEMORY;
+            }
+            ORIGINAL.get().unwrap()(eu, riid, s)
+        }
+    }
+
+    fn com_contador(o: &ID3D12Fence, f: impl FnOnce()) {
+        // SAFETY: a interface base gerada pertence ao mock local. Restaura
+        // antes de sair mesmo em panic; a referência o mantém vivo.
+        unsafe {
+            struct Restaurar(*mut *const ID3D12Fence_Vtbl, *const ID3D12Fence_Vtbl);
+            impl Drop for Restaurar {
+                fn drop(&mut self) { unsafe { *self.0 = self.1 }; }
+            }
+            let lugar = o.as_raw().cast::<*const ID3D12Fence_Vtbl>();
+            let certa = *lugar;
+            let mut outra = std::ptr::read(certa);
+            let qi = (&raw mut outra).cast::<IUnknown_Vtbl>();
+            ORIGINAL.get_or_init(|| (*qi).QueryInterface);
+            (*qi).QueryInterface = consulta;
+            let _restaura = Restaurar(lugar, certa);
+            *lugar = &outra;
+            CONSULTAS.store(0, Relaxed);
+            f();
+        }
+    }
+
+    fn recusa(o: &impl Interface) {
+        let mut saida = 1usize as *mut c_void;
+        assert_eq!(unsafe { o.query(&ID3D12Fence1::IID, &mut saida) }, E_NOINTERFACE);
+        assert!(saida.is_null());
+    }
+
+    #[test]
+    fn cerca_antiga_recusa_fence1_sem_qi_por_operacao() {
+        let _um = crate::UM_POR_VEZ.lock().unwrap_or_else(PoisonError::into_inner);
+        let antes = vivos();
+        let vida = Arc::new(());
+        {
+            let hosp = dispositivo();
+            let d = envolver(hosp.clone(), Box::new(NaPlaca)).unwrap();
+            let original: ID3D12Fence = unsafe { hosp.CreateFence(1, D3D12_FENCE_FLAG_NONE) }.unwrap();
+            let antigo: ID3D12Fence = Antiga { hosp: original.clone(), _vida: vida.clone() }.into();
+            com_contador(&antigo, || {
+                let nosso = Cerca::novo(d.clone(), antigo.clone()).unwrap();
+                assert_eq!(CONSULTAS.load(Relaxed), 1);
+                let eu = nosso.cast::<IUnknown>().unwrap();
+                let filho = nosso.cast::<ID3D12DeviceChild>().unwrap();
+                let obj = nosso.cast::<ID3D12Object>().unwrap();
+                let pag = nosso.cast::<ID3D12Pageable>().unwrap();
+                let privado = nosso.cast::<IFruki>().unwrap();
+                recusa(&nosso); recusa(&eu); recusa(&filho); recusa(&obj); recusa(&pag); recusa(&privado);
+                for outro in [
+                    filho.cast::<IUnknown>().unwrap(), obj.cast().unwrap(), pag.cast().unwrap(), privado.cast().unwrap(),
+                ] {
+                    assert_eq!(outro.as_raw(), eu.as_raw());
+                    assert_eq!(outro.cast::<ID3D12Fence>().unwrap().as_raw(), nosso.as_raw());
+                }
+                let fraca = nosso.downgrade().unwrap();
+                recusa(&fraca.upgrade().unwrap());
+                if let Ok(atual) = unsafe { d.CreateFence::<ID3D12Fence1>(1, D3D12_FENCE_FLAG_NONE) } {
+                    assert_eq!(unsafe { atual.GetCreationFlags() }, D3D12_FENCE_FLAG_NONE);
+                    recusa(&nosso); recusa(&privado);
+                }
+                unsafe {
+                    let mut pai: Option<ID3D12Device> = None;
+                    filho.GetDevice(&mut pai).unwrap();
+                    assert_eq!(pai.unwrap().cast::<IUnknown>().unwrap().as_raw(), d.cast::<IUnknown>().unwrap().as_raw());
+                    for v in 2..10 {
+                        nosso.Signal(v).unwrap();
+                        nosso.SetEventOnCompletion(v, HANDLE::default()).unwrap();
+                        assert_eq!(original.GetCompletedValue(), v);
+                        assert_eq!(nosso.GetCompletedValue(), v);
+                    }
+                }
+                // O mesmo AsImpl que a fila usa tem de chegar à cerca do
+                // hospedeiro mesmo quando Fence1 não foi anunciada.
+                let interna = unsafe { <ID3D12Fence as windows::core::AsImpl<Cerca>>::as_impl(&nosso) };
+                assert_eq!(interna.hosp.as_raw(), antigo.as_raw());
+                assert_eq!(CONSULTAS.load(Relaxed), 1, "QI no host após criação");
+                drop((nosso, eu, filho, obj, pag, privado));
+                assert!(fraca.upgrade().is_none());
+                // Erro que não significa ausência da interface não é ignorado.
+                FALHA.store(1, Relaxed);
+                let resultado = Cerca::novo(d.clone(), antigo.clone());
+                FALHA.store(0, Relaxed);
+                assert_eq!(resultado.unwrap_err().code(), E_OUTOFMEMORY);
+                assert_eq!(CONSULTAS.load(Relaxed), 2);
+            });
+        }
+        assert_eq!(Arc::strong_count(&vida), 1);
+        assert_eq!(vivos(), antes);
+    }
 }
