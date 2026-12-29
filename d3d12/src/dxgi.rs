@@ -575,7 +575,7 @@ mod testes {
         let antes = crate::vivos();
         let nossa = |hosp: &IDXGIFactory6| -> Result<IDXGIFactory7> { criar(|g, s| nova(Ok(hosp.clone()), g, s)) };
         let hosp = fabrica_do_sistema();
-        com_tabela(hosp.as_raw(), envelhecer::<IDXGIFactory7_Vtbl>(hosp.as_raw()), || {
+        com_tabela(hosp.as_raw(), envelhecer::<IDXGIFactory7_Vtbl>(hosp.as_raw(), &FABRICA_NOVA, 0, E_NOINTERFACE), || {
             assert_eq!(nossa(&hosp).unwrap_err().code(), E_NOINTERFACE);
             let f: IDXGIFactory6 = criar(|g, s| nova(Ok(hosp.clone()), g, s)).unwrap();
             for o in [f.cast::<IUnknown>().unwrap(), f.cast::<IDXGIFactory1>().unwrap().cast().unwrap()] {

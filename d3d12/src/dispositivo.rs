@@ -20,13 +20,13 @@ pub(crate) struct Dispositivo {
     /// O mesmo objeto do sistema. Sem ele o dispositivo nem nasce, e assim
     /// quem recebe `ID3D12Device1` recebe os três métodos de verdade.
     hosp1: ID3D12Device1,
-    /// `None` num sistema sem `ID3D12Device10`: ali o nosso também o recusa.
-    pub hosp10: Option<ID3D12Device10>,
+    /// Maior interface do sistema acima da 1, se houver.
+    pub hosp_nivel: NivelDispositivo,
     pub nucleo: Arc<Nucleo>,
     _vivo: Vivo,
 }
 
-/// O que só se oferece com o `ID3D12Device10` do sistema por trás.
+/// Em ordem crescente, só se oferecem as interfaces sustentadas pelo host.
 const NOVAS: [GUID; 9] = [
     ID3D12Device2::IID,
     ID3D12Device3::IID,
@@ -39,14 +39,37 @@ const NOVAS: [GUID; 9] = [
     ID3D12Device10::IID,
 ];
 
+niveis_hospedeiro!(NivelDispositivo, 1;
+    10 => D10(ID3D12Device10),
+    9 => D9(ID3D12Device9),
+    8 => D8(ID3D12Device8),
+    7 => D7(ID3D12Device7),
+    6 => D6(ID3D12Device6),
+    5 => D5(ID3D12Device5),
+    4 => D4(ID3D12Device4),
+    3 => D3(ID3D12Device3),
+    2 => D2(ID3D12Device2),
+);
+
+prefixos_hospedeiro!(NivelDispositivo;
+    ID3D12Device2 [D2, D3, D4, D5, D6, D7, D8, D9, D10],
+    ID3D12Device3 [D3, D4, D5, D6, D7, D8, D9, D10],
+    ID3D12Device4 [D4, D5, D6, D7, D8, D9, D10],
+    ID3D12Device5 [D5, D6, D7, D8, D9, D10],
+    ID3D12Device6 [D6, D7, D8, D9, D10],
+    ID3D12Device8 [D8, D9, D10],
+    ID3D12Device9 [D9, D10],
+    ID3D12Device10 [D10],
+);
+
 /// Um dispositivo nosso por cima de `hosp`, sempre novo. O programa passa pelo
 /// [`criar_dispositivo`], que devolve o mesmo enquanto ele viver.
 ///
 /// `E_NOINTERFACE` se o sistema não tem `ID3D12Device1` (Windows 10 antes da 1607).
 pub fn envolver(hosp: ID3D12Device, politica: Box<dyn Politica>) -> Result<ID3D12Device> {
     let hosp1 = hosp.cast()?;
-    let hosp10 = hosp.cast::<ID3D12Device10>().ok();
-    let tem10 = hosp10.is_some();
+    let hosp_nivel = NivelDispositivo::negociar(&hosp)?;
+    let nivel = hosp_nivel.nivel();
     let mut arq = D3D12_FEATURE_DATA_ARCHITECTURE::default();
     // SAFETY: consultas com estruturas nossas.
     let (placa, soube) = unsafe {
@@ -65,7 +88,7 @@ pub fn envolver(hosp: ID3D12Device, politica: Box<dyn Politica>) -> Result<ID3D1
         relogios: Mutex::default(),
     });
     let nosso = com_retorno!(
-        Dispositivo { hosp, hosp1, hosp10, nucleo, _vivo: Vivo::novo() }.into(),
+        Dispositivo { hosp, hosp1, hosp_nivel, nucleo, _vivo: Vivo::novo() }.into(),
         ID3D12Device10,
         ID3D12Device10_Vtbl,
         base__.base__.base__.base__.base__.base__.base__.base__.base__.base__
@@ -78,7 +101,7 @@ pub fn envolver(hosp: ID3D12Device, politica: Box<dyn Politica>) -> Result<ID3D1
         base__.base__
             .GetResourceAllocationInfo2(m: u32, n: u32, d: *const D3D12_RESOURCE_DESC1, i: *mut D3D12_RESOURCE_ALLOCATION_INFO1) -> D3D12_RESOURCE_ALLOCATION_INFO
     );
-    let nosso = if tem10 { nosso } else { sem_interfaces!(nosso, ID3D12Device10_Vtbl, NOVAS) };
+    let nosso = sem_interfaces_acima!(nosso, ID3D12Device10_Vtbl, NOVAS, nivel, 1, 10; 1, 2, 3, 4, 5, 6, 7, 8, 9);
     Ok(ID3D12Device::clone(&nosso))
 }
 

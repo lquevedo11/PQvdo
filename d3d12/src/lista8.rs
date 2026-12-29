@@ -43,13 +43,15 @@ fn fim(e: &mut D3D12_RENDER_PASS_ENDING_ACCESS) {
     }
 }
 
-/// Chama no `ID3D12GraphicsCommandList8` do sistema, pela interface que tem o
-/// método. Sem ele ninguém recebeu estas interfaces.
+/// Chama no prefixo tipado que tem o método, sem consultar a interface de
+/// novo. Nível ausente não é oferecido e, se alcançado fora do contrato,
+/// também não deixa o erro passar por um comando executado.
 macro_rules! nova {
     ($eu:ident, $i:ident, $m:ident $(, $a:expr)*) => {
-        if let Some(h) = &$eu.hosp8 {
-            let h: &$i = h;
+        if let Some(h) = $eu.hosp_nivel.$i() {
             no_hosp!(*h, $m $(, $a)*);
+        } else {
+            $eu.recusada.set(true);
         }
     };
 }

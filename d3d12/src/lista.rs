@@ -11,7 +11,7 @@ use crate::comum::{IFruki, Vivo, como_objeto, emprestar};
 use crate::lista8::Grupos;
 use crate::recurso::{Alocador, Assinatura, Consultas, Descritores, Indireta, Pipeline, Recurso};
 
-/// O que só se oferece com o `ID3D12GraphicsCommandList8` do sistema por trás.
+/// Em ordem crescente, só se oferecem as interfaces sustentadas pelo host.
 const NOVAS: [GUID; 8] = [
     ID3D12GraphicsCommandList1::IID,
     ID3D12GraphicsCommandList2::IID,
@@ -23,13 +23,34 @@ const NOVAS: [GUID; 8] = [
     ID3D12GraphicsCommandList8::IID,
 ];
 
+niveis_hospedeiro!(NivelLista, 0;
+    8 => L8(ID3D12GraphicsCommandList8),
+    7 => L7(ID3D12GraphicsCommandList7),
+    6 => L6(ID3D12GraphicsCommandList6),
+    5 => L5(ID3D12GraphicsCommandList5),
+    4 => L4(ID3D12GraphicsCommandList4),
+    3 => L3(ID3D12GraphicsCommandList3),
+    2 => L2(ID3D12GraphicsCommandList2),
+    1 => L1(ID3D12GraphicsCommandList1),
+);
+
+prefixos_hospedeiro!(NivelLista;
+    ID3D12GraphicsCommandList1 [L1, L2, L3, L4, L5, L6, L7, L8],
+    ID3D12GraphicsCommandList2 [L2, L3, L4, L5, L6, L7, L8],
+    ID3D12GraphicsCommandList4 [L4, L5, L6, L7, L8],
+    ID3D12GraphicsCommandList5 [L5, L6, L7, L8],
+    ID3D12GraphicsCommandList6 [L6, L7, L8],
+    ID3D12GraphicsCommandList7 [L7, L8],
+    ID3D12GraphicsCommandList8 [L8],
+);
+
 /// Uma lista de comandos. Cada comando vai direto para a do sistema: sem
 /// gravação intermediária não há cópia, nem espera, nem trabalho no envio.
 #[implement(ID3D12GraphicsCommandList8, IFruki)]
 pub(crate) struct Lista {
     pub hosp: ID3D12GraphicsCommandList,
-    /// `None` num sistema sem `ID3D12GraphicsCommandList8`: ali a nossa também o recusa.
-    pub hosp8: Option<ID3D12GraphicsCommandList8>,
+    /// Maior interface do sistema acima da lista base, se houver.
+    pub hosp_nivel: NivelLista,
     disp: ID3D12Device,
     /// Para trocar os recursos de um lote de barreiras sem alocar a cada um.
     /// O D3D12 já proíbe usar uma lista de duas threads ao mesmo tempo.
@@ -43,12 +64,13 @@ pub(crate) struct Lista {
 filho!(Lista_Impl);
 
 impl Lista {
-    pub fn nova(disp: ID3D12Device, hosp: ID3D12GraphicsCommandList) -> Result<ID3D12GraphicsCommandList8> {
-        let hosp8 = hosp.cast().ok();
-        let tem8 = hosp8.is_some();
+    pub fn nova(disp: ID3D12Device, hosp: ID3D12GraphicsCommandList) -> Result<ID3D12GraphicsCommandList> {
+        let hosp_nivel = NivelLista::negociar(&hosp)?;
+        let nivel = hosp_nivel.nivel();
         let nova: ID3D12GraphicsCommandList8 =
-            Self { hosp, hosp8, disp, barreiras: RefCell::default(), grupos: RefCell::default(), recusada: Cell::new(false), _vivo: Vivo::novo() }.into();
-        Ok(if tem8 { nova } else { sem_interfaces!(nova, ID3D12GraphicsCommandList8_Vtbl, NOVAS) })
+            Self { hosp, hosp_nivel, disp, barreiras: RefCell::default(), grupos: RefCell::default(), recusada: Cell::new(false), _vivo: Vivo::novo() }.into();
+        let nova = sem_interfaces_acima!(nova, ID3D12GraphicsCommandList8_Vtbl, NOVAS, nivel, 0, 8; 0, 1, 2, 3, 4, 5, 6, 7);
+        Ok(ID3D12GraphicsCommandList::clone(&nova))
     }
 }
 

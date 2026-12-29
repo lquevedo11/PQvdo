@@ -322,9 +322,74 @@ macro_rules! com_retorno {
     }};
 }
 
+/// Guarda apenas a maior interface realmente obtida do sistema. A cadeia
+/// D3D12 é de herança simples: o tipo mais alto já contém os métodos dos
+/// anteriores. Começa no topo: um QI basta no host moderno; só desce quando
+/// recebe E_NOINTERFACE, nunca quando outra falha pede atenção.
+macro_rules! niveis_hospedeiro {
+    ($enum:ident, $base:literal; $( $nivel:literal => $var:ident($i:ident) ),+ $(,)?) => {
+        pub(crate) enum $enum {
+            Base,
+            $( $var($i), )+
+        }
+        impl $enum {
+            pub fn negociar(h: &impl ::windows::core::Interface) -> ::windows::core::Result<Self> {
+                $( match h.cast::<$i>() {
+                    Ok(h) => return Ok(Self::$var(h)),
+                    Err(e) if e.code() == ::windows::Win32::Foundation::E_NOINTERFACE => {},
+                    Err(e) => return Err(e),
+                } )+
+                Ok(Self::Base)
+            }
+            pub fn nivel(&self) -> usize {
+                match self {
+                    Self::Base => $base,
+                    $( Self::$var(_) => $nivel, )+
+                }
+            }
+        }
+    };
+}
+
+/// Empresta o prefixo tipado de todas as variantes aceitas, por Deref da
+/// própria hierarquia da crate windows, sem QI, AddRef nem conversão crua.
+macro_rules! prefixos_hospedeiro {
+    ($enum:ident; $( $tipo:ident [ $($var:ident),+ ] ),+ $(,)?) => {
+        impl $enum {
+            $( pub fn $tipo(&self) -> Option<&$tipo> {
+                match self {
+                    $( Self::$var(h) => Some(h), )+
+                    _ => None,
+                }
+            } )+
+        }
+    };
+}
+
+/// Cada nível recusado tem sua própria expansão (e portanto suas próprias
+/// tabelas OnceLock). O nível de um objeto não pode alterar as tabelas que
+/// outro objeto já está usando. Vale também para a `IFruki`, que dispositivo e
+/// lista têm.
+macro_rules! sem_interfaces_acima {
+    ($obj:expr, $vt:ty, $iids:expr, $nivel:expr, $base:literal, $topo:literal; $($n:literal),+ $(,)?) => {{
+        let obj = $obj;
+        match $nivel {
+            $( $n => {
+                let obj = sem_interfaces!(obj, $vt, &$iids[$n - $base..]);
+                let fruki: $crate::comum::IFruki = obj.cast()?;
+                sem_interfaces!(@tabela fruki, $crate::comum::IFruki_Vtbl, &$iids[$n - $base..]);
+                obj
+            } )+
+            $topo => obj,
+            _ => return Err(::windows::Win32::Foundation::E_UNEXPECTED.into()),
+        }
+    }};
+}
+
 /// Num sistema que não tem as interfaces `$iids`, faz o objeto recém-criado
 /// recusá-las também: a estrutura gerada responderia por todas as que declara.
-/// Vale para a interface e para a identidade, que são por onde o programa chega.
+/// Vale para a interface e a identidade; os objetos do DXGI não têm `IFruki`. A
+/// referência fraca da crate windows também consulta pela identidade.
 macro_rules! sem_interfaces {
     ($obj:expr, $vt:ty, $iids:expr) => {{
         let obj = $obj;

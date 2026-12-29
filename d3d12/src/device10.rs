@@ -16,10 +16,6 @@ use crate::lista::Lista;
 use crate::recurso::{Assinatura, Bloco, Cerca, Pipeline, Recurso, bloco, embrulhar, proprio};
 
 impl Dispositivo_Impl {
-    /// Só falta se o sistema não o tem, e aí ninguém recebeu estas interfaces.
-    fn dez(&self) -> Result<&ID3D12Device10> {
-        self.hosp10.as_ref().ok_or(E_NOINTERFACE.into())
-    }
     fn com_memoria(
         &self, p: *const D3D12_HEAP_PROPERTIES, f: D3D12_HEAP_FLAGS, d: *const D3D12_RESOURCE_DESC, riid: *const GUID, s: *mut *mut c_void,
         cria: impl Fn(&D3D12_HEAP_PROPERTIES, *const GUID, *mut *mut c_void) -> HRESULT,
@@ -138,7 +134,7 @@ impl ID3D12Device2_Impl for Dispositivo_Impl {
     fn CreatePipelineState(&self, d: *const D3D12_PIPELINE_STATE_STREAM_DESC, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
         let mut v = fluxo(d)?;
         let d = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: size_of_val(&v[..]), pPipelineStateSubobjectStream: v.as_mut_ptr().cast() };
-        let h: &ID3D12Device2 = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device2().ok_or(E_NOINTERFACE)?;
         let h = criar(|g, s| no_hosp!(*h, CreatePipelineState, &d, g, s))?;
         entregar(Pipeline::novo(self.eu(), h), riid, s)
     }
@@ -154,7 +150,7 @@ impl ID3D12Device3_Impl for Dispositivo_Impl {
     fn EnqueueMakeResident(
         &self, f: D3D12_RESIDENCY_FLAGS, n: u32, o: *const Option<ID3D12Pageable>, c: Ref<ID3D12Fence>, v: u64,
     ) -> Result<()> {
-        let h: &ID3D12Device3 = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device3().ok_or(E_NOINTERFACE)?;
         no_hosp!(*h, EnqueueMakeResident, f, n, hospedeiros(n, o)?.as_ptr(), cru!(c, Cerca), v).ok()
     }
 }
@@ -163,7 +159,7 @@ impl ID3D12Device4_Impl for Dispositivo_Impl {
     fn CreateCommandList1(
         &self, no: u32, t: D3D12_COMMAND_LIST_TYPE, f: D3D12_COMMAND_LIST_FLAGS, riid: *const GUID, s: *mut *mut c_void,
     ) -> Result<()> {
-        let h: &ID3D12Device4 = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device4().ok_or(E_NOINTERFACE)?;
         let h = criar(|g, s| no_hosp!(*h, CreateCommandList1, no, t, f, g, s))?;
         entregar(Lista::nova(self.eu(), h)?, riid, s)
     }
@@ -175,12 +171,12 @@ impl ID3D12Device4_Impl for Dispositivo_Impl {
         c: *const D3D12_CLEAR_VALUE, sessao: Ref<ID3D12ProtectedResourceSession>, riid: *const GUID, s: *mut *mut c_void,
     ) -> Result<()> {
         sem_sessao(sessao)?;
-        let h: &ID3D12Device4 = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device4().ok_or(E_NOINTERFACE)?;
         self.com_memoria(p, f, d, riid, s, |p, g, s| no_hosp!(*h, CreateCommittedResource1, p, f, d, e, c, std::ptr::null_mut(), g, s))
     }
     fn CreateHeap1(&self, d: *const D3D12_HEAP_DESC, sessao: Ref<ID3D12ProtectedResourceSession>, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
         sem_sessao(sessao)?;
-        let h: &ID3D12Device4 = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device4().ok_or(E_NOINTERFACE)?;
         let h = criar(|g, s| no_hosp!(*h, CreateHeap1, d, std::ptr::null_mut(), g, s))?;
         entregar(bloco(&self.nucleo, self.eu(), h), riid, s)
     }
@@ -189,7 +185,7 @@ impl ID3D12Device4_Impl for Dispositivo_Impl {
         riid: *const GUID, s: *mut *mut c_void,
     ) -> Result<()> {
         sem_sessao(sessao)?;
-        let h: &ID3D12Device4 = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device4().ok_or(E_NOINTERFACE)?;
         let h = criar(|g, s| no_hosp!(*h, CreateReservedResource1, d, e, c, std::ptr::null_mut(), g, s))?;
         entregar(embrulhar(self.eu(), h, None, false), riid, s)
     }
@@ -197,8 +193,7 @@ impl ID3D12Device4_Impl for Dispositivo_Impl {
         &self, m: u32, n: u32, d: *const D3D12_RESOURCE_DESC, cada: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
     ) -> D3D12_RESOURCE_ALLOCATION_INFO {
         let mut i = D3D12_RESOURCE_ALLOCATION_INFO::default();
-        if let Ok(h) = self.dez() {
-            let h: &ID3D12Device4 = h;
+        if let Some(h) = self.hosp_nivel.ID3D12Device4() {
             no_hosp!(*h, GetResourceAllocationInfo1, &mut i, m, n, d, cada);
         }
         i
@@ -210,8 +205,7 @@ impl ID3D12Device5_Impl for Dispositivo_Impl {
         recusar(s)
     }
     fn RemoveDevice(&self) {
-        if let Ok(h) = self.dez() {
-            let h: &ID3D12Device5 = h;
+        if let Some(h) = self.hosp_nivel.ID3D12Device5() {
             no_hosp!(*h, RemoveDevice);
         }
     }
@@ -252,7 +246,7 @@ impl ID3D12Device6_Impl for Dispositivo_Impl {
     fn SetBackgroundProcessingMode(
         &self, m: D3D12_BACKGROUND_PROCESSING_MODE, a: D3D12_MEASUREMENTS_ACTION, evento: HANDLE, mais: *mut BOOL,
     ) -> Result<()> {
-        let h: &ID3D12Device6 = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device6().ok_or(E_NOINTERFACE)?;
         no_hosp!(*h, SetBackgroundProcessingMode, m, a, evento, mais).ok()
     }
 }
@@ -271,8 +265,7 @@ impl ID3D12Device8_Impl for Dispositivo_Impl {
         &self, m: u32, n: u32, d: *const D3D12_RESOURCE_DESC1, cada: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
     ) -> D3D12_RESOURCE_ALLOCATION_INFO {
         let mut i = D3D12_RESOURCE_ALLOCATION_INFO::default();
-        if let Ok(h) = self.dez() {
-            let h: &ID3D12Device8 = h;
+        if let Some(h) = self.hosp_nivel.ID3D12Device8() {
             no_hosp!(*h, GetResourceAllocationInfo2, &mut i, m, n, d, cada);
         }
         i
@@ -282,7 +275,7 @@ impl ID3D12Device8_Impl for Dispositivo_Impl {
         c: *const D3D12_CLEAR_VALUE, sessao: Ref<ID3D12ProtectedResourceSession>, riid: *const GUID, s: *mut *mut c_void,
     ) -> Result<()> {
         sem_sessao(sessao)?;
-        let h: &ID3D12Device8 = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device8().ok_or(E_NOINTERFACE)?;
         self.com_memoria(p, f, antiga(d)?, riid, s, |p, g, s| no_hosp!(*h, CreateCommittedResource2, p, f, d, e, c, std::ptr::null_mut(), g, s))
     }
     fn CreatePlacedResource1(
@@ -290,13 +283,12 @@ impl ID3D12Device8_Impl for Dispositivo_Impl {
         riid: *const GUID, s: *mut *mut c_void,
     ) -> Result<()> {
         antiga(d)?;
-        let h: &ID3D12Device8 = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device8().ok_or(E_NOINTERFACE)?;
         let h = criar(|g, s| no_hosp!(*h, CreatePlacedResource1, cru!(b, Bloco), em, d, e, c, g, s))?;
         entregar(embrulhar(self.eu(), h, None, false), riid, s)
     }
     fn CreateSamplerFeedbackUnorderedAccessView(&self, a: Ref<ID3D12Resource>, r: Ref<ID3D12Resource>, em: &D3D12_CPU_DESCRIPTOR_HANDLE) {
-        if let Ok(h) = self.dez() {
-            let h: &ID3D12Device8 = h;
+        if let Some(h) = self.hosp_nivel.ID3D12Device8() {
             no_hosp!(*h, CreateSamplerFeedbackUnorderedAccessView, cru!(a, Recurso), cru!(r, Recurso), *em);
         }
     }
@@ -304,8 +296,7 @@ impl ID3D12Device8_Impl for Dispositivo_Impl {
         &self, d: *const D3D12_RESOURCE_DESC1, p: u32, n: u32, em: u64, l: *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT, nl: *mut u32, tl: *mut u64,
         t: *mut u64,
     ) {
-        if let Ok(h) = self.dez() {
-            let h: &ID3D12Device8 = h;
+        if let Some(h) = self.hosp_nivel.ID3D12Device8() {
             no_hosp!(*h, GetCopyableFootprints1, d, p, n, em, l, nl, tl, t);
         }
     }
@@ -316,11 +307,11 @@ impl ID3D12Device9_Impl for Dispositivo_Impl {
         recusar(s)
     }
     fn ShaderCacheControl(&self, q: D3D12_SHADER_CACHE_KIND_FLAGS, c: D3D12_SHADER_CACHE_CONTROL_FLAGS) -> Result<()> {
-        let h: &ID3D12Device9 = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device9().ok_or(E_NOINTERFACE)?;
         no_hosp!(*h, ShaderCacheControl, q, c).ok()
     }
     fn CreateCommandQueue1(&self, d: *const D3D12_COMMAND_QUEUE_DESC, dono: *const GUID, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
-        let h: &ID3D12Device9 = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device9().ok_or(E_NOINTERFACE)?;
         let h = criar(|g, s| no_hosp!(*h, CreateCommandQueue1, d, dono, g, s))?;
         entregar(fila::nova(&self.nucleo, self.eu(), h)?, riid, s)
     }
@@ -333,7 +324,7 @@ impl ID3D12Device10_Impl for Dispositivo_Impl {
         s: *mut *mut c_void,
     ) -> Result<()> {
         sem_sessao(sessao)?;
-        let h = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device10().ok_or(E_NOINTERFACE)?;
         self.com_memoria(p, f, antiga(d)?, riid, s, |p, g, s| {
             no_hosp!(*h, CreateCommittedResource3, p, f, d, l, c, std::ptr::null_mut(), nf, formatos, g, s)
         })
@@ -343,7 +334,7 @@ impl ID3D12Device10_Impl for Dispositivo_Impl {
         formatos: *const DXGI_FORMAT, riid: *const GUID, s: *mut *mut c_void,
     ) -> Result<()> {
         antiga(d)?;
-        let h = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device10().ok_or(E_NOINTERFACE)?;
         let h = criar(|g, s| no_hosp!(*h, CreatePlacedResource2, cru!(b, Bloco), em, d, l, c, nf, formatos, g, s))?;
         entregar(embrulhar(self.eu(), h, None, false), riid, s)
     }
@@ -352,7 +343,7 @@ impl ID3D12Device10_Impl for Dispositivo_Impl {
         nf: u32, formatos: *const DXGI_FORMAT, riid: *const GUID, s: *mut *mut c_void,
     ) -> Result<()> {
         sem_sessao(sessao)?;
-        let h = self.dez()?;
+        let h = self.hosp_nivel.ID3D12Device10().ok_or(E_NOINTERFACE)?;
         let h = criar(|g, s| no_hosp!(*h, CreateReservedResource2, d, l, c, std::ptr::null_mut(), nf, formatos, g, s))?;
         entregar(embrulhar(self.eu(), h, None, false), riid, s)
     }
@@ -366,7 +357,6 @@ pub(crate) mod provas {
     use fruki_contrato::{Conta, NaPlaca, Onde, Pedido, Politica};
     use windows::Win32::Foundation::LUID;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-    use windows::Win32::Graphics::Dxgi::IDXGIFactory7;
     use windows::core::{IUnknown, IUnknown_Vtbl, Interface};
 
     use super::*;
@@ -384,78 +374,270 @@ pub(crate) mod provas {
         envolver(ID3D12Device::clone(hosp), Box::new(NaPlaca)).unwrap().cast().unwrap()
     }
 
-    /// Roda `f` com a tabela de `o` trocada pela cópia que `muda` alterou.
+    /// Roda `f` com uma cópia da tabela alterada, restaurando mesmo em panic.
     pub fn com_tabela<V>(o: *mut c_void, muda: impl FnOnce(&mut V), f: impl FnOnce()) {
-        // SAFETY: a primeira palavra de `o` é uma tabela que começa por `V`, e
-        // volta a ser a dele antes do fim. `f` só chama o que está em `V`.
+        struct Restaura<V>(*mut *const V, *const V);
+        impl<V> Drop for Restaura<V> {
+            fn drop(&mut self) {
+                // SAFETY: a tabela era a original do objeto ainda vivo.
+                unsafe { *self.0 = self.1; }
+            }
+        }
+        // SAFETY: a primeira palavra de `o` é uma tabela que começa por `V`.
         unsafe {
             let lugar = o.cast::<*const V>();
             let certa = *lugar;
             let mut outra = std::ptr::read(certa);
             muda(&mut outra);
+            let _restaura = Restaura(lugar, certa);
             *lugar = &outra;
             f();
-            *lugar = certa;
         }
     }
 
     type Consulta = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
-    pub static CERTAS: Mutex<Vec<(usize, Consulta)>> = Mutex::new(Vec::new());
-    /// Um sistema de antes do `ID3D12Device10`, da `ID3D12GraphicsCommandList8` e
-    /// da `IDXGIFactory7`.
+    type Referencia = unsafe extern "system" fn(*mut c_void) -> u32;
+    const DISP: [GUID; 10] = [
+        ID3D12Device1::IID, ID3D12Device2::IID, ID3D12Device3::IID, ID3D12Device4::IID, ID3D12Device5::IID,
+        ID3D12Device6::IID, ID3D12Device7::IID, ID3D12Device8::IID, ID3D12Device9::IID, ID3D12Device10::IID,
+    ];
+    const LISTA: [GUID; 9] = [
+        ID3D12GraphicsCommandList::IID, ID3D12GraphicsCommandList1::IID, ID3D12GraphicsCommandList2::IID,
+        ID3D12GraphicsCommandList3::IID, ID3D12GraphicsCommandList4::IID, ID3D12GraphicsCommandList5::IID,
+        ID3D12GraphicsCommandList6::IID, ID3D12GraphicsCommandList7::IID, ID3D12GraphicsCommandList8::IID,
+    ];
+    pub struct Simulado {
+        o: usize,
+        certa: Consulta,
+        addref: Referencia,
+        familia: &'static [GUID],
+        quantas: usize,
+        erro: HRESULT,
+        consultas: Vec<GUID>,
+    }
+    pub static CERTAS: Mutex<Vec<Simulado>> = Mutex::new(Vec::new());
+
+    /// Simula uma cadeia curta sobre uma tabela da interface topo realmente
+    /// obtida. Prefixos aceitos recebem a mesma referência COM. Pode simular
+    /// tanto E_NOINTERFACE como uma falha que NÃO autoriza tentar nível menor.
     unsafe extern "system" fn velho(eu: *mut c_void, riid: *const GUID, s: *mut *mut c_void) -> HRESULT {
         unsafe {
-            if [ID3D12Device10::IID, ID3D12GraphicsCommandList8::IID, IDXGIFactory7::IID].contains(&*riid) {
+            if riid.is_null() || s.is_null() { return windows::Win32::Foundation::E_POINTER; }
+            let (certa, addref, conhecida, aceita, erro) = {
+                let mut certas = CERTAS.lock().unwrap();
+                let h = certas.iter_mut().rev().find(|h| h.o == eu as usize).unwrap();
+                let i = h.familia.iter().position(|id| id == &*riid);
+                if i.is_some() { h.consultas.push(*riid); }
+                (h.certa, h.addref, i.is_some(), i.is_some_and(|i| i < h.quantas), h.erro)
+            };
+            if conhecida {
+                if aceita { *s = eu; addref(eu); return HRESULT(0); }
                 *s = std::ptr::null_mut();
-                return E_NOINTERFACE;
+                return erro;
             }
-            let certa = CERTAS.lock().unwrap().iter().find(|(o, _)| *o == eu as usize).unwrap().1;
             certa(eu, riid, s)
         }
     }
-    pub fn envelhecer<V>(o: *mut c_void) -> impl FnOnce(&mut V) {
+
+    pub fn envelhecer<V>(o: *mut c_void, familia: &'static [GUID], quantas: usize, erro: HRESULT) -> impl FnOnce(&mut V) {
         move |t| {
-            // SAFETY: toda tabela começa pela de `IUnknown`.
+            // SAFETY: V começa pela tabela de IUnknown.
             let t = unsafe { &mut *(&raw mut *t).cast::<IUnknown_Vtbl>() };
-            CERTAS.lock().unwrap().push((o as usize, t.QueryInterface));
+            CERTAS.lock().unwrap().push(Simulado {
+                o: o as usize, certa: t.QueryInterface, addref: t.AddRef, familia, quantas, erro, consultas: Vec::new(),
+            });
             t.QueryInterface = velho;
         }
     }
 
+    fn consultas(o: *mut c_void) -> Vec<GUID> {
+        CERTAS.lock().unwrap().iter().rev().find(|h| h.o == o as usize).unwrap().consultas.clone()
+    }
+
+    macro_rules! recusa {
+        ($o:expr, $($i:ident)+) => { $(assert_eq!($o.cast::<$i>().unwrap_err().code(), E_NOINTERFACE, stringify!($i));)+ };
+    }
+
     #[test]
-    fn sistema_sem_device10_nao_o_ganha_de_nos() {
+    fn niveis_do_dispositivo_intermediarios_e_identidade_sao_estaticos() {
+        use crate::comum::IFruki;
+        use crate::dispositivo::NivelDispositivo;
+
         let _um = crate::UM_POR_VEZ.lock().unwrap_or_else(PoisonError::into_inner);
         let antes = vivos();
         let hosp = do_sistema();
-        macro_rules! recusa {
-            ($o:expr, $($i:ident)+) => { $(assert_eq!($o.cast::<$i>().unwrap_err().code(), E_NOINTERFACE, stringify!($i));)+ };
-        }
-        com_tabela(hosp.as_raw(), envelhecer::<ID3D12Device10_Vtbl>(hosp.as_raw()), || {
+        let mut d4 = None;
+        let x = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 70000, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        com_tabela(hosp.as_raw(), envelhecer::<ID3D12Device10_Vtbl>(hosp.as_raw(), &DISP, 4, E_NOINTERFACE), || {
             let d = envolver(ID3D12Device::clone(&hosp), Box::new(NaPlaca)).unwrap();
+            // QI do Device1, seguido de Device10,9,8,7,6,5,4. Nada abaixo do máximo.
+            let esperado = std::iter::once(DISP[0]).chain(DISP[3..].iter().rev().copied()).collect::<Vec<_>>();
+            assert_eq!(consultas(hosp.as_raw()), esperado);
+            let i = d.cast::<ID3D12Device4>().unwrap();
             let eu: IUnknown = d.cast().unwrap();
-            for o in [&eu, &d.cast::<ID3D12Device1>().unwrap().cast().unwrap()] {
-                recusa!(o, ID3D12Device2 ID3D12Device3 ID3D12Device4 ID3D12Device5 ID3D12Device6 ID3D12Device7 ID3D12Device8 ID3D12Device9 ID3D12Device10);
-                assert_eq!(o.cast::<ID3D12Device>().unwrap().as_raw(), d.as_raw());
-                assert_eq!(o.cast::<IUnknown>().unwrap().as_raw(), eu.as_raw());
+            // SAFETY: a consulta é só descritiva; o host simulado tem o prefixo 4.
+            unsafe {
+                let real = hosp.GetResourceAllocationInfo1(0, 1, &x, None);
+                let nossa = i.GetResourceAllocationInfo1(0, 1, &x, None);
+                assert_ne!(real.SizeInBytes, 0);
+                assert_eq!(real.SizeInBytes, nossa.SizeInBytes);
+                assert_eq!(real.Alignment, nossa.Alignment);
+                // O filtro QI copiou a tabela já ajustada: o C++ ainda recebe
+                // em rax o lugar da estrutura (mesma prova da interface topo).
+                let f: unsafe extern "system" fn(*mut c_void, *mut D3D12_RESOURCE_ALLOCATION_INFO, u32, u32, *const D3D12_RESOURCE_DESC, *mut D3D12_RESOURCE_ALLOCATION_INFO1)
+                    -> *mut D3D12_RESOURCE_ALLOCATION_INFO = std::mem::transmute(i.vtable().GetResourceAllocationInfo1 as *const c_void);
+                let mut r = D3D12_RESOURCE_ALLOCATION_INFO::default();
+                assert_eq!(f(i.as_raw(), &mut r, 0, 1, &x, std::ptr::null_mut()), &raw mut r);
+                assert_eq!(r.SizeInBytes, real.SizeInBytes);
+                assert_eq!(r.Alignment, real.Alignment);
+                assert_eq!(i.CreateProtectedResourceSession::<ID3D12ProtectedResourceSession>(&D3D12_PROTECTED_RESOURCE_SESSION_DESC::default()).unwrap_err().code(), E_NOTIMPL);
             }
-            recusa!(d, ID3D12Device2 ID3D12Device10);
+            assert_eq!(consultas(hosp.as_raw()), esperado, "método fez QI no host");
+            let privado: IFruki = d.cast().unwrap();
+            for o in [d.cast::<IUnknown>().unwrap(), i.cast::<IUnknown>().unwrap(), privado.cast::<IUnknown>().unwrap()] {
+                assert_eq!(o.as_raw(), eu.as_raw());
+                assert_eq!(o.cast::<ID3D12Device2>().unwrap().as_raw(), i.as_raw());
+                recusa!(o, ID3D12Device5 ID3D12Device6 ID3D12Device7 ID3D12Device8 ID3D12Device9 ID3D12Device10);
+            }
+            // Rotas diretas pelas tabelas, sem normalizar para IUnknown.
+            recusa!(d, ID3D12Device5 ID3D12Device10);
+            recusa!(i, ID3D12Device5 ID3D12Device10);
+            recusa!(privado, ID3D12Device5 ID3D12Device10);
+            let fraca = d.downgrade().unwrap();
+            let viva = fraca.upgrade().unwrap();
+            recusa!(viva, ID3D12Device10);
+            assert_eq!(viva.as_raw(), d.as_raw());
+            // Um filho deve entregar a identidade original e respeitar o nível 4.
+            unsafe {
+                let a: ID3D12CommandAllocator = d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let mut bom: Option<ID3D12Device4> = None;
+                a.GetDevice(&mut bom).unwrap();
+                assert_eq!(bom.unwrap().cast::<IUnknown>().unwrap().as_raw(), eu.as_raw());
+                let mut nao: Option<ID3D12Device10> = None;
+                assert_eq!(a.GetDevice(&mut nao).unwrap_err().code(), E_NOINTERFACE);
+                assert!(nao.is_none());
+            }
+            d4 = Some(d);
         });
-        // Um dispositivo novo no mesmo sistema, agora inteiro, volta a ter.
+        // Primeiro objeto continua restrito quando outras instâncias nascem.
+        let d4 = d4.unwrap();
+        for (quantas, aceitas) in [(1, 1), (8, 8)] {
+            com_tabela(hosp.as_raw(), envelhecer::<ID3D12Device10_Vtbl>(hosp.as_raw(), &DISP, quantas, E_NOINTERFACE), || {
+                let d = envolver(ID3D12Device::clone(&hosp), Box::new(NaPlaca)).unwrap();
+                for (i, id) in DISP.iter().enumerate() {
+                    let mut p = std::ptr::dangling_mut::<c_void>();
+                    // SAFETY: IID e saída válidos; solta a referência obtida.
+                    unsafe {
+                        let hr = d.query(id, &mut p);
+                        if i < aceitas { hr.ok().unwrap(); drop(IUnknown::from_raw(p)); }
+                        else { assert_eq!(hr, E_NOINTERFACE); assert!(p.is_null()); }
+                    }
+                }
+                assert!(d4.cast::<ID3D12Device4>().is_ok());
+                recusa!(d4, ID3D12Device5 ID3D12Device8 ID3D12Device10);
+            });
+        }
+        // Host moderno custa uma consulta; erro real não vira falta de interface.
+        com_tabela(hosp.as_raw(), envelhecer::<ID3D12Device10_Vtbl>(hosp.as_raw(), &DISP, 10, E_NOINTERFACE), || {
+            assert_eq!(NivelDispositivo::negociar(&hosp).unwrap().nivel(), 10);
+            assert_eq!(consultas(hosp.as_raw()), [ID3D12Device10::IID]);
+        });
+        com_tabela(hosp.as_raw(), envelhecer::<ID3D12Device10_Vtbl>(hosp.as_raw(), &DISP, 4, E_OUTOFMEMORY), || {
+            assert_eq!(NivelDispositivo::negociar(&hosp).err().unwrap().code(), E_OUTOFMEMORY);
+            assert_eq!(consultas(hosp.as_raw()), [ID3D12Device10::IID]);
+        });
+        let moderno = nosso(&hosp);
+        assert_eq!(moderno.cast::<ID3D12Device9>().unwrap().as_raw(), moderno.as_raw());
+        recusa!(d4, ID3D12Device10);
+        drop((moderno, d4));
+        CERTAS.lock().unwrap().clear();
+        assert_eq!(vivos(), antes);
+    }
+
+    #[test]
+    fn niveis_da_lista_intermediarios_repassam_comando_sem_qi() {
+        use crate::comum::IFruki;
+        use crate::lista::NivelLista;
+        let _um = crate::UM_POR_VEZ.lock().unwrap_or_else(PoisonError::into_inner);
+        let antes = vivos();
+        let hosp = do_sistema();
         let d = nosso(&hosp);
-        // SAFETY: objetos nossos.
+        static CHAMADAS: Mutex<Vec<(u32, usize, usize)>> = Mutex::new(Vec::new());
+        unsafe extern "system" fn imediata(
+            _: *mut c_void, n: u32, p: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, m: *const D3D12_WRITEBUFFERIMMEDIATE_MODE,
+        ) {
+            CHAMADAS.lock().unwrap().push((n, p as usize, m as usize));
+        }
+
+        // SAFETY: lista e alocador reais de prova, nunca enviados à placa.
         unsafe {
             let a: ID3D12CommandAllocator = hosp.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
-            let h: ID3D12GraphicsCommandList = hosp.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
-            com_tabela(h.as_raw(), envelhecer::<ID3D12GraphicsCommandList8_Vtbl>(h.as_raw()), || {
-                let l = Lista::nova(ID3D12Device::clone(&d), h.clone()).unwrap();
-                for o in [l.cast::<IUnknown>().unwrap(), l.cast::<ID3D12GraphicsCommandList>().unwrap().cast().unwrap()] {
-                    recusa!(o, ID3D12GraphicsCommandList1 ID3D12GraphicsCommandList2 ID3D12GraphicsCommandList3 ID3D12GraphicsCommandList4 ID3D12GraphicsCommandList5 ID3D12GraphicsCommandList6 ID3D12GraphicsCommandList7 ID3D12GraphicsCommandList8);
-                }
-                recusa!(l, ID3D12GraphicsCommandList8);
+            // Obtém a interface topo de verdade ANTES de copiar a tabela dela.
+            let h: ID3D12GraphicsCommandList8 = hosp.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+            let mut l2_keep = None;
+            com_tabela(h.as_raw(), |t: &mut ID3D12GraphicsCommandList8_Vtbl| {
+                envelhecer::<ID3D12GraphicsCommandList8_Vtbl>(h.as_raw(), &LISTA, 3, E_NOINTERFACE)(t);
+                t.base__.base__.base__.base__.base__.base__.WriteBufferImmediate = imediata;
+            }, || {
+                let l = Lista::nova(ID3D12Device::clone(&d), ID3D12GraphicsCommandList::clone(&h)).unwrap();
+                let esperado = LISTA[2..].iter().rev().copied().collect::<Vec<_>>();
+                assert_eq!(consultas(h.as_raw()), esperado);
+                let l2 = l.cast::<ID3D12GraphicsCommandList2>().unwrap();
+                let eu = l.cast::<IUnknown>().unwrap();
+                let privado: IFruki = l.cast().unwrap();
+                assert_eq!(l2.cast::<IUnknown>().unwrap().as_raw(), eu.as_raw());
+                assert_eq!(privado.cast::<ID3D12GraphicsCommandList1>().unwrap().as_raw(), l.as_raw());
+                assert_eq!(l2.cast::<ID3D12GraphicsCommandList1>().unwrap().as_raw(), l.as_raw());
+                recusa!(l, ID3D12GraphicsCommandList3 ID3D12GraphicsCommandList4 ID3D12GraphicsCommandList5 ID3D12GraphicsCommandList6 ID3D12GraphicsCommandList7 ID3D12GraphicsCommandList8);
+                recusa!(l2, ID3D12GraphicsCommandList3 ID3D12GraphicsCommandList8);
+                recusa!(eu, ID3D12GraphicsCommandList3 ID3D12GraphicsCommandList8);
+                recusa!(privado, ID3D12GraphicsCommandList3 ID3D12GraphicsCommandList8);
+                let p = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER::default();
+                let m = D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT;
+                // Os dois métodos caem no mesmo espião; nenhuma escrita na GPU.
+                h.WriteBufferImmediate(1, &p, Some(&m));
+                l2.WriteBufferImmediate(1, &p, Some(&m));
+                assert_eq!(*CHAMADAS.lock().unwrap(), [(1, &raw const p as usize, &raw const m as usize); 2]);
+                CHAMADAS.lock().unwrap().clear();
+                assert_eq!(consultas(h.as_raw()), esperado, "comando fez QI no host");
+                let mut pai: Option<ID3D12Device10> = None;
+                l.GetDevice(&mut pai).unwrap();
+                assert_eq!(pai.unwrap().cast::<IUnknown>().unwrap().as_raw(), d.cast::<IUnknown>().unwrap().as_raw());
                 l.Close().unwrap();
+                l2_keep = Some(l);
             });
-            let l = Lista::nova(ID3D12Device::clone(&d), h).unwrap();
-            assert_eq!(l.cast::<ID3D12GraphicsCommandList7>().unwrap().as_raw(), l.as_raw());
+            let l2_keep = l2_keep.unwrap();
+
+            // Outras instâncias reais de lista com níveis simulados diferentes.
+            for quantas in [1, 5, 8] {
+                let h: ID3D12GraphicsCommandList8 = hosp.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+                com_tabela(h.as_raw(), envelhecer::<ID3D12GraphicsCommandList8_Vtbl>(h.as_raw(), &LISTA, quantas, E_NOINTERFACE), || {
+                    let l = Lista::nova(ID3D12Device::clone(&d), ID3D12GraphicsCommandList::clone(&h)).unwrap();
+                    for (i, id) in LISTA.iter().enumerate() {
+                        let mut p = std::ptr::dangling_mut::<c_void>();
+                        let hr = l.query(id, &mut p);
+                        if i < quantas { hr.ok().unwrap(); drop(IUnknown::from_raw(p)); }
+                        else { assert_eq!(hr, E_NOINTERFACE); assert!(p.is_null()); }
+                    }
+                    assert!(l2_keep.cast::<ID3D12GraphicsCommandList2>().is_ok());
+                    recusa!(l2_keep, ID3D12GraphicsCommandList3 ID3D12GraphicsCommandList8);
+                    l.Close().unwrap();
+                });
+            }
+
+            let h: ID3D12GraphicsCommandList8 = hosp.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+            com_tabela(h.as_raw(), envelhecer::<ID3D12GraphicsCommandList8_Vtbl>(h.as_raw(), &LISTA, 9, E_NOINTERFACE), || {
+                assert_eq!(NivelLista::negociar(&h).unwrap().nivel(), 8);
+                assert_eq!(consultas(h.as_raw()), [ID3D12GraphicsCommandList8::IID]);
+            });
+            let l = Lista::nova(ID3D12Device::clone(&d), ID3D12GraphicsCommandList::clone(&h)).unwrap();
+            assert_eq!(l.cast::<ID3D12GraphicsCommandList8>().unwrap().as_raw(), l.as_raw());
+            recusa!(l2_keep, ID3D12GraphicsCommandList8);
+            l.Close().unwrap();
         }
         drop(d);
         CERTAS.lock().unwrap().clear();
