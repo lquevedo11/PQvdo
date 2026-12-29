@@ -8,9 +8,10 @@ mod admissao;
 mod anel;
 mod transbordo;
 
-pub use admissao::Admissao;
+pub use admissao::{Admissao, Decisao, Negada, Retrato};
 pub use anel::Anel;
-pub use fruki_core::fruki_memory::{FrukiClass, FrukiHostState};
+pub use fruki_core::fruki_memory::{FrukiClass, FrukiHostState, FrukiMemoryError};
+pub use fruki_core::fruki_spill::FrukiSpillError;
 
 use fruki_core::fruki_memory::FrukiHostMemory;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -115,6 +116,9 @@ pub trait Politica: Send + Sync {
     /// Todo recurso com memória própria e todo bloco, com o lugar em que ficou
     /// de fato: se o sistema recusar o PC, a resposta aqui é a placa.
     fn criado(&self, _pedido: &Pedido, _onde: Onde) {}
+    /// O sistema recusou criar `id` ali, com este `HRESULT`. Só informa: depois
+    /// de uma recusa no PC vem a placa, e o desfecho chega como sempre.
+    fn recusado(&self, _id: u64, _onde: Onde, _codigo: i32) {}
     /// O sistema recusou criar o que passou por `colocar`.
     fn desfeito(&self, _id: u64) {}
     /// A memória do recurso `id` já voltou para o sistema.
@@ -141,6 +145,9 @@ impl<P: Politica + ?Sized> Politica for std::sync::Arc<P> {
     }
     fn criado(&self, pedido: &Pedido, onde: Onde) {
         (**self).criado(pedido, onde);
+    }
+    fn recusado(&self, id: u64, onde: Onde, codigo: i32) {
+        (**self).recusado(id, onde, codigo);
     }
     fn desfeito(&self, id: u64) {
         (**self).desfeito(id);
@@ -191,6 +198,9 @@ impl Politica for Protegida {
     }
     fn liberado(&self, id: u64) {
         self.com((), |p| p.liberado(id));
+    }
+    fn recusado(&self, id: u64, onde: Onde, codigo: i32) {
+        self.com((), |p| p.recusado(id, onde, codigo));
     }
     fn desfeito(&self, id: u64) {
         self.com((), |p| p.desfeito(id));

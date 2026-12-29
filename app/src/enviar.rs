@@ -54,7 +54,7 @@ impl Politica for Recusa {
     }
 }
 
-fn desc(tipo: D3D12_RESOURCE_DIMENSION, l: u64, a: u32, p: u16, mips: u16, f: DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+pub fn desc(tipo: D3D12_RESOURCE_DIMENSION, l: u64, a: u32, p: u16, mips: u16, f: DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: tipo,
         Width: l,
@@ -93,7 +93,7 @@ fn bytes(d: &D3D12_RESOURCE_DESC) -> usize {
 }
 
 /// Bytes que parecem sorteados, diferentes para cada chave.
-fn dados(chave: u64, n: usize) -> Vec<u8> {
+pub fn dados(chave: u64, n: usize) -> Vec<u8> {
     let mut x = chave.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     (0..n)
         .map(|_| {
@@ -106,7 +106,7 @@ fn dados(chave: u64, n: usize) -> Vec<u8> {
 }
 
 /// Lê um recurso inteiro da placa, linhas sem folga.
-fn ler(disp: &ID3D12Device, r: &ID3D12Resource) -> windows::core::Result<Vec<u8>> {
+pub fn ler(disp: &ID3D12Device, r: &ID3D12Resource) -> windows::core::Result<Vec<u8>> {
     use std::mem::ManuallyDrop;
     // SAFETY: tudo criado aqui e solto no fim, com a placa já parada.
     unsafe {

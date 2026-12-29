@@ -5,6 +5,9 @@ use fruki_core::fruki_spill::{FrukiSpill, FrukiSpillError, FrukiSpillId, FrukiSp
 
 use crate::Conta;
 
+/// Nunca anda: ver [`Transbordo`].
+const WATERMARK: u64 = 0;
+
 /// Liga o `FrukiSpill` às chamadas do runtime: nada nasce na memória do PC sem
 /// reserva, e a reserva conta até o recurso ser liberado.
 ///
@@ -27,7 +30,7 @@ impl Transbordo {
             return;
         }
         self.medido_em = Some(agora);
-        let s = FrukiSpillSample { at_ms: agora, host, nonlocal_budget: c.orcamento_pc, nonlocal_usage: c.usado_pc, accounted_through: 0 };
+        let s = FrukiSpillSample { at_ms: agora, host, nonlocal_budget: c.orcamento_pc, nonlocal_usage: c.usado_pc, accounted_through: WATERMARK };
         // Uma medida ruim já invalida o livro lá dentro, e o PC fica sem resposta.
         let _ = self.livro.observe(s);
     }
@@ -66,7 +69,16 @@ impl Transbordo {
         self.ids.len()
     }
 
-    #[cfg(test)]
+    pub fn watermark(&self) -> u64 {
+        WATERMARK
+    }
+    /// Quantos recursos já nasceram no PC com reserva, desde o começo.
+    pub fn confirmados(&self) -> u64 {
+        self.livro.committed_sequence()
+    }
+    pub fn folga(&self, agora: u64, pc: FrukiHostState) -> Result<u64, FrukiSpillError> {
+        self.livro.headroom(agora, pc)
+    }
     pub fn reservado(&self) -> u64 {
         self.livro.pending_bytes()
     }

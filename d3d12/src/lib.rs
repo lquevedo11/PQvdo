@@ -19,4 +19,5 @@ mod recurso;
 pub use apresenta::{Apresentador, Feito, Painel};
 pub use comum::vivos;
 pub use envios::{Entrega, Envios, ErroEnvio, Passo};
-pub use dispositivo::{envolver, nomes, ordinal, usar_politica};
+pub use dispositivo::{envolver, medir, nomes, ordinal, usar_politica};
+pub use recurso::lugar_real;

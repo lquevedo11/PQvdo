@@ -35,6 +35,8 @@ Runtime próprio para programas Direct3D 12. **Protótipo: não roda jogo nenhum
 
 - A folga é a menor entre RAM livre, commit livre e orçamento não local do DXGI. Falha em qualquer consulta invalida as três.
 - **O watermark nunca anda.** A RAM e o commit são do sistema todo e o uso não local é do processo todo: nenhum contador diz que uma queda foi de um recurso certo. Então a reserva conta até o recurso ser liberado, mesmo depois de já aparecer na medida. O que está no PC conta em dobro, o transbordo para mais ou menos na metade da folga real. Só um sinal por recurso permitiria avançar.
+- `Admissao::com_teto` é só de diagnóstico: recusa na placa o que passar de um tanto, sem tocar nas medidas. Só o `fruki.exe transbordo` usa. `decisao()` e `retrato()` contam o que foi decidido e o que os livros guardam.
+- `recusado(id, onde, HRESULT)` avisa quando foi o driver, e não a política, que disse não.
 - Buffers de envio e leitura do programa vão para o PC porque ele pede; não são transbordo e não passam por reserva.
 
 O runtime **não** sabe que recurso cada lista usa (tabelas de descritores não dizem), então `note_use` só serve a recursos da própria Fruki; nos do programa vale a regra do D3D12, de soltar só o que a placa já largou.
@@ -79,7 +81,7 @@ Por software quer dizer: provado no D3D12 emulado, sem placa física.
 | VSync | **operacional**, por software: vale o intervalo que o `Present` recebeu | menu |
 | API gráfica | **operacional**, só DirectX 12. Vulkan não existe | menu |
 | Atalhos do controle, guardados no PC | **operacional** com controle simulado; nenhum físico testado | menu |
-| Transbordo para a memória do PC com reserva | regras provadas em teste; **nunca aconteceu numa placa com memória própria** | - |
+| Transbordo para a memória do PC com reserva | regras provadas em teste; **nunca aconteceu numa placa com memória própria**: é o que o `fruki.exe transbordo` vai dizer | - |
 | FPS nativo e exibido, tempos, memória | **operacional**, por software | painéis |
 | Painel rápido, painel completo e gaveta | **operacional**, por software | F9, F10, Espaço |
 | Leitura de Xbox (XInput) e DualSense (Raw Input) | escrita, **nunca ligada a um aparelho** | - |
@@ -95,6 +97,7 @@ O que impede carregar um jogo: [INTERFACES.md](INTERFACES.md). Roteiro da primei
 
     fruki.exe conferir            a cena pelo D3D12 do sistema e pela Fruki, byte a byte
     fruki.exe ensaio <pasta>      usa o menu com teclas e confere a tela
+    fruki.exe transbordo          reserva, cria, lê e libera uma textura na memória do PC
     fruki.exe janela              a cena com o menu: F9 e F10
 
 Como construir, com que versões, e o que tem de dar certo: [CONSTRUIR.md](CONSTRUIR.md).

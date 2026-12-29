@@ -12,12 +12,14 @@ mod janela;
 mod painel;
 #[cfg(windows)]
 mod placa;
+#[cfg(windows)]
+mod transbordo;
 
 fn main() -> std::process::ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let qual = args.iter().position(|a| a == "--placa").map(|i| args.drain(i..args.len().min(i + 2)).nth(1).unwrap_or_default());
     #[cfg(windows)]
-    if matches!(args.first().map(String::as_str), Some("conferir" | "janela" | "ensaio"))
+    if matches!(args.first().map(String::as_str), Some("conferir" | "janela" | "ensaio" | "transbordo"))
         && let Err(e) = placa::escolher(qual.as_deref())
     {
         return conferir::sair(Err(e));
@@ -33,6 +35,8 @@ fn main() -> std::process::ExitCode {
         ["janela"] => conferir::sair(janela::rodar(None)),
         #[cfg(windows)]
         ["ensaio", saida] => conferir::sair(janela::rodar(Some(saida.into()))),
+        #[cfg(windows)]
+        ["transbordo"] => transbordo::rodar(),
         ["--version"] => {
             println!("Fruki {}", env!("CARGO_PKG_VERSION"));
             std::process::ExitCode::SUCCESS
@@ -43,6 +47,7 @@ fn main() -> std::process::ExitCode {
                  fruki conferir [pasta]   desenha a cena de prova pelo D3D12 do sistema e pela Fruki, e compara\n  \
                  fruki janela             a cena numa janela, com o menu (F9 e F10)\n  \
                  fruki ensaio <pasta>     usa o menu sozinho, confere o efeito e guarda as telas\n  \
+                 fruki transbordo         prova a reserva de memória do PC com uma textura pequena\n  \
                  fruki --version\n\n\
                  --placa <parte do nome>  escolhe a placa; sem isto, a de maior desempenho",
                 env!("CARGO_PKG_VERSION")

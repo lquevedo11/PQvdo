@@ -30,6 +30,7 @@ Com as ferramentas da tabela, o mesmo commit dá o mesmo `fruki.exe`, byte a byt
 |---|---|
 | `cargo test --release --locked -p fruki-core -p fruki-contrato -p fruki-carregador -p fruki-entrada` | tudo passa, em qualquer sistema (depois do `fazer.sh`: o carregador é provado com o módulo) |
 | `fruki.exe conferir saida` | última linha `CERTO`, código 0 |
+| `fruki.exe transbordo` | `CERTO`, código 0, numa placa com memória própria. Numa que divide a do PC: `NÃO PROVADO`, código 3 |
 | `fruki.exe ensaio telas` | última linha `CERTO`, código 0 (abre uma janela por alguns segundos) |
 
 ## Origem desta branch

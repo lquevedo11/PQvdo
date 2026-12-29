@@ -6,6 +6,8 @@ use fruki_core::fruki_memory::{
     FrukiBudget, FrukiClass, FrukiFences, FrukiHostGuard, FrukiHostState, FrukiMemory, FrukiMemoryError, FrukiRequest, FrukiResourceId,
 };
 
+use fruki_core::fruki_spill::FrukiSpillError;
+
 use crate::transbordo::Transbordo;
 use crate::{Conta, Onde, Pedido, Politica};
 
@@ -15,6 +17,46 @@ const MEDIR_A_CADA_MS: u64 = 10;
 const PC_A_CADA_MS: u64 = 250;
 /// O alinhamento padrão de um recurso do D3D12.
 const ALINHAMENTO: u64 = 64 << 10;
+
+/// Por que um pedido não coube na placa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Negada {
+    /// O teto de diagnóstico de [`Admissao::com_teto`]. O orçamento real nem
+    /// foi consultado para isto.
+    Teto,
+    Livro(FrukiMemoryError),
+}
+
+/// A última resposta de `colocar`, com tudo o que levou a ela.
+#[derive(Clone, Copy, Debug)]
+pub struct Decisao {
+    pub pedido: Pedido,
+    /// A medida do sistema que valeu, sem teto nenhum nela.
+    pub conta: Conta,
+    pub teto: Option<u64>,
+    /// O que o livro ainda aceitaria na placa antes deste pedido, só pelo
+    /// orçamento real.
+    pub folga_placa: Option<u64>,
+    pub folga_pc: Result<u64, FrukiSpillError>,
+    pub estado_pc: FrukiHostState,
+    pub placa: Result<(), Negada>,
+    /// `None` se a memória do PC nem foi tentada.
+    pub pc: Option<Result<(), FrukiSpillError>>,
+    /// `None` é "agora não".
+    pub onde: Option<Onde>,
+}
+
+/// O que os livros contam num instante.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retrato {
+    pub na_placa: usize,
+    pub no_pc: usize,
+    /// Bytes do PC reservados e ainda não liberados.
+    pub reservado_pc: u64,
+    /// Quantos já nasceram no PC com reserva, desde o começo.
+    pub confirmados_pc: u64,
+    pub watermark_pc: u64,
+}
 
 /// Liga os livros de memória da `fruki-core` às chamadas do runtime: o que não
 /// cabe no orçamento da placa nasce na memória do PC, com a mesma imagem, se lá
@@ -29,6 +71,7 @@ pub struct Admissao {
     dentro: Mutex<Dentro>,
     essencial: u64,
     externa: u64,
+    teto: Option<u64>,
 }
 
 struct Dentro {
@@ -38,7 +81,8 @@ struct Dentro {
     livro: FrukiMemory,
     transbordo: Transbordo,
     pc: FrukiHostGuard,
-    unificada: bool,
+    conta: Conta,
+    decisao: Option<Decisao>,
     epoca: u64,
     medido_em: Option<u64>,
     /// Do número do runtime para o do livro.
@@ -56,7 +100,7 @@ impl Dentro {
         let c = medir();
         self.epoca += 1;
         self.medido_em = Some(agora);
-        self.unificada = c.unificada;
+        self.conta = c;
         self.pc.observe(agora, c.pc);
         self.transbordo.medir(agora, &c);
         // Orçamento zero é recusado aqui, e a última medida boa continua valendo.
@@ -87,12 +131,35 @@ impl Admissao {
             livro: FrukiMemory::default(),
             transbordo: Transbordo::default(),
             pc: FrukiHostGuard::default(),
-            unificada: false,
+            conta: Conta::default(),
+            decisao: None,
             epoca: 0,
             medido_em: None,
             ids: HashMap::new(),
         };
-        Self { dentro: Mutex::new(dentro), essencial, externa }
+        Self { dentro: Mutex::new(dentro), essencial, externa, teto: None }
+    }
+
+    /// Só para diagnóstico: um pedido com mais de `teto` bytes conta como se
+    /// não coubesse na placa. Nada mais muda: as medidas do sistema seguem as
+    /// reais, e o PC só recebe pelas regras de sempre.
+    pub fn com_teto(essencial: u64, externa: u64, teto: u64) -> Self {
+        Self { teto: Some(teto), ..Self::nova(essencial, externa) }
+    }
+
+    pub fn decisao(&self) -> Option<Decisao> {
+        self.dentro().decisao
+    }
+
+    pub fn retrato(&self) -> Retrato {
+        let d = self.dentro();
+        Retrato {
+            na_placa: d.livro.live_count(),
+            no_pc: d.transbordo.vivos(),
+            reservado_pc: d.transbordo.reservado(),
+            confirmados_pc: d.transbordo.confirmados(),
+            watermark_pc: d.transbordo.watermark(),
+        }
     }
 
     /// Quantos recursos os livros contam agora, na placa e no PC.
@@ -114,25 +181,35 @@ impl Politica for Admissao {
         if velha {
             d.medir(agora, self.essencial, self.externa, medir);
         }
-        let mut r = d.reservar(p, p.classe, agora);
+        let acima = self.teto.is_some_and(|t| p.bytes > t);
+        let mut folga_placa = d.livro.headroom(p.classe);
+        let mut r = if acima { Err(FrukiMemoryError::BudgetExceeded) } else { d.reservar(p, p.classe, agora) };
         if r == Err(FrukiMemoryError::BudgetExceeded) && !velha {
             // Pode ter sido solta memória desde a última medida.
             d.medir(agora, self.essencial, self.externa, medir);
-            r = d.reservar(p, p.classe, agora);
-        }
-        let Err(erro) = r else { return Some(Onde::Placa) };
-        let cheia = erro == FrukiMemoryError::BudgetExceeded;
-        // Adiantar trabalho não vale tirar o lugar de ninguém, em lado nenhum.
-        let adiantado = p.classe == FrukiClass::Prefetch;
-        if cheia && !d.unificada && !adiantado {
-            let pc = d.pc.state(agora);
-            if d.transbordo.reservar(p.id, p.bytes, ALINHAMENTO, agora, pc).is_ok() {
-                return Some(Onde::Pc);
+            folga_placa = d.livro.headroom(p.classe);
+            if !acima {
+                r = d.reservar(p, p.classe, agora);
             }
         }
-        // Sem orçamento informado não há o que esperar: um pedido visível
-        // adiado ali não chegaria nunca.
-        if p.adiavel && (adiantado || cheia && p.classe != FrukiClass::Essential) { None } else { Some(Onde::Placa) }
+        let estado_pc = d.pc.state(agora);
+        let folga_pc = d.transbordo.folga(agora, estado_pc);
+        // Adiantar trabalho não vale tirar o lugar de ninguém, em lado nenhum.
+        let adiantado = p.classe == FrukiClass::Prefetch;
+        let cheia = r == Err(FrukiMemoryError::BudgetExceeded);
+        let tenta = cheia && !d.conta.unificada && !adiantado;
+        let pc = tenta.then(|| d.transbordo.reservar(p.id, p.bytes, ALINHAMENTO, agora, estado_pc));
+        let onde = match (r, pc) {
+            (Ok(()), _) => Some(Onde::Placa),
+            (_, Some(Ok(()))) => Some(Onde::Pc),
+            // Sem orçamento informado não há o que esperar: um pedido visível
+            // adiado ali não chegaria nunca.
+            _ if p.adiavel && (adiantado || cheia && p.classe != FrukiClass::Essential) => None,
+            _ => Some(Onde::Placa),
+        };
+        let placa = r.map_err(|e| if acima { Negada::Teto } else { Negada::Livro(e) });
+        d.decisao = Some(Decisao { pedido: *p, conta: d.conta, teto: self.teto, folga_placa, folga_pc, estado_pc, placa, pc, onde });
+        onde
     }
 
     fn pc(&self, medir: &dyn Fn() -> Conta) -> FrukiHostState {
@@ -351,13 +428,54 @@ mod testes {
         }
         // Uma medida perdida não dá crédito nem esquece o que já se sabia.
         t.medir(1250, &Conta { pc: None, ..no_pc(0) });
-        assert_eq!(t.reservar(2, MIB, ALINHAMENTO, 1250, FrukiHostState::Healthy), Err(fruki_core::fruki_spill::FrukiSpillError::Unknown));
+        assert_eq!(t.reservar(2, MIB, ALINHAMENTO, 1250, FrukiHostState::Healthy), Err(FrukiSpillError::Unknown));
         assert_eq!(t.reservado(), 100 * MIB);
         t.medir(1500, &no_pc(0));
         assert!(t.reservar(2, MIB, ALINHAMENTO, 1500, FrukiHostState::Unknown).is_err());
         t.liberado(9);
         t.liberado(1);
         assert_eq!((t.vivos(), t.reservado()), (0, 0));
+    }
+
+    #[test]
+    fn o_teto_so_muda_a_resposta_da_placa() {
+        let livre = Conta { usado: 1000 * MIB, ..no_pc(0) };
+        let nosso = Pedido { adiavel: true, ..textura(1, 1) };
+        // O controle: sem teto, na placa, e o PC nem é tentado.
+        let a = Admissao::nova(0, 0);
+        assert_eq!(a.colocar(&nosso, &|| livre), Some(Onde::Placa));
+        let sem = a.decisao().unwrap();
+        assert_eq!((sem.placa, sem.pc, sem.teto, sem.conta), (Ok(()), None, None, livre));
+
+        // Um pedido do tamanho exato do teto ainda cabe.
+        assert_eq!(Admissao::com_teto(0, 0, MIB).colocar(&nosso, &|| livre), Some(Onde::Placa));
+        let a = Admissao::com_teto(0, 0, MIB - 1);
+        assert_eq!(a.colocar(&nosso, &|| livre), Some(Onde::Pc));
+        let com = a.decisao().unwrap();
+        assert_eq!((com.placa, com.pc, com.teto), (Err(Negada::Teto), Some(Ok(())), Some(MIB - 1)));
+        // As medidas e a folga real são as mesmas do controle.
+        assert_eq!((com.conta, com.folga_placa, com.folga_pc), (sem.conta, sem.folga_placa, sem.folga_pc));
+        let r = |no_pc, reservado_pc, confirmados_pc| Retrato { na_placa: 0, no_pc, reservado_pc, confirmados_pc, watermark_pc: 0 };
+        assert_eq!(a.retrato(), r(1, MIB, 0));
+        a.criado(&nosso, Onde::Pc);
+        assert_eq!(a.retrato(), r(1, MIB, 1));
+        a.liberado(1);
+        assert_eq!(a.retrato(), r(0, 0, 1));
+
+        // Sem folga ou sem medida o teto não inventa lugar: o nosso espera.
+        let host = livre.pc.unwrap();
+        let sem_ram = Conta { pc: Some(FrukiHostMemory { physical_free: 100 * MIB, ..host }), ..livre };
+        for (c, pc) in [
+            (sem_ram, Some(Err(FrukiSpillError::Pressure))),
+            (Conta { pc: None, ..livre }, Some(Err(FrukiSpillError::Unknown))),
+            (Conta { usado_pc: 16384 * MIB, ..livre }, Some(Err(FrukiSpillError::Insufficient))),
+            (Conta { unificada: true, ..livre }, None),
+        ] {
+            let a = Admissao::com_teto(0, 0, 0);
+            assert_eq!(a.colocar(&nosso, &|| c), None, "{c:?}");
+            let d = a.decisao().unwrap();
+            assert_eq!((d.placa, d.pc, a.retrato()), (Err(Negada::Teto), pc, r(0, 0, 0)), "{c:?}");
+        }
     }
 
     #[test]

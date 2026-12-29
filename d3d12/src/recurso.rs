@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, implement};
 
-use crate::comum::{IFruki, Nucleo, Vivo, como_objeto, criar, novo_id};
+use crate::comum::{IFruki, Nucleo, Vivo, como_objeto, criar, hospedeiro_de, novo_id};
 
 /// O que foi contado à política e tem de ser descontado no fim.
 pub(crate) struct Registro {
@@ -138,13 +138,14 @@ pub(crate) fn proprio(
             MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
             ..*p
         };
-        criar::<ID3D12Resource>(|g, s| criar_em(&fora, g, s)).ok()
+        criar::<ID3D12Resource>(|g, s| criar_em(&fora, g, s)).inspect_err(|e| nucleo.politica.recusado(pedido.id, Onde::Pc, e.code().0)).ok()
     });
     let (hosp, deslocado) = match no_pc.flatten() {
         Some(r) => (r, true),
         None => {
             let feito = criar(|g, s| criar_em(p, g, s));
-            if feito.is_err() && pode {
+            if let (Err(e), true) = (&feito, pode) {
+                nucleo.politica.recusado(pedido.id, Onde::Placa, e.code().0);
                 nucleo.politica.desfeito(pedido.id);
             }
             (feito?, false)
@@ -153,6 +154,18 @@ pub(crate) fn proprio(
     let do_pc = deslocado || !matches!(p.Type, D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_CUSTOM);
     let registro = Registro::novo(nucleo, pedido, if do_pc { Onde::Pc } else { Onde::Placa });
     Ok(Some(embrulhar(disp, hosp, Some(registro), deslocado)))
+}
+
+/// Onde o sistema diz que o recurso está. Ao programa o `GetHeapProperties`
+/// responde o que ele pediu; isto é para conferir. `None` se não é nosso.
+pub fn lugar_real(r: &ID3D12Resource) -> Option<D3D12_HEAP_PROPERTIES> {
+    let hosp = hospedeiro_de(&r.cast().ok()?);
+    // SAFETY: o hospedeiro de um recurso é um recurso, vivo enquanto `r` viver.
+    let hosp = unsafe { ID3D12Resource::from_raw_borrowed(&hosp) }?;
+    let mut p = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: consulta na nossa estrutura.
+    unsafe { hosp.GetHeapProperties(Some(&mut p), None) }.ok()?;
+    Some(p)
 }
 
 #[implement(ID3D12Heap, IFruki)]

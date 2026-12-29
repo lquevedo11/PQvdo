@@ -1,13 +1,13 @@
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use fruki_contrato::{FrukiClass, NaPlaca, Politica, Protegida};
+use fruki_contrato::{Conta, FrukiClass, NaPlaca, Politica, Protegida};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, HANDLE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter3, IDXGIFactory4};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
-use windows::core::{BOOL, ComObjectInterface, Error, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, implement};
+use windows::core::{AsImpl, BOOL, ComObjectInterface, Error, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, implement};
 
 use crate::comum::{IFruki, IFruki_Impl, Nucleo, Vivo, como_objeto, criar, emprestar, entregar, hospedeiro_de};
 use crate::lista::Lista;
@@ -51,6 +51,19 @@ pub fn envolver(hosp: ID3D12Device, politica: Box<dyn Politica>) -> ID3D12Device
         GetCustomHeapProperties(m: u32, t: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES,
         GetAdapterLuid() -> LUID
     )
+}
+
+/// A memória agora, como a política a recebe, e o LUID da placa que respondeu.
+/// `None` se o dispositivo não é nosso ou a placa não se deixa consultar.
+pub fn medir(disp: &ID3D12Device) -> Option<(Conta, LUID)> {
+    if hospedeiro_de(&disp.cast().ok()?).is_null() {
+        return None;
+    }
+    // SAFETY: conferido acima que é nosso.
+    let nosso: &Dispositivo = unsafe { disp.as_impl() };
+    // SAFETY: consulta.
+    let d = unsafe { nosso.nucleo.placa.as_ref()?.GetDesc() }.ok()?;
+    Some((nosso.nucleo.conta(), d.AdapterLuid))
 }
 
 impl IFruki_Impl for Dispositivo_Impl {

@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -55,6 +56,12 @@ pub fn escolher(parte: Option<&str>) -> Result<(), String> {
     let soube = unsafe { disp.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut a).cast(), size_of_val(&a) as u32) }.is_ok();
     println!("memória: {}", if !soube { "não informada" } else if a.UMA.as_bool() { "unificada com a do PC" } else { "própria da placa" });
     Ok(())
+}
+
+/// O LUID da placa escolhida.
+pub fn luid() -> Option<LUID> {
+    // SAFETY: consulta.
+    ESCOLHIDA.get()?.as_ref().and_then(|p| unsafe { p.GetDesc1() }.ok()).map(|d| d.AdapterLuid)
 }
 
 /// Um dispositivo do sistema na placa escolhida.
