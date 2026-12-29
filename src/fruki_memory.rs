@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -154,6 +154,10 @@ struct FrukiAllocation {
 pub struct FrukiMemory {
     budget: Option<FrukiBudget>,
     resources: BTreeMap<FrukiResourceId, FrukiAllocation>,
+    // Only allocations awaiting the measured watermark, ordered by commit.
+    unaccounted_commits: BTreeMap<u64, u64>,
+    // Only retirements awaiting a fence, not every live GPU resource.
+    awaiting_release: BTreeSet<FrukiResourceId>,
     reserved_unaccounted: u64,
     next_id: u64,
     committed_sequence: u64,
@@ -172,14 +176,16 @@ impl FrukiMemory {
         }) {
             return Err(FrukiMemoryError::StaleBudget);
         }
-        self.reserved_unaccounted = self
-            .resources
-            .values()
-            .filter(|r| {
-                r.allocation_sequence
-                    .is_none_or(|seq| seq > snapshot.accounted_through)
-            })
-            .fold(0u64, |sum, r| sum.saturating_add(r.bytes));
+        // Reservations are charged on admission. Only newly observed commits
+        // change that charge; never scan all live resources at a budget poll.
+        while self
+            .unaccounted_commits
+            .first_key_value()
+            .is_some_and(|(&seq, _)| seq <= snapshot.accounted_through)
+        {
+            let (_, bytes) = self.unaccounted_commits.pop_first().unwrap();
+            self.reserved_unaccounted = self.reserved_unaccounted.saturating_sub(bytes);
+        }
         self.budget = Some(snapshot);
         Ok(())
     }
@@ -270,6 +276,7 @@ impl FrukiMemory {
             .ok_or(FrukiMemoryError::IdExhausted)?;
         r.allocation_sequence = Some(seq);
         self.committed_sequence = seq;
+        self.unaccounted_commits.insert(seq, r.bytes);
         Ok(seq)
     }
     pub fn cancel(&mut self, id: FrukiResourceId) -> Result<(), FrukiMemoryError> {
@@ -310,6 +317,7 @@ impl FrukiMemory {
             return Err(FrukiMemoryError::WrongState);
         }
         r.retiring = true;
+        self.awaiting_release.insert(id);
         Ok(())
     }
     /// Returns newly safe release requests. The ledger remains charged until
@@ -317,17 +325,19 @@ impl FrukiMemory {
     pub fn collect_releasable(&mut self, finished: FrukiFences) -> Vec<FrukiResourceId> {
         self.completed = self.completed.joined(finished);
         let done: Vec<_> = self
-            .resources
-            .iter_mut()
-            .filter_map(|(id, r)| {
-                if r.retiring && !r.release_ready && r.last_use.covered_by(self.completed) {
-                    r.release_ready = true;
-                    Some(*id)
-                } else {
-                    None
-                }
+            .awaiting_release
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.resources
+                    .get(id)
+                    .is_some_and(|r| r.last_use.covered_by(self.completed))
             })
             .collect();
+        for id in &done {
+            self.awaiting_release.remove(id);
+            self.resources.get_mut(id).unwrap().release_ready = true;
+        }
         done
     }
     /// Makes a ready release retryable if the backend could not dispose of it.
@@ -340,6 +350,7 @@ impl FrukiMemory {
             return Err(FrukiMemoryError::WrongState);
         }
         r.release_ready = false;
+        self.awaiting_release.insert(id);
         Ok(())
     }
     pub fn confirm_release(&mut self, id: FrukiResourceId) -> Result<(), FrukiMemoryError> {
@@ -351,9 +362,11 @@ impl FrukiMemory {
             return Err(FrukiMemoryError::WrongState);
         }
         self.resources.remove(&id);
-        let watermark = self.budget.map_or(0, |b| b.accounted_through);
-        if r.allocation_sequence.is_none_or(|seq| seq > watermark) {
-            self.reserved_unaccounted = self.reserved_unaccounted.saturating_sub(r.bytes);
+        if let Some(bytes) = r
+            .allocation_sequence
+            .and_then(|seq| self.unaccounted_commits.remove(&seq))
+        {
+            self.reserved_unaccounted = self.reserved_unaccounted.saturating_sub(bytes);
         }
         Ok(())
     }
@@ -540,5 +553,124 @@ mod tests {
         }
         assert_eq!(g.observe(1000, Some(high)), FrukiHostState::Healthy);
         assert_eq!(g.observe(2500, None), FrukiHostState::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod perf_equivalence_tests {
+    use super::*;
+    #[test]
+    fn indexes_match_full_scan_across_randomized_lifecycle() {
+        let mut m = FrukiMemory::default();
+        let budget = |epoch, ack| FrukiBudget {
+            epoch,
+            limit_bytes: 8 * 1024 * MIB,
+            usage_bytes: 1024 * MIB,
+            accounted_through: ack,
+            external_reserve_bytes: 0,
+            essential_reserve_bytes: 0,
+        };
+        let request = FrukiRequest {
+            bytes: 65536,
+            alignment: 65536,
+            class: FrukiClass::Visible,
+        };
+        let mut epoch = 1;
+        let mut rng = 0xabcde_u64;
+        let mut now = 0u64;
+        m.update_budget(budget(epoch, 0)).unwrap();
+        for _ in 0..20_000 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let op = (rng >> 32) % 9;
+            let id = m
+                .resources
+                .keys()
+                .nth((rng as usize) % m.resources.len().max(1))
+                .copied();
+            match (op, id) {
+                (0 | 1, _) => {
+                    let _ = m.reserve(request, FrukiHostState::Healthy);
+                }
+                (2, Some(k)) => {
+                    let _ = m.commit(k);
+                }
+                (3, Some(k)) => {
+                    let _ = m.cancel(k);
+                }
+                (4, Some(k)) => {
+                    let _ = m.note_use(
+                        k,
+                        FrukiFences {
+                            graphics: now + 1,
+                            compute: now + 3,
+                            copy: now + 2,
+                        },
+                    );
+                    let _ = m.retire(k);
+                }
+                (5, _) => {
+                    now += 1;
+                    let f = FrukiFences {
+                        graphics: now,
+                        compute: now,
+                        copy: now,
+                    };
+                    let expected = m
+                        .resources
+                        .iter()
+                        .filter(|(_, r)| {
+                            r.retiring
+                                && !r.release_ready
+                                && r.last_use.covered_by(m.completed.joined(f))
+                        })
+                        .map(|(id, _)| *id)
+                        .collect::<Vec<_>>();
+                    let actual = m.collect_releasable(f);
+                    assert_eq!(actual, expected);
+                }
+                (6, Some(k)) => {
+                    let _ = m.retry_release(k);
+                }
+                (7, Some(k)) => {
+                    let _ = m.confirm_release(k);
+                }
+                (8, _) => {
+                    let prev = m.budget.unwrap().accounted_through;
+                    let ack = prev + (m.committed_sequence() - prev) / 2;
+                    epoch += 1;
+                    m.update_budget(budget(epoch, ack)).unwrap();
+                    assert_eq!(
+                        m.update_budget(budget(epoch, ack)),
+                        Err(FrukiMemoryError::StaleBudget)
+                    );
+                }
+                _ => {}
+            }
+            let w = m.budget.unwrap().accounted_through;
+            let expected_total = m
+                .resources
+                .values()
+                .filter(|r| r.allocation_sequence.is_none_or(|seq| seq > w))
+                .map(|r| r.bytes)
+                .sum::<u64>();
+            assert_eq!(m.pending_bytes(), expected_total);
+            let expected_commits = m
+                .resources
+                .values()
+                .filter_map(|r| {
+                    r.allocation_sequence
+                        .filter(|seq| *seq > w)
+                        .map(|seq| (seq, r.bytes))
+                })
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(m.unaccounted_commits, expected_commits);
+            let expected_wait = m
+                .resources
+                .iter()
+                .filter(|(_, r)| r.retiring && !r.release_ready)
+                .map(|(id, _)| *id)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(m.awaiting_release, expected_wait);
+        }
     }
 }
