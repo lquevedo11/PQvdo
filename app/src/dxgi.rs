@@ -20,6 +20,10 @@ use crate::enviar::ler;
 use crate::interfaces::{Criar, OK, Placar, R, certo, codigo, no, vira};
 
 const TELAS: u32 = 3;
+/// Quantas vezes redimensionar, e quantos fios pedem telas ao mesmo tempo.
+const CICLOS: u32 = 40;
+const FIOS: usize = 4;
+const VOLTAS: u32 = 200;
 const CORES: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0]];
 
 type Fabrica = extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
@@ -88,6 +92,43 @@ impl Cena {
             c.SetEventOnCompletion(1, Default::default())
         }
     }
+}
+
+/// Quem é cada tela: a mesma pergunta dá sempre o mesmo objeto enquanto alguém o
+/// segura, telas diferentes são objetos diferentes, e vários fios concordam.
+/// Volta com todas soltas.
+fn identidades(c: &IDXGISwapChain3, (l, a): (u32, u32)) -> R<()> {
+    // SAFETY: uma cadeia viva, que ninguém redimensiona durante a prova.
+    let pega = |i| unsafe { c.GetBuffer::<ID3D12Resource>(i) }.map_err(no("GetBuffer"));
+    let telas = (0..TELAS).map(pega).collect::<R<Vec<_>>>()?;
+    for (i, t) in telas.iter().enumerate() {
+        certo(igual(t, &pega(i as u32)?), "GetBuffer repetido mudou a identidade COM da mesma imagem")?;
+        certo(telas[..i].iter().all(|o| !igual(t, o)), "GetBuffer de índices distintos deu a mesma identidade")?;
+        // SAFETY: consulta.
+        let d = unsafe { t.GetDesc() };
+        certo((d.Width, d.Height) == (l.into(), a), "GetBuffer deu uma tela de antes do ResizeBuffers")?;
+    }
+    drop(telas);
+    // Sem ninguém segurando: os fios disputam quem cria, e todos ficam com o que
+    // receberam até a comparação. Depois pegam e soltam sem combinar.
+    let portao = std::sync::Barrier::new(FIOS);
+    let vistas = std::thread::scope(|s| {
+        let fios: Vec<_> = (0..FIOS)
+            .map(|_| {
+                s.spawn(|| {
+                    portao.wait();
+                    let minha = pega(0);
+                    portao.wait();
+                    for i in 0..VOLTAS {
+                        drop(pega(i % TELAS)?);
+                    }
+                    minha
+                })
+            })
+            .collect();
+        fios.into_iter().map(|f| f.join().unwrap_or(Err("fio".into()))).collect::<R<Vec<_>>>()
+    })?;
+    certo(vistas.iter().all(|v| igual(v, &vistas[0])), "GetBuffer concorrente mudou a identidade COM")
 }
 
 fn percorrer(nome: &'static str, funcao: &dyn Fn(&str) -> R<*const c_void>) -> R<Placar> {
@@ -159,22 +200,8 @@ fn percorrer(nome: &'static str, funcao: &dyn Fn(&str) -> R<*const c_void>) -> R
         let mut da_tela: Option<ID3D12Device> = None;
         tela.GetDevice(&mut da_tela).map_err(no("GetDevice da tela"))?;
         certo(da_tela.is_some_and(|x| igual(&x, &cena.d)), "a tela é de outro dispositivo")?;
-        let mesma: ID3D12Resource = c.GetBuffer(0).map_err(no("GetBuffer repetido"))?;
-        certo(igual(&tela, &mesma), "GetBuffer repetido mudou a identidade COM da mesma imagem")?;
-        let outra: ID3D12Resource = c.GetBuffer(1).map_err(no("GetBuffer distinto"))?;
-        certo(!igual(&tela, &outra), "GetBuffer de índices distintos deu a mesma identidade")?;
-        // Com uma referência viva, consultas simultâneas à mesma imagem têm de
-        // partilhar a identidade. Não há ResizeBuffers durante esta prova.
-        let iguais = std::thread::scope(|s| {
-            let consultas: Vec<_> = (0..4).map(|_| {
-                let c = c.clone();
-                let tela = tela.clone();
-                s.spawn(move || c.GetBuffer::<ID3D12Resource>(0).is_ok_and(|r| igual(&r, &tela)))
-            }).collect();
-            consultas.into_iter().all(|t| t.join().unwrap_or(false))
-        });
-        certo(iguais, "GetBuffer concorrente mudou a identidade COM")?;
-        drop((tela, mesma, outra));
+        drop(tela);
+        identidades(&c, (160, 120))?;
         p.nega("tela que não existe", codigo(&c.GetBuffer::<ID3D12Resource>(TELAS)))?;
         p.quer("SetMaximumFrameLatency", codigo(&c.SetMaximumFrameLatency(2)), OK)?;
         let vez = c.GetFrameLatencyWaitableObject();
@@ -189,7 +216,9 @@ fn percorrer(nome: &'static str, funcao: &dyn Fn(&str) -> R<*const c_void>) -> R
         // Mudar de tamanho só com todas as telas soltas.
         let presa: ID3D12Resource = c.GetBuffer(0).map_err(no("GetBuffer"))?;
         p.nega("ResizeBuffers com uma tela na mão", codigo(&c.ResizeBuffers(0, 64, 48, DXGI_FORMAT_UNKNOWN, espera)))?;
-        drop(presa);
+        let ainda: ID3D12Resource = c.GetBuffer(0).map_err(no("GetBuffer depois da recusa"))?;
+        certo(igual(&presa, &ainda), "a recusa do ResizeBuffers mudou a identidade da tela")?;
+        drop((presa, ainda));
         p.quer("ResizeBuffers", codigo(&c.ResizeBuffers(0, 64, 48, DXGI_FORMAT_UNKNOWN, espera)), OK)?;
         certo(cena.quadro(&c, CORES[1], 64 * 48).map_err(no("quadro menor"))?, "a tela menor não tem a cor pintada")?;
         cena.parar().map_err(no("parar"))?;
@@ -200,6 +229,22 @@ fn percorrer(nome: &'static str, funcao: &dyn Fn(&str) -> R<*const c_void>) -> R
             certo(cena.quadro(&c, cor, 96 * 32).map_err(no("quadro da ResizeBuffers1"))?, "a tela da ResizeBuffers1 não tem a cor")?;
         }
         cena.parar().map_err(no("parar"))?;
+        // As telas novas podem nascer no endereço das velhas: nenhuma casca
+        // antiga pode voltar, e nada pode ficar preso de um ciclo para o outro.
+        let antes = vivos();
+        for i in 0..CICLOS {
+            let (l, a) = (64 + 16 * (i % 5), 48 + 8 * (i % 3));
+            if i % 4 == 0 {
+                let presa: ID3D12Resource = c.GetBuffer(i % TELAS).map_err(no("GetBuffer no ciclo"))?;
+                certo(c.ResizeBuffers(0, l, a, DXGI_FORMAT_UNKNOWN, espera).is_err(), "ciclo: aceitou ResizeBuffers com uma tela na mão")?;
+                drop(presa);
+            }
+            c.ResizeBuffers(0, l, a, DXGI_FORMAT_UNKNOWN, espera).map_err(no("ResizeBuffers no ciclo"))?;
+            identidades(&c, (l, a))?;
+            certo(cena.quadro(&c, CORES[i as usize % 4], (l * a) as usize).map_err(no("quadro no ciclo"))?, "ciclo: a tela não tem a cor pintada")?;
+            cena.parar().map_err(no("parar"))?;
+            certo(vivos() == antes, "ciclo: sobrou objeto vivo")?;
+        }
         drop((mae, c));
 
         // A forma antiga, com a descrição de 2007.
@@ -238,7 +283,7 @@ fn tudo() -> R<()> {
         certo(x == y, &format!("{nome}: o sistema deu {x:#010x} e a Fruki {y:#010x}"))?;
     }
     certo(a.1.len() == b.1.len(), "passos a mais ou a menos")?;
-    println!("sistema e fruki: {} códigos iguais, 15 quadros com a cor certa em cada um, 0 vivos", a.1.len());
+    println!("sistema e fruki: {} códigos iguais, {} quadros com a cor certa e {CICLOS} ciclos de ResizeBuffers em cada um, 0 vivos", a.1.len(), 15 + CICLOS);
     Ok(())
 }
 

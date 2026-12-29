@@ -129,7 +129,9 @@ Limites: não há como saber pelo Windows que dois aparelhos são o mesmo, só q
 
 ### Apresentação e programas de PC
 
-`fruki.exe dxgi` abre janelas e percorre a apresentação no sistema e na Fruki com a mesma função: criar pelas duas formas, 15 quadros lidos de volta, mudar de tamanho, recusas e quem é dono de quem. Os códigos têm de ser os mesmos.
+`fruki.exe dxgi` abre janelas e percorre a apresentação no sistema e na Fruki com a mesma função: criar pelas duas formas, 55 quadros lidos de volta, mudar de tamanho 42 vezes, recusas e quem é dono de quem. Os códigos têm de ser os mesmos.
+
+Pedir a mesma tela duas vezes dá o mesmo objeto COM enquanto alguém o segura, também com vários fios pedindo juntos. A Fruki só o lembra por referência fraca: soltas as telas, `ResizeBuffers` é aceito, e com uma na mão é recusado, como no sistema. O próprio comando confere primeiro que o sistema se comporta assim; se numa máquina não for, ele para no lado do sistema.
 
 `fruki.exe programa <exe>` abre um programa D3D12 de PC pela Fruki. É um diagnóstico, **não um jeito de jogar**:
 

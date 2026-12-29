@@ -5,7 +5,7 @@
 //! voltam com a nossa casca. O resto é repassado.
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Foundation::{E_INVALIDARG, HANDLE, HMODULE, HWND, LUID};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3D12Resource};
@@ -243,7 +243,7 @@ impl IDXGISwapChain_Impl for Cadeia_Impl {
         // outra consulta à mesma imagem precisa devolver a mesma identidade.
         let chave = h.cast::<IUnknown>()?.as_raw() as usize;
         let r = {
-            let mut vivas = self.buffers.lock().map_err(|_| windows::Win32::Foundation::E_UNEXPECTED)?;
+            let mut vivas = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(r) = vivas.get(&chave).and_then(Weak::upgrade) {
                 r
             } else {
