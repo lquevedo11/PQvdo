@@ -232,8 +232,12 @@ impl Relogio {
         self.filas[fila].0 = self.enviado;
         self.enviado
     }
-    /// A placa chegou a `valor` na `fila`.
+    /// A placa chegou a `valor` na `fila`. `u64::MAX` é a cerca de um dispositivo
+    /// perdido: ele não terminou nada, e o relógio fica onde está.
     pub fn chegou(&mut self, fila: usize, valor: u64) {
+        if valor == u64::MAX {
+            return;
+        }
         let f = &mut self.filas[fila];
         f.1 = f.1.max(valor.min(f.0));
         // Uma fila atrasada pode ainda dever qualquer número acima do dela; o
@@ -269,6 +273,16 @@ mod testes {
         assert_eq!(p.colocar(&pedido(10), &Conta::default), Some(Onde::Placa));
         assert!(p.desligada());
         assert_eq!(p.colocar(&pedido(1), &Conta::default), Some(Onde::Placa));
+    }
+
+    #[test]
+    fn o_relogio_nao_da_por_feito_o_que_um_dispositivo_perdido_devia() {
+        let mut r = Relogio::default();
+        let f = r.nova_fila();
+        (r.enviar(f), r.enviar(f));
+        r.chegou(f, 1);
+        r.chegou(f, u64::MAX);
+        assert_eq!((r.enviado(), r.concluido()), (2, 1));
     }
 
     #[test]

@@ -333,7 +333,7 @@ pub(crate) mod provas {
     use std::sync::{Mutex, mpsc};
     use std::time::{Duration, Instant};
 
-    use fruki_contrato::{Conta, Onde, Pedido};
+    use fruki_contrato::{Conta, Epocas, Onde, Pedido};
     use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -355,6 +355,8 @@ pub(crate) mod provas {
     static CERCA_NO_FIM: AtomicBool = AtomicBool::new(false);
     static TABELAS: Mutex<Option<(ID3D12CommandQueue_Vtbl, ID3D12Fence_Vtbl, ID3D12Device_Vtbl)>> = Mutex::new(None);
     static ORDEM: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    /// O relógio da cópia, como a política o ouviu: enviado e concluído.
+    static EPOCAS: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
     fn certas<T>(f: impl Fn(&(ID3D12CommandQueue_Vtbl, ID3D12Fence_Vtbl, ID3D12Device_Vtbl)) -> T) -> T {
         f(TABELAS.lock().unwrap().as_ref().unwrap())
@@ -395,6 +397,9 @@ pub(crate) mod provas {
         }
         fn liberado(&self, _: u64) {
             ORDEM.lock().unwrap().push("liberou");
+        }
+        fn enviado(&self, enviado: &Epocas, concluido: &Epocas) {
+            *EPOCAS.lock().unwrap() = (enviado.copia, concluido.copia);
         }
     }
 
@@ -616,6 +621,27 @@ pub(crate) mod provas {
                 assert_eq!(retidas(), antes);
             });
         }
+    }
+
+    #[test]
+    fn o_relogio_da_fila_nao_conclui_sem_cerca_e_se_recupera() {
+        com_espiao(|mut e| {
+            let mut vez = |c: u64, falha: u32| {
+                pedir(&mut e, c..c + 1);
+                // O primeiro sinal de cada envio é o da própria fila.
+                (CERCA.store(0, SeqCst), FALHAM.store(falha, SeqCst));
+                e.quadro().unwrap();
+                let enviado = e.marco.enviado;
+                e.marco.esperar(enviado).unwrap();
+                *EPOCAS.lock().unwrap()
+            };
+            assert_eq!(vez(0, 0).0, 1);
+            assert_eq!(vez(1, 1).0, 2);
+            // O 2 terminou, mas a fila não tem prova: o relógio fica no 1.
+            assert_eq!(vez(2, 1), (3, 1));
+            assert_eq!(vez(3, 0).0, 4);
+            assert!(vez(4, 0).1 >= 4, "não se recuperou");
+        });
     }
 
     #[test]
