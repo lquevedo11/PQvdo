@@ -1,0 +1,28 @@
+#!/bin/bash
+# Faz o que o cargo embute e o repositório não guarda, em gerado/: os shaders e
+# o módulo de prova. Roda antes do cargo, no Linux ou no Git Bash do Windows.
+# Pede no PATH: clang-cl, llvm-lib e lld-link; e no ambiente:
+#   DXC      o dxc da Microsoft
+#   INCLUDE  cabeçalhos do SDK do Windows;  LIB  as bibliotecas de importação
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p gerado/meio
+# O Git Bash trocaria argumentos com cara de caminho; aqui todos são relativos.
+export MSYS2_ARG_CONV_EXCL='*'
+for s in cs_6_0:Preencher:cs_preencher vs_6_0:Vertice:vs_vertice ps_6_0:Pixel:ps_pixel; do
+  IFS=: read -r perfil entrada nome <<<"$s"
+  "$DXC" -nologo -T "$perfil" -E "$entrada" -Vn "$nome" -Fh "gerado/meio/$nome.h" prova/cena.hlsl
+  # O cabeçalho do dxc traz a listagem em comentário; fica só a tabela.
+  sed -n '/^const unsigned char/,$p' "gerado/meio/$nome.h" | tr -d '\r'
+done > gerado/cena.h
+for s in vs_6_0:Vertice:vs ps_6_0:Pixel:ps; do
+  IFS=: read -r perfil entrada nome <<<"$s"
+  "$DXC" -nologo -T "$perfil" -E "$entrada" -Fo "gerado/painel_$nome.dxil" d3d12/src/painel.hlsl
+done
+printf 'LIBRARY fruki.dll\nEXPORTS\n fruki_relato\n fruki_tamanho\n fruki_apresentar\n' > gerado/meio/fruki.def
+llvm-lib -nologo -machine:x64 -def:gerado/meio/fruki.def -out:gerado/meio/fruki.lib
+clang-cl -nologo -c -O2 -GS- -W3 -Igerado -Wno-unused-command-line-argument -Fogerado/meio/prova.obj prova/prova.cpp
+lld-link -nologo -entry:Principal -subsystem:console -nodefaultlib -dynamicbase -Brepro \
+  -out:gerado/prova.bin gerado/meio/prova.obj gerado/meio/fruki.lib d3d12.lib kernel32.lib dxguid.lib
+sha256sum -c --quiet prova/gerado.sha256 ||
+  echo "Hash diferente: outra versão das ferramentas (as de referência estão no CONSTRUIR.md) ou fonte mudada. Quem decide é o 'fruki conferir'."

@@ -1,16 +1,48 @@
-# FRUKI Core — primeira implementação independente
+# FRUKI
 
-29/12/2026. Requisito explícito: **nenhum código herdado** de Polar, VODKA, Tequila, Beddie ou outros ports. Esta árvore é uma implementação original escrita para Fruki; não inclui fonte, patch, fixture, binário ou licença copiados de outro port. Não depende de outras crates. A Polar 0.3.5-fg1 é somente referência qualitativa de aceitação (20 FPS nativos na cidade, 30 fora, FG fluido e decalques corretos), não uma dependência de build.
+Runtime próprio para programas Direct3D 12. **Protótipo: não roda jogo nenhum.**
 
-## Contrato de integração para o runtime D3D12 próprio
-- `fruki_memory::FrukiMemory`: `update_budget(FrukiBudget)` recebe orçamento e uso medidos e watermark das alocações efetivamente visíveis à consulta, monotonamente. `reserve(FrukiRequest, FrukiHostState)` retorna identificador, **não cria recurso**; o executor chama `commit(id)` apenas depois de sucesso real ou `cancel(id)` se falhou. `note_use(id, FrukiFences)` informa a maior fence de cada fila na submissão. `retire`, `collect_releasable`, `confirm_release` separam aposentadoria, confirmação de conclusão em todas as filas e liberação efetiva. Orçamentos e reservas são bytes reais; memória não confirmada permanece contabilizada, sem somar de novo após watermark.
-- `FrukiHostGuard`: update de RAM física e limite de commit a cada >=250 ms, entrada imediata em pressão, recuperação após quatro amostras distintas acima da margem, se ausente fica desconhecida. Prefetch é suspenso, nunca reduz textura automaticamente. Essenciais têm reserva própria e nunca ignoram limite real.
-- `fruki_stream::FrukiStreamScheduler`: três filas FIFO, `enqueue` com chave única e limite de trabalho, `schedule(bytes,max_jobs,host)` devolve trabalhos COMPLETOS sem truncar/mip-drop, `complete(key)` após sucesso de submissão ou `retry(key)` para preservar o trabalho. O executor deve ligar as fences à memória real. Não promete produzir streaming sem o contrato do jogo.
-- `fruki_telemetry::FrukiFrameWindow`: amostras separadas de intervalos nativos e exibidos em microssegundos, FPS, p50/p95/p99 e pausas >100ms. Sem amostra = None. Não inferir quadros gerados nem hardware real a partir do harness. Atualizar janelas a partir de pontos de instrumentação distintos do executor.
-- `fruki_menu::FrukiMenu`: F9 painel rápido, F10 avançado, exclusividade, supressão de repetição, navegação de controle e captura remapeável de um botão ou combinação para abrir o menu. O backend mapeia Xbox/DualSense para ações normalizadas, consome a ativação/soltura e toda navegação enquanto aberto. É estado de menu, não overlay desenhado ainda. UI grafite/turquesa/âmbar, “For Padre Quevedo”, painel translúcido, VSync, Frame Gen, NVIDIA Reflex e opções que o backend realmente suporta; diagnóstico com gráfico de frametime, amostras acessíveis sem copias por quadro.
-- `fruki_content::FrukiContent`: descoberta dinâmica de pacotes instalados e autorizados, pedido Ultimate habilitado se autorizado, preferências por ID, sem alterar entitlement/DRM. O pedido não é confirmação de conteúdo ativo; só o executor legítimo informa isso.
+| Pasta | O que é | Quem mantém |
+|---|---|---|
+| `nucleo/` | `fruki-core`: memória, fila de streaming, telemetria, menu, ajustes, pacotes (subtree da branch `fruki-core-original`) | Foguetero |
+| `contrato/` | o que o runtime promete a quem decide a memória, e a ponte com a `fruki-core` | os dois |
+| `carregador/` | leitor e mapeador de módulos PE x64 | runtime |
+| `d3d12/` | objetos COM com a disposição pública do `d3d12.h`, e o apresentador com o painel | runtime |
+| `app/` | `fruki.exe`: conferência, janela e menu | runtime |
+| `prova/` | a cena de teste, em C++ e HLSL nossos | runtime |
 
-- `fruki_settings::FrukiSettings`: typed metadata/intent; app must register only implemented and verified capability, its true default and domain, `Immediate` or `Restart`, and report actual values after application. DrawDistance, VehicleDensity, PedestrianDensity, VSync, FrameGen and Reflex are distinct IDs, not proof of a working backend. Seletor de API previsto por contrato: D3D12 primeiro, Vulkan permanece experimental até existir backend independente testado. A gaveta contextual direita informa descrição de cada ajuste, padrão, valor anterior, efetivo/solicitado e estado imediato ou pendente. F9/F10 e navegação/back fecham primeiro a gaveta, depois o menu principal.
+## Contrato
 
-## Verificações
-`cargo test --release --locked`: 29 testes passaram, incluindo validade de orçamento, watermark, reserva essencial, fences múltiplas e confirmação de release, pressão/recuperação, fila sem duplicação e reenvio, prioridades e telemetria independente. `cargo check --release --locked --target x86_64-pc-windows-gnu`: passou. Não houve teste em jogo ou na GPU neste componente. O backend precisa confirmar contadores e sincronização nos pontos reais. Nenhuma versão Polar foi alterada. Não é pacote jogável.
+`fruki_contrato::Politica`, uma por dispositivo, dada em `fruki_d3d12::usar_politica`:
+
+- `colocar(&Pedido, medir) -> Onde`: só para buffer ou textura que a placa apenas lê. `medir()` pergunta ao sistema na hora e deve ser chamada com a trava de quem decide na mão, depois de ler o `committed_sequence`.
+- depois vem sempre `criado(&Pedido, Onde)` ou `desfeito(id)`. Alvos, escrita e blocos vão direto ao `criado`.
+- `liberado(id)`: depois que a memória voltou ao sistema.
+- `enviado(&Epocas, &Epocas)`: até onde foi enviado e concluído, por tipo de fila. Várias filas do mesmo tipo dividem um relógio que nunca adianta.
+- Um pânico tira a política de cena, e tudo volta a nascer na placa.
+
+`Admissao` liga isto ao `FrukiMemory`: o que não cabe no orçamento nasce na memória do PC, com a mesma imagem. O runtime **não** sabe que recurso cada lista usa (tabelas de descritores não dizem), então `note_use` só serve a recursos da própria Fruki; nos do programa vale a regra do D3D12, de soltar só o que a placa já largou.
+
+`FrukiStreamScheduler` e `FrukiContent` ainda não têm quem os chame: faltam, no runtime, um pedido de streaming e um manifesto de verdade.
+
+## O que o runtime recusa
+
+Interfaces além de `ID3D12Device` e `ID3D12GraphicsCommandList` (`E_NOINTERFACE`), objetos divididos entre processos (`E_NOTIMPL`); no carregador, TLS, importação adiada e .NET. O que falta de importação vem numa lista só.
+
+## Ajustes do menu
+
+| Ajuste | Estado |
+|---|---|
+| VSync | aplicado e confirmado pelo intervalo que o `Present` recebeu |
+| API gráfica | só DirectX 12, que é a que existe |
+| Frame Gen, Reflex | sem backend: fora do menu |
+| Distância, veículos, pedestres | dependem de um jogo carregado: fora do menu |
+| Controle | o modelo existe na `fruki-core`; falta ler o aparelho |
+
+## Verificar
+
+    fruki.exe conferir            a cena pelo D3D12 do sistema e pela Fruki, byte a byte
+    fruki.exe ensaio <pasta>      usa o menu com teclas e confere a tela
+    fruki.exe janela              a cena com o menu: F9 e F10
+
+Como construir, com que versões, e o que tem de dar certo: [CONSTRUIR.md](CONSTRUIR.md).

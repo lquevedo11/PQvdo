@@ -1,0 +1,11 @@
+[package]
+name = "fruki-d3d12"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+fruki-contrato.workspace = true
+fruki-core.workspace = true
+windows-core.workspace = true
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_SystemInformation"] }

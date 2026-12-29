@@ -1,0 +1,20 @@
+//! O runtime D3D12 da Fruki: objetos COM próprios, com a disposição pública do
+//! `d3d12.h`, por cima do D3D12 do sistema.
+//!
+//! O programa só recebe objetos nossos; nenhum objeto do sistema escapa. O que
+//! ainda não existe é recusado com `E_NOINTERFACE` ou `E_NOTIMPL`, nunca
+//! fingido. Escrito a partir da documentação pública do Direct3D 12.
+#![cfg(windows)]
+#![allow(non_snake_case)]
+
+#[macro_use]
+mod comum;
+mod apresenta;
+mod dispositivo;
+mod fila;
+mod lista;
+mod recurso;
+
+pub use apresenta::{Apresentador, Feito, Painel};
+pub use comum::vivos;
+pub use dispositivo::{envolver, nomes, ordinal, usar_politica};

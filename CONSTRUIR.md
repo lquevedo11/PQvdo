@@ -1,0 +1,40 @@
+# Construir e verificar
+
+Nada compilado fica no repositório. São dois passos: gerar o que o cargo embute, depois compilar.
+
+## Ferramentas de referência
+
+| | versão |
+|---|---|
+| Rust | 1.97.0, alvo `x86_64-pc-windows-msvc` |
+| clang-cl, llvm-lib, lld-link | 18.1.3 |
+| DXC | 1.8.2502.11 |
+| Bibliotecas e cabeçalhos | SDK do Windows 10/11 e CRT do MSVC, em `INCLUDE` e `LIB` |
+
+No Windows: um "x64 Native Tools Command Prompt", com o LLVM no `PATH`, chamando `bash` do Git. **Só foi rodado no Linux até agora**; o caminho do Windows usa os mesmos argumentos, mas ninguém o rodou.
+
+## Passos
+
+    export DXC=dxc
+    bash prova/fazer.sh
+    export RUSTFLAGS="-C target-feature=+crt-static"
+    cargo build --release --locked -p fruki --target x86_64-pc-windows-msvc
+
+`fazer.sh` escreve `gerado/` (fora do git) e compara com `prova/gerado.sha256`. Com as versões da tabela os quatro arquivos saem idênticos, byte a byte. Com outras o hash muda sem que nada esteja errado, e quem decide é o `conferir`.
+
+## Aceitação
+
+| Comando | Tem de dar |
+|---|---|
+| `cargo test --release --locked -p fruki-core -p fruki-contrato -p fruki-carregador` | tudo passa, em qualquer sistema |
+| `fruki.exe conferir saida` | última linha `CERTO`, código 0 |
+| `fruki.exe ensaio telas` | última linha `CERTO`, código 0 (abre uma janela por alguns segundos) |
+
+## Origem desta branch
+
+Nasce do commit `4a8e882` da `fruki-core-original`, com o núcleo inteiro em `nucleo/`. Para conferir que ninguém mexeu nele, estes dois têm de ser iguais:
+
+    git rev-parse HEAD:nucleo
+    git rev-parse 4a8e882^{tree}
+
+Para trazer uma versão nova do núcleo: `git merge -X subtree=nucleo <commit>`.
