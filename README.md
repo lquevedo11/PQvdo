@@ -73,15 +73,23 @@ Quem chama hoje é só o `conferir`. Um programa carregado faz as próprias cóp
 
 ### Teto inventado
 
-`fruki.exe teto <pasta>` mede o que o `medir` não alcança: a admissão sob pressão, sem encher memória nenhuma. O teto de 5 MB só existe na conta que a política ouve. Uma cena nossa pede, a cada 5 ms e em rajadas, recursos essenciais, visíveis e adiantados, e cada um fica 12 quadros. São três lados, com os mesmos pedidos nos mesmos instantes:
+`fruki.exe teto <pasta>` mede o que o `medir` não alcança: a admissão sob pressão, sem encher memória nenhuma. O teto de 5 MB só existe na conta que a política ouve. Uma cena nossa pede, a cada 5 ms e em rajadas, recursos essenciais, visíveis e adiantados, e cada um fica 12 quadros. São quatro lados, com as mesmas ofertas nos mesmos instantes:
 
 - **sem teto**, a referência;
 - **teto cego**, em que o que não cabe espera, seja o que for. É a base da comparação;
-- **admissão**, a `Admissao` de verdade ouvindo o mesmo teto, com 512 KB guardados para o essencial.
+- **admissão**, a `Admissao` de verdade ouvindo o mesmo teto, com 512 KB guardados para o essencial;
+- **segura**, a mesma admissão e a mesma reserva, com o adiantado parado enquanto um visível espera lugar. Só existe neste teste: a política da Fruki não mudou.
 
-Sai o tempo do pedido à entrega por classe (p50, p95 e p99) com o ruído ao lado, e adiamentos, recusas, bytes, cópias, pico e quanto passou do teto. `entregas.csv` traz cada entrega de cada corrida.
+O que vale é a **oferta entregue no prazo**. As ofertas são as linhas do calendário, e não o que chegou; o prazo corre do instante marcado nele, e não de quando se pediu. Num corte fixo, com fila ainda, cada uma está em um só estado: no prazo, tarde, pendente vencida, pendente a vencer ou recusada. Esvaziar e ler de volta vêm depois e não mudam a conta. Perder ou atrasar uma oferta só pode piorar.
 
-- **Só compara trabalho igual.** Cada recurso é lido de volta e conferido, e chaves, quadro do pedido, bytes, cópias e imagem final têm de ser os mesmos nas 12 corridas. Se os quadros atrasarem, o teto não apertar ou o PC ficar sem folga, dá `NÃO MEDIDO`, código 3.
+- Os prazos são 17,5 ms para o essencial, 52,5 para o visível e 102,5 para o adiantado. **São escolha nossa**, e a resposta depende deles: por isso saem também outros três de cada um. Caem no meio de um passo de 5 ms, porque as entregas só se veem no começo de cada um.
+- Um prazo maior deixa mais ofertas `a vencer` no corte. É igual para todos os lados, mas as porcentagens de prazos diferentes não se comparam entre si.
+- O p95 e o p99 são **secundários**: só veem o que chegou até o corte, e melhoram se o que demora se perder.
+- `ofertas.csv` tem uma linha por oferta e corrida: chave, classe, bytes, oferta, limite, corte, vezes que pediu, vezes que achou a fila cheia, adiamentos, quando foi admitida, entregue ou recusada de vez, e como estava no corte e no fim.
+- **Ruído zero não é certeza.** É o mesmo calendário repetido, e por software quase nada varia. Outro calendário, outro teto ou outros tamanhos podem dar outra resposta.
+
+
+- **Só compara trabalho igual.** Cada recurso é lido de volta e conferido, e bytes, cópias e imagem final têm de ser os mesmos nas 16 corridas. Se uma oferta nunca chegar, os quadros atrasarem, o teto não apertar ou o PC ficar sem folga, dá `NÃO MEDIDO`, código 3.
 - **O essencial nunca espera**, em lado nenhum: os `Envios` não deixam. Este teste não pode mostrar essencial mais rápido, só se ele cabe no teto.
 - **Passar do teto aqui não custa nada.** Numa placa cheia custaria, e este teste não diz quanto. Um lado que espera menos porque passou do teto não ganhou.
 - **Ninguém transborda para o PC**, em placa nenhuma, para o trabalho ser o mesmo. Disso trata o `transbordo`.
@@ -163,7 +171,7 @@ O que impede carregar um jogo: [INTERFACES.md](INTERFACES.md). Roteiro da primei
     fruki.exe transbordo          reserva, cria, lê e libera uma textura na memória do PC
     fruki.exe interfaces [pasta]  o ID3D12Device1 no sistema e na Fruki, com os mesmos códigos e bytes
     fruki.exe medir <pasta>       a mesma carga com e sem o controlador de memória, com os tempos e o ruído
-    fruki.exe teto <pasta>        streaming com um teto de memória inventado, por classe
+    fruki.exe teto <pasta>        ofertas entregues no prazo sob um teto de memória inventado
     fruki.exe janela              a cena com o menu: F9 e F10
 
 Como construir, com que versões, e o que tem de dar certo: [CONSTRUIR.md](CONSTRUIR.md).

@@ -1,9 +1,14 @@
 //! Streaming de uma cena nossa com um teto de memória pequeno e inventado.
 //!
 //! O teto só existe na conta que a política ouve: nem a placa nem o Windows
-//! ficam cheios. Três lados recebem os mesmos pedidos nos mesmos instantes: sem
-//! teto, com um teto cego às classes, e com a [`Admissao`] de verdade ouvindo o
-//! mesmo teto. Tudo o que chega é lido de volta e conferido.
+//! ficam cheios. Quatro lados recebem as mesmas ofertas nos mesmos instantes: sem
+//! teto, com um teto cego às classes, com a [`Admissao`] de verdade ouvindo o
+//! mesmo teto, e com ela segurando o adiantado enquanto um visível espera, que é
+//! só experiência daqui. Tudo o que chega é lido de volta e conferido.
+//!
+//! O que vale é a oferta entregue no prazo. As ofertas saem do calendário e não
+//! do que chegou, e contam até um corte fixo: perder ou atrasar uma só piora a
+//! conta. Os percentis só veem o que chegou, e por isso são secundários.
 //!
 //! O que isto não alcança: o essencial nunca espera, porque os [`Envios`] não o
 //! deixam adiar. Sem reserva ele passa do teto, e aqui passar não custa nada;
@@ -51,6 +56,16 @@ const FILA: usize = 64;
 /// O uso da placa não pode crescer mais que isto. No Windows a conta é do
 /// processo; por software, é a RAM de todos.
 const REAL: u64 = 256 << 20;
+/// O corte: a rajada do último ciclo acabou de passar, e ainda há fila. O que
+/// vem depois é para esvaziar e conferir, e não pontua.
+const CORTE: u64 = CICLO * (CICLOS - 1) + RAJADA + 8;
+/// Prazos de cada classe em passos, na ordem de `CLASSES`; o do meio de cada
+/// linha, em `PRAZO`, é o que pontua. São escolha nossa, não de jogo nenhum:
+/// por isso os outros saem ao lado.
+const PRAZOS: [[u64; 4]; 3] = [[1, 2, 3, 5], [5, 10, 15, 20], [10, 20, 30, 40]];
+const PRAZO: [usize; 3] = [2, 1, 1];
+/// Menos que isto, em pontos de cem, não se afirma.
+const PISO_PONTOS: f64 = 1.0;
 /// Mais quadros atrasados que isto, em cem, e a pressão não foi a mesma.
 const ATRASO: u64 = 5;
 
@@ -60,15 +75,18 @@ enum Lado {
     /// O que não cabe espera, seja o que for. É a base da comparação.
     Cego,
     Admissao,
+    /// A `Admissao` com a mesma reserva, e o adiantado parado enquanto um
+    /// visível espera lugar.
+    Segura,
 }
-use Lado::{Cego, Livre};
+use Lado::{Cego, Livre, Segura};
 
 /// Cada lado pega cada lugar da ordem o mesmo tanto.
-const ORDEM: [Lado; 12] = {
+const ORDEM: [Lado; 16] = {
     use Lado::Admissao as Adm;
-    [Livre, Cego, Adm, Adm, Cego, Livre, Livre, Cego, Adm, Adm, Cego, Livre]
+    [Livre, Cego, Adm, Segura, Segura, Adm, Cego, Livre, Livre, Cego, Adm, Segura, Segura, Adm, Cego, Livre]
 };
-const LADOS: [(Lado, &str); 3] = [(Livre, "sem teto"), (Cego, "teto cego"), (Lado::Admissao, "admissão")];
+const LADOS: [(Lado, &str); 4] = [(Livre, "sem teto"), (Cego, "teto cego"), (Lado::Admissao, "admissão"), (Segura, "segura")];
 const CLASSES: [(FrukiClass, &str); 3] = [(Essential, "essencial"), (Visible, "visível"), (Prefetch, "adiantado")];
 
 fn lugar(c: FrukiClass) -> usize {
@@ -92,6 +110,8 @@ struct Visto {
     no_pc: u64,
     /// Vezes em que o PC não estava folgado, e o adiantado parou por isso.
     pc_apertado: u64,
+    /// As respostas do quadro, na ordem: a classe e se entrou.
+    respostas: Vec<(usize, bool)>,
 }
 
 struct Teto {
@@ -126,10 +146,12 @@ impl Politica for Teto {
         let onde = match self.lado {
             Livre => Some(Onde::Placa),
             Cego => (!p.adiavel || self.visto().bytes + p.bytes <= TETO).then_some(Onde::Placa),
-            Lado::Admissao => self.livro.colocar(p, &|| self.conta(medir)),
+            Segura if p.classe == Prefetch && self.visto().visivel_espera => None,
+            Lado::Admissao | Segura => self.livro.colocar(p, &|| self.conta(medir)),
         };
         let v = &mut *self.visto();
         v.negados[lugar(p.classe)] += u64::from(onde.is_none());
+        v.respostas.push((lugar(p.classe), onde.is_some()));
         match p.classe {
             Visible => v.visivel_espera = onde.is_none(),
             Prefetch if onde.is_some() => v.na_frente += u64::from(v.visivel_espera),
@@ -156,11 +178,11 @@ impl Politica for Teto {
             let ate = match self.lado {
                 Livre => u64::MAX,
                 Cego => TETO,
-                Lado::Admissao => TETO - RESERVA,
+                Lado::Admissao | Segura => TETO - RESERVA,
             };
             v.furos += u64::from(p.adiavel && v.bytes > ate);
         }
-        if self.lado == Lado::Admissao {
+        if matches!(self.lado, Lado::Admissao | Segura) {
             self.livro.criado(p, onde);
         }
     }
@@ -210,27 +232,92 @@ fn bytes_de(base: &[Vec<u8>], chave: u64, classe: FrukiClass) -> Vec<u8> {
     b
 }
 
-struct Chegada {
+/// Uma linha do calendário e o que foi dela. Os instantes são em microssegundos
+/// desde o começo da corrida.
+#[derive(Clone)]
+struct Oferta {
     chave: u64,
     classe: FrukiClass,
-    pedido: u64,
-    entregue: u64,
-    us: f64,
+    quadro: u64,
+    /// Vezes que se pediu lugar na fila; todas menos a última deram com ela cheia.
+    pedidos: u32,
+    /// Vezes que, já na fila, ouviu "agora não".
+    adiamentos: u32,
+    admitida: Option<u64>,
+    /// O quadro e o instante em que o programa recebeu o recurso pronto.
+    entrega: Option<(u64, f64)>,
+    /// O instante de um erro que não se tenta de novo.
+    recusa: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Estado {
+    NoPrazo,
+    Tarde,
+    /// Sem entrega no corte, com o prazo já passado.
+    Vencida,
+    /// Sem entrega no corte, e ainda dentro do prazo.
+    AVencer,
+    Recusada,
+}
+const ESTADOS: [(Estado, &str); 5] =
+    [(Estado::NoPrazo, "no_prazo"), (Estado::Tarde, "tarde"), (Estado::Vencida, "pendente_vencida"), (Estado::AVencer, "pendente_a_vencer"), (Estado::Recusada, "recusada")];
+
+/// O meio do passo `t`: as entregas só se veem no começo de cada um, e o tremor
+/// do relógio não pode decidir de que lado caem.
+fn meio(t: u64) -> f64 {
+    (t as f64 + 0.5) * us(TIQUE)
+}
+
+impl Oferta {
+    /// Do calendário, e não de quando se pediu: pedir atrasado não ganha prazo.
+    fn feita(&self) -> f64 {
+        self.quadro as f64 * us(TIQUE)
+    }
+    fn bytes(&self) -> usize {
+        if self.classe == Visible { BYTES } else { PEQUENO }
+    }
+    fn pontua(&self) -> bool {
+        (CICLO..CORTE).contains(&self.quadro)
+    }
+    fn prazo(&self) -> u64 {
+        PRAZOS[lugar(self.classe)][PRAZO[lugar(self.classe)]]
+    }
+    /// Como estava no corte. O que vem depois dele não muda a resposta.
+    fn estado(&self, prazo: u64) -> Estado {
+        let (corte, limite) = (meio(CORTE), self.feita() + meio(prazo));
+        match (self.entrega, self.recusa) {
+            (Some((_, em)), _) if em <= corte => if em <= limite { Estado::NoPrazo } else { Estado::Tarde },
+            (_, Some(em)) if em <= corte => Estado::Recusada,
+            _ if limite <= corte => Estado::Vencida,
+            _ => Estado::AVencer,
+        }
+    }
 }
 
 struct Corrida {
     lado: Lado,
-    chegadas: Vec<Chegada>,
+    ofertas: Vec<Oferta>,
     visto: Visto,
     /// Bytes que saíram pela fila de cópia, e que a cena leu de volta.
     enviados: u64,
     lidos: u64,
-    recusas: u64,
-    /// Quadros depois do último pedido até a cena ficar vazia.
+    /// Quadros depois da última oferta até a cena ficar vazia.
     a_mais: u64,
     atrasados: u64,
     real: u64,
     imagem: Vec<u8>,
+}
+
+impl Corrida {
+    fn da_classe(&self, classe: FrukiClass) -> impl Iterator<Item = &Oferta> {
+        self.ofertas.iter().filter(move |o| o.classe == classe && o.pontua())
+    }
+    /// De cada cem ofertas da classe, quantas chegaram neste prazo.
+    fn no_prazo(&self, classe: FrukiClass, prazo: u64) -> f64 {
+        let certas = self.da_classe(classe).filter(|o| o.estado(prazo) == Estado::NoPrazo).count();
+        certas as f64 * 100.0 / self.da_classe(classe).count() as f64
+    }
 }
 
 /// Onde a placa escreve o que chegou, para o programa conferir.
@@ -270,6 +357,14 @@ impl Volta {
     }
 }
 
+fn do_calendario(roteiro: &[Vec<(u64, FrukiClass)>]) -> Vec<Oferta> {
+    let linha = |(q, v): (usize, &Vec<(u64, FrukiClass)>)| {
+        let feita = move |&(chave, classe): &_| Oferta { chave, classe, quadro: q as u64, pedidos: 0, adiamentos: 0, admitida: None, entrega: None, recusa: None };
+        v.iter().map(feita).collect::<Vec<_>>()
+    };
+    roteiro.iter().enumerate().flat_map(linha).collect()
+}
+
 fn correr(lado: Lado, roteiro: &[Vec<(u64, FrukiClass)>], base: &[Vec<u8>], esperado: &BTreeMap<u64, u64>) -> R<Corrida> {
     let teto = Arc::new(Teto::novo(lado));
     let d = envolver(placa::dispositivo()?, Box::new(teto.clone()))?;
@@ -278,22 +373,26 @@ fn correr(lado: Lado, roteiro: &[Vec<(u64, FrukiClass)>], base: &[Vec<u8>], espe
     let mut cena = Cena::nova(&d)?;
     let mut volta = Volta::nova(&d)?;
     let mut envios = Envios::novo(&d, ANEL, ANEL / 4, FILA)?;
-    let mut c = Corrida { lado, chegadas: Vec::new(), visto: Visto::default(), enviados: 0, lidos: 0, recusas: 0, a_mais: 0, atrasados: 0, real: 0, imagem: Vec::new() };
-    let mut fora: VecDeque<(u64, FrukiClass, Vec<u8>)> = VecDeque::new();
-    let mut pedido_em: HashMap<u64, (FrukiClass, u64, Instant)> = HashMap::new();
+    let mut c = Corrida { lado, ofertas: do_calendario(roteiro), visto: Visto::default(), enviados: 0, lidos: 0, a_mais: 0, atrasados: 0, real: 0, imagem: Vec::new() };
+    // Os números são lugares em `ofertas`.
+    let de_chave: HashMap<u64, usize> = c.ofertas.iter().enumerate().map(|(i, o)| (o.chave, i)).collect();
+    let mut proxima = 0;
+    let mut abertas = c.ofertas.len();
+    let mut fora: VecDeque<(usize, Vec<u8>)> = VecDeque::new();
+    let mut na_fila: [VecDeque<usize>; 3] = Default::default();
     let mut na_cena: VecDeque<(u64, ID3D12Resource)> = VecDeque::new();
     let comeco = Instant::now();
     let mut n = 0;
-    while n < QUADROS || !pedido_em.is_empty() || !na_cena.is_empty() {
+    while n < QUADROS || abertas > 0 || !na_cena.is_empty() {
         let hora = comeco + TIQUE * n as u32;
         let agora = Instant::now();
         match hora.checked_duration_since(agora) {
             Some(falta) => std::thread::sleep(falta),
             None => c.atrasados += u64::from(n < QUADROS && agora - hora > TIQUE),
         }
-        if n > QUADROS + 2000 {
-            let v = teto.visto();
-            return Err(Falha::NaoMede(format!("{lado:?}: {} pedidos não chegaram em 10 s depois do último; negados {:?}", pedido_em.len(), v.negados)));
+        if n > QUADROS + 1000 {
+            // O que não chegou fica no papel como não chegou, e reprova no fim.
+            break;
         }
         let i = cena.vez();
         cena.esperar()?;
@@ -302,36 +401,59 @@ fn correr(lado: Lado, roteiro: &[Vec<(u64, FrukiClass)>], base: &[Vec<u8>], espe
             na_cena.pop_front();
         }
 
-        for &(chave, classe) in roteiro.get(n as usize).into_iter().flatten() {
-            let b = bytes_de(base, chave, classe);
-            pedido_em.insert(chave, (classe, n, Instant::now()));
-            fora.push_back((chave, classe, b));
+        while let Some(o) = c.ofertas.get(proxima).filter(|o| o.quadro == n) {
+            fora.push_back((proxima, bytes_de(base, o.chave, o.classe)));
+            proxima += 1;
         }
         for _ in 0..fora.len() {
-            let Some((chave, classe, b)) = fora.pop_front() else { break };
-            let feitio = match classe {
+            let Some((qual, b)) = fora.pop_front() else { break };
+            let o = &mut c.ofertas[qual];
+            let feitio = match o.classe {
                 Visible => desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, TELHA.into(), TELHA, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM),
                 _ => desc(D3D12_RESOURCE_DIMENSION_BUFFER, b.len() as u64, 1, 1, 1, DXGI_FORMAT_UNKNOWN),
             };
-            match envios.pedir(chave, classe, feitio, b) {
-                Ok(()) => {}
-                Err((ErroEnvio::Fila(FrukiQueueError::Full), b)) => {
-                    c.recusas += 1;
-                    fora.push_back((chave, classe, b));
+            o.pedidos += 1;
+            match envios.pedir(o.chave, o.classe, feitio, b) {
+                Ok(()) => na_fila[lugar(o.classe)].push_back(qual),
+                Err((ErroEnvio::Fila(FrukiQueueError::Full), b)) => fora.push_back((qual, b)),
+                Err(_) => {
+                    o.recusa = Some(us(comeco.elapsed()));
+                    abertas -= 1;
                 }
-                Err((x, _)) => return Err(Falha::Erro(format!("pedido {chave}: {x:?}"))),
             }
         }
 
         let passo = envios.quadro()?;
         c.enviados += passo.enviados;
+        // A política não sabe a chave, mas cada classe pergunta na ordem da fila.
+        let respostas = std::mem::take(&mut teto.visto().respostas);
+        let mut onde = [0; 3];
+        for &(classe, entrou) in &respostas {
+            let qual = *na_fila[classe].get(onde[classe]).ok_or_else(|| "a política respondeu por quem não estava na fila".to_owned())?;
+            if entrou {
+                na_fila[classe].remove(onde[classe]);
+                c.ofertas[qual].admitida = Some(n);
+            } else {
+                c.ofertas[qual].adiamentos += 1;
+                onde[classe] += 1;
+            }
+        }
+        if passo.adiados != respostas.iter().filter(|(_, entrou)| !entrou).count() {
+            return Err(Falha::NaoMede(format!("{lado:?}: um pedido admitido voltou para a fila, por falta de buffer ou de memória")));
+        }
         let mut em = i * ANEL as usize;
         let mut copias = Vec::new();
         for x in passo.entregas {
-            let r = x.recurso?;
-            let (classe, pedido, t) = pedido_em.remove(&x.chave).ok_or_else(|| "chegou o que ninguém pediu".to_owned())?;
-            c.chegadas.push(Chegada { chave: x.chave, classe, pedido, entregue: n, us: us(t.elapsed()) });
-            let tam = if classe == Visible { BYTES } else { PEQUENO };
+            let o = &mut c.ofertas[de_chave[&x.chave]];
+            certo(o.admitida.is_some() && o.entrega.is_none(), "chegou o que ninguém admitiu, ou duas vezes")?;
+            abertas -= 1;
+            let agora = us(comeco.elapsed());
+            let Ok(r) = x.recurso else {
+                o.recusa = Some(agora);
+                continue;
+            };
+            o.entrega = Some((n, agora));
+            let (classe, tam) = (o.classe, o.bytes());
             certo(em + tam <= (i + 1) * ANEL as usize, "chegou mais do que cabia a caminho")?;
             volta.por_ler[i].push((x.chave, em, tam));
             copias.push((r.clone(), em as u64, tam as u64, classe == Visible));
@@ -369,8 +491,8 @@ fn correr(lado: Lado, roteiro: &[Vec<(u64, FrukiClass)>], base: &[Vec<u8>], espe
     let fim = cena.marco.enviado;
     cena.marco.esperar(fim)?;
     c.imagem = ler(&d, &cena.alvo)?;
-    let erradas = esperado.iter().filter(|(k, s)| volta.somas.get(k) != Some(s)).count();
-    certo(erradas == 0 && volta.somas.len() == esperado.len(), &format!("{lado:?}: {erradas} recursos com outros bytes ou que não chegaram"))?;
+    let erradas = volta.somas.iter().filter(|(k, s)| esperado.get(k) != Some(s)).count();
+    certo(erradas == 0, &format!("{lado:?}: {erradas} recursos chegaram com outros bytes"))?;
     drop((envios, volta, cena, na_cena, d));
     c.visto = std::mem::take(&mut *teto.visto());
     certo(vivos() == 0 && teto.livro.vivos() == 0 && c.visto.bytes == 0, "sobrou recurso vivo")?;
@@ -382,19 +504,18 @@ fn correr(lado: Lado, roteiro: &[Vec<(u64, FrukiClass)>], base: &[Vec<u8>], espe
     Ok(c)
 }
 
-/// Se os três lados fizeram o mesmo trabalho sob a pressão combinada. Só com
+/// Se todos os lados fizeram o mesmo trabalho sob a pressão combinada. Só com
 /// isto faz sentido pôr os números lado a lado.
 fn comparavel(corridas: &[Corrida]) -> R<()> {
     let p = &corridas[0];
-    let chaves = |c: &Corrida| {
-        let mut v: Vec<_> = c.chegadas.iter().map(|x| (x.chave, x.pedido)).collect();
-        v.sort_unstable();
-        v
-    };
     for c in corridas {
         let nao = |o: String| Err(Falha::NaoMede(format!("{:?}: {o}", c.lado)));
-        if chaves(c) != chaves(p) || (c.enviados, c.lidos) != (p.enviados, p.lidos) {
-            return nao("não pediu ou não copiou o mesmo que a primeira corrida".to_owned());
+        let faltam = c.ofertas.iter().filter(|o| o.entrega.is_none()).count();
+        if faltam > 0 {
+            return nao(format!("{faltam} ofertas nunca chegaram, nem depois do corte; negadas {:?}", c.visto.negados));
+        }
+        if (c.enviados, c.lidos) != (p.enviados, p.lidos) {
+            return nao("não copiou o mesmo que a primeira corrida".to_owned());
         }
         if c.atrasados * 100 > QUADROS * ATRASO {
             return nao(format!("{} de {QUADROS} quadros atrasaram; a pressão não foi a combinada", c.atrasados));
@@ -407,6 +528,71 @@ fn comparavel(corridas: &[Corrida]) -> R<()> {
         }
     }
     certo(corridas.iter().all(|c| c.imagem == p.imagem), "a imagem final muda de uma corrida para outra")
+}
+
+fn em_csv(corridas: &[Corrida]) -> String {
+    let mut csv = "corrida,lado,classe,chave,bytes,quadro_oferta,oferta_us,pontua,limite_us,corte_us,pedidos,tentativas_fila_cheia,adiamentos,quadro_admitida,quadro_entrega,entrega_us,recusa_us,no_corte,no_fim\n".to_owned();
+    let ou = |x: Option<String>| x.unwrap_or_default();
+    for (i, c) in corridas.iter().enumerate() {
+        for o in &c.ofertas {
+            let estado = o.estado(o.prazo());
+            let no_corte = ESTADOS.iter().find(|(e, _)| *e == estado).map_or("", |x| x.1);
+            let no_fim = if o.entrega.is_some() { "entregue" } else if o.recusa.is_some() { "recusada" } else { "nunca" };
+            let _ = write!(csv, "{i},{:?},{:?},{},{},{},{:.0},", c.lado, o.classe, o.chave, o.bytes(), o.quadro, o.feita());
+            let _ = write!(csv, "{},{:.0},{:.0},{},{},{},", u8::from(o.pontua()), o.feita() + meio(o.prazo()), meio(CORTE), o.pedidos, o.pedidos.saturating_sub(1), o.adiamentos);
+            let _ = write!(csv, "{},{},{},", ou(o.admitida.map(|q| q.to_string())), ou(o.entrega.map(|e| e.0.to_string())), ou(o.entrega.map(|e| format!("{:.1}", e.1))));
+            let _ = writeln!(csv, "{},{no_corte},{no_fim}", ou(o.recusa.map(|r| format!("{r:.1}"))));
+        }
+    }
+    csv
+}
+
+/// A conta das ofertas no corte. Cada uma cai em um só lugar, e todos somam o
+/// que o calendário ofereceu.
+fn pontos(corridas: &[Corrida]) {
+    println!("ofertas dos quadros {CICLO} a {} no corte de {:.1} ms, soma das corridas de cada lado:", CORTE - 1, meio(CORTE) / 1e3);
+    println!("{:9} {:>8} {:10} {:>9} {:>8} {:>6} {:>8} {:>8} {:>8} {:>11}", "classe", "prazo ms", "lado", "ofertas", "no prazo", "tarde", "vencidas", "a vencer", "recusas", "KB no prazo");
+    for (classe, nome) in CLASSES {
+        let prazo = PRAZOS[lugar(classe)][PRAZO[lugar(classe)]];
+        for (l, lado) in LADOS {
+            let todas: Vec<_> = corridas.iter().filter(|c| c.lado == l).flat_map(|c| c.da_classe(classe)).collect();
+            let n = ESTADOS.map(|(e, _)| todas.iter().filter(|o| o.estado(prazo) == e).count());
+            let kb = todas.iter().filter(|o| o.estado(prazo) == Estado::NoPrazo).map(|o| o.bytes()).sum::<usize>() >> 10;
+            println!("{nome:9} {:>8.1} {lado:10} {:>9} {:>8} {:>6} {:>8} {:>8} {:>8} {kb:>11}", meio(prazo) / 1e3, todas.len(), n[0], n[1], n[2], n[3], n[4]);
+        }
+    }
+}
+
+/// Só depois de `comparavel`.
+fn julgar(corridas: &[Corrida]) {
+    let de = |l: Lado, f: &dyn Fn(&Corrida) -> f64| corridas.iter().filter(|c| c.lado == l).map(f).collect::<Vec<_>>();
+    println!("{:24} {:>9} {:>9} {:>9} {:>9} {:>10} {:>7}", "no prazo, em cada 100", LADOS[0].1, LADOS[1].1, LADOS[2].1, LADOS[3].1, "segura-adm", "ruído");
+    for (classe, nome) in CLASSES {
+        for (i, prazo) in PRAZOS[lugar(classe)].into_iter().enumerate() {
+            let v = LADOS.map(|(l, _)| de(l, &|c| c.no_prazo(classe, prazo)));
+            let faixa = |v: &[f64]| pct(v, 100) - pct(v, 0);
+            let (dif, ruido) = (pct(&v[3], 50) - pct(&v[2], 50), faixa(&v[2]).max(faixa(&v[3])));
+            let diz = if dif.abs() > ruido.max(PISO_PONTOS) { "acima do ruído" } else { "não se distingue" };
+            let marca = if i == PRAZO[lugar(classe)] { "*" } else { " " };
+            let m = v.each_ref().map(|v| pct(v, 50));
+            println!("{:24} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {dif:>+10.1} {ruido:>7.1}  {diz}", format!("{marca}{nome} {:.1} ms", meio(prazo) / 1e3), m[0], m[1], m[2], m[3]);
+        }
+    }
+    println!("(* o prazo que pontua; os outros mostram se a resposta depende dele)");
+    println!("{:24} {:>9} {:>9} {:>9} {:>9} {:>10} {:>7}", "SECUNDÁRIO, só entregues", LADOS[0].1, LADOS[1].1, LADOS[2].1, LADOS[3].1, "segura/adm", "ruído");
+    for (classe, nome) in CLASSES {
+        for p in [95, 99] {
+            let ms = |c: &Corrida| {
+                let ate_o_corte = c.da_classe(classe).filter_map(|o| o.entrega.filter(|e| e.1 <= meio(CORTE)).map(|e| (e.1 - o.feita()) / 1e3));
+                pct(&ate_o_corte.collect::<Vec<_>>(), p)
+            };
+            let v = LADOS.map(|(l, _)| de(l, &ms));
+            let (dif, ruido) = comparar(&v[2], &v[3]);
+            let diz = if passa(dif, ruido) { "acima do ruído" } else { "não se distingue" };
+            let m = v.each_ref().map(|v| pct(v, 50));
+            println!("{:24} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {dif:>+9.1}% {ruido:>6.1}%  {diz}", format!(" {nome} p{p} (ms)"), m[0], m[1], m[2], m[3]);
+        }
+    }
 }
 
 fn tudo(pasta: &Path) -> R<()> {
@@ -433,32 +619,26 @@ fn tudo(pasta: &Path) -> R<()> {
         corridas.push(correr(lado, &roteiro, &base, &esperado)?);
     }
 
-    let mut csv = "corrida,lado,classe,chave,quadro_pedido,quadro_entrega,medido,us\n".to_owned();
-    for (i, c) in corridas.iter().enumerate() {
-        for x in &c.chegadas {
-            let _ = writeln!(csv, "{i},{:?},{:?},{},{},{},{},{:.1}", c.lado, x.classe, x.chave, x.pedido, x.entregue, u8::from(x.pedido >= CICLO), x.us);
-        }
-    }
-    std::fs::write(pasta.join("entregas.csv"), csv).map_err(|e| e.to_string())?;
+    std::fs::write(pasta.join("ofertas.csv"), em_csv(&corridas)).map_err(|e| e.to_string())?;
 
-    println!("{:32} {:>10} {:>10} {:>10}", "o pior das corridas de cada lado", LADOS[0].1, LADOS[1].1, LADOS[2].1);
+    println!("{:32} {:>10} {:>10} {:>10} {:>10}", "o pior das corridas de cada lado", LADOS[0].1, LADOS[1].1, LADOS[2].1, LADOS[3].1);
     let linha = |nome: &str, f: &dyn Fn(&Corrida) -> u64| {
         let v = LADOS.map(|(l, _)| corridas.iter().filter(|c| c.lado == l).map(f).max().unwrap_or(0));
-        println!("{nome:32} {:>10} {:>10} {:>10}", v[0], v[1], v[2]);
+        println!("{nome:32} {:>10} {:>10} {:>10} {:>10}", v[0], v[1], v[2], v[3]);
     };
     linha("enviado (KB)", &|c| c.enviados >> 10);
     linha("lido de volta (KB)", &|c| c.lidos >> 10);
-    linha("cópias", &|c| c.chegadas.len() as u64);
     linha("streaming vivo no pico (KB)", &|c| c.visto.pico >> 10);
     linha("passou do teto (KB)", &|c| c.visto.pico.saturating_sub(TETO) >> 10);
     for (classe, nome) in CLASSES {
         linha(&format!("adiamentos, {nome}"), &|c| c.visto.negados[lugar(classe)]);
     }
-    linha("recusas com a fila cheia", &|c| c.recusas);
+    linha("tentativas com a fila cheia", &|c| c.ofertas.iter().map(|o| u64::from(o.pedidos.saturating_sub(1))).sum());
     linha("adiantado na frente de visível", &|c| c.visto.na_frente);
     linha("quadros a mais até esvaziar", &|c| c.a_mais);
     linha("quadros atrasados", &|c| c.atrasados);
     linha("uso real da placa, a mais (MB)", &|c| c.real >> 20);
+    pontos(&corridas);
     println!("retidas: {}", retidas());
     comparavel(&corridas)?;
     let todas = esperado.iter().fold(Vec::new(), |mut v, (k, s)| {
@@ -468,20 +648,9 @@ fn tudo(pasta: &Path) -> R<()> {
     });
     println!("mesmo trabalho nas {} corridas: {} recursos lidos de volta, soma {:016x}; imagem final idêntica", corridas.len(), esperado.len(), soma(&todas));
 
-    println!("{:32} {:>10} {:>10} {:>10} {:>9} {:>8}", "do pedido à entrega (ms)", LADOS[0].1, LADOS[1].1, LADOS[2].1, "adm/cego", "ruído");
-    for (classe, nome) in CLASSES {
-        for p in [50, 95, 99] {
-            let de = |l| {
-                let deste = corridas.iter().filter(|c| c.lado == l);
-                deste.map(|c| pct(&c.chegadas.iter().filter(|x| x.classe == classe && x.pedido >= CICLO).map(|x| x.us / 1e3).collect::<Vec<_>>(), p)).collect::<Vec<_>>()
-            };
-            let [livre, cego, adm] = LADOS.map(|(l, _)| de(l));
-            let (dif, ruido) = comparar(&cego, &adm);
-            let diz = if passa(dif, ruido) { "acima do ruído" } else { "não se distingue" };
-            println!("{:32} {:>10.1} {:>10.1} {:>10.1} {dif:>+8.1}% {ruido:>7.1}%  {diz}", format!("{nome} p{p}"), pct(&livre, 50), pct(&cego, 50), pct(&adm, 50));
-        }
-    }
+    julgar(&corridas);
     println!("o essencial nunca é adiado, em lado nenhum: o que a reserva muda é ele caber no teto");
+    println!("\"segura\" é experiência deste teste; a política da Fruki não mudou. Os prazos são escolha nossa");
     println!("teto inventado, cena sintética: isto não diz como a placa anda com a memória cheia, nem nada de jogo");
     Ok(())
 }
@@ -517,7 +686,7 @@ mod provas {
 
     #[test]
     fn o_mesmo_teto_aperta_os_dois_lados() {
-        for (lado, cabem) in [(Cego, 20), (Lado::Admissao, 18)] {
+        for (lado, cabem) in [(Cego, 20), (Lado::Admissao, 18), (Segura, 18)] {
             for classe in [Visible, Prefetch] {
                 let t = Teto::novo(lado);
                 assert_eq!(encher(&t, classe, 256 << 10, 1), cabem, "{lado:?} {classe:?}");
@@ -559,7 +728,69 @@ mod provas {
         k.sort_unstable();
         k.dedup();
         assert_eq!(k.len(), n);
-        let lugares = |l| (0..12).filter(|i| ORDEM[*i] == l).sum::<usize>();
-        assert_eq!(LADOS.map(|(l, _)| lugares(l)), [22; 3]);
+        let lugares = |l| (0..16).filter(|i| ORDEM[*i] == l).sum::<usize>();
+        assert_eq!(LADOS.map(|(l, _)| lugares(l)), [30; 4]);
+    }
+
+    #[test]
+    fn segurar_so_para_o_adiantado_enquanto_um_visivel_espera() {
+        for (lado, passa) in [(Lado::Admissao, true), (Segura, false)] {
+            let t = Teto::novo(lado);
+            assert_eq!(encher(&t, Visible, 256 << 10, 1), 18);
+            t.liberado(1);
+            // Sobram 256 KB: não cabe o visível de 512, caberia o adiantado de 64.
+            assert!(!pedir(&t, Visible, 512 << 10, 100));
+            assert_eq!(pedir(&t, Prefetch, PEQUENO as u64, 101), passa, "{lado:?}");
+            assert!(pedir(&t, Essential, PEQUENO as u64, 102));
+            [2, 3].into_iter().for_each(|id| t.liberado(id));
+            assert!(pedir(&t, Visible, 512 << 10, 103));
+            assert!(pedir(&t, Prefetch, PEQUENO as u64, 104), "{lado:?}: ninguém mais espera");
+        }
+    }
+
+    fn oferta(classe: FrukiClass, quadro: u64, depois_ms: Option<f64>) -> Oferta {
+        let entrega = depois_ms.map(|ms| (0, quadro as f64 * 5e3 + ms * 1e3));
+        Oferta { chave: 0, classe, quadro, pedidos: 1, adiamentos: 0, admitida: None, entrega, recusa: None }
+    }
+
+    #[test]
+    fn cada_oferta_cai_num_so_estado_e_o_que_vem_depois_do_corte_nao_muda() {
+        let e = |o: &Oferta| o.estado(o.prazo());
+        assert_eq!(e(&oferta(Visible, 100, Some(52.4))), Estado::NoPrazo);
+        assert_eq!(e(&oferta(Visible, 100, Some(52.6))), Estado::Tarde);
+        assert_eq!(e(&oferta(Visible, 100, None)), Estado::Vencida);
+        assert_eq!(e(&oferta(Visible, CORTE - 1, None)), Estado::AVencer);
+        assert_eq!(e(&Oferta { recusa: Some(600e3), ..oferta(Visible, 100, None) }), Estado::Recusada);
+        for (quadro, quer) in [(CORTE - 1, Estado::AVencer), (CORTE - 20, Estado::Vencida)] {
+            for depois in [150.0, 9e3] {
+                let fim = oferta(Visible, quadro, Some(depois));
+                assert_eq!(e(&fim), quer);
+                assert_eq!(e(&Oferta { entrega: None, recusa: fim.entrega.map(|x| x.1), ..fim }), quer);
+            }
+        }
+        assert!(!oferta(Visible, CICLO - 1, None).pontua() && !oferta(Visible, CORTE, None).pontua());
+    }
+
+    /// Perder ou atrasar qualquer oferta nunca sobe a conta, em prazo nenhum; o
+    /// p95 dos entregues, sim, melhora quando se perde o que demora.
+    #[test]
+    fn perder_ou_atrasar_nao_passa_por_melhora() {
+        let c = |ofertas| Corrida { lado: Livre, ofertas, visto: Visto::default(), enviados: 0, lidos: 0, a_mais: 0, atrasados: 0, real: 0, imagem: Vec::new() };
+        let todas: Vec<_> = (0..200).map(|i| oferta(Visible, 60 + i, Some(5.0 + (i * 37 % 120) as f64))).collect();
+        let antes = PRAZOS[1].map(|p| c(todas.clone()).no_prazo(Visible, p));
+        assert!(antes[1] > 30.0 && antes[1] < 60.0);
+        for i in 0..todas.len() {
+            for depois in [None, Some(1.0), Some(40.0), Some(5e3)] {
+                let mut x = todas.clone();
+                x[i].entrega = depois.and_then(|ms| x[i].entrega.map(|(q, em)| (q, em + ms * 1e3)));
+                let x = c(x);
+                assert_eq!(x.da_classe(Visible).count(), 200);
+                PRAZOS[1].iter().zip(antes).for_each(|(p, a)| assert!(x.no_prazo(Visible, *p) <= a));
+            }
+        }
+        let p95 = |v: &[Oferta]| pct(&v.iter().filter_map(|o| o.entrega.map(|e| e.1 - o.feita())).collect::<Vec<_>>(), 95);
+        let sem_as_lentas: Vec<_> = todas.iter().map(|o| Oferta { entrega: o.entrega.filter(|e| e.1 - o.feita() < 60e3), ..o.clone() }).collect();
+        assert!(p95(&sem_as_lentas) < p95(&todas) / 1.5);
+        assert_eq!(c(sem_as_lentas).no_prazo(Visible, 10), antes[1]);
     }
 }

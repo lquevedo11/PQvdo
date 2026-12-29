@@ -66,7 +66,7 @@ fn main() -> std::process::ExitCode {
                  fruki transbordo         prova a reserva de memória do PC com uma textura pequena\n  \
                  fruki interfaces [pasta] exercita o ID3D12Device1 no sistema e na Fruki; com pasta, prova o cache\n  \
                  fruki medir <pasta>      a mesma carga com e sem o controlador de memória, com os tempos e o ruído\n  \
-                 fruki teto <pasta>       streaming com um teto de memória inventado, por classe\n  \
+                 fruki teto <pasta>       ofertas entregues no prazo sob um teto de memória inventado\n  \
                  fruki --version\n\n\
                  --placa <parte do nome>  escolhe a placa; sem isto, a de maior desempenho",
                 env!("CARGO_PKG_VERSION")
