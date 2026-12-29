@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
-use windows::Win32::Foundation::{E_INVALIDARG, HANDLE, HMODULE, HWND, LUID};
+use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, HANDLE, HMODULE, HWND, LUID};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -17,19 +17,34 @@ use crate::comum::{Vivo, criar, entregar, hospedeiro_de};
 use crate::fila::Fila;
 use crate::recurso::embrulhar;
 
-#[implement(IDXGIFactory6)]
+/// O que só se oferece se o sistema também tem.
+const FABRICA_NOVA: [GUID; 1] = [IDXGIFactory7::IID];
+const CADEIA_NOVA: [GUID; 1] = [IDXGISwapChain4::IID];
+
+#[implement(IDXGIFactory7)]
 struct Fabrica {
     hosp: IDXGIFactory6,
+    hosp7: Option<IDXGIFactory7>,
     _vivo: Vivo,
 }
 
-#[implement(IDXGISwapChain3)]
+#[implement(IDXGISwapChain4)]
 struct Cadeia {
     hosp: IDXGISwapChain3,
+    hosp4: Option<IDXGISwapChain4>,
     disp: ID3D12Device,
     fabrica: IDXGIFactory6,
     buffers: Mutex<HashMap<usize, Weak<ID3D12Resource>>>,
     _vivo: Vivo,
+}
+
+impl Cadeia {
+    fn nova(hosp: IDXGISwapChain3, disp: ID3D12Device, fabrica: IDXGIFactory6) -> Result<IDXGISwapChain4> {
+        let hosp4 = hosp.cast().ok();
+        let tem4 = hosp4.is_some();
+        let nova: IDXGISwapChain4 = Self { hosp, hosp4, disp, fabrica, buffers: Mutex::default(), _vivo: Vivo::novo() }.into();
+        Ok(if tem4 { nova } else { sem_interfaces!(nova, IDXGISwapChain4_Vtbl, CADEIA_NOVA) })
+    }
 }
 
 /// Todo objeto do DXGI é um `IDXGIObject` no mesmo ponteiro.
@@ -86,10 +101,9 @@ impl Fabrica_Impl {
         let hosp = unsafe { IDXGISwapChain::from_raw(p) };
         let feita = match fila {
             None => hosp.cast(),
-            Some(f) => hosp.cast().map(|hosp| {
-                let fabrica = IDXGIFactory6::clone(&ComObjectInterface::<IDXGIFactory6>::as_interface_ref(self));
-                let nossa: IDXGISwapChain3 = Cadeia { hosp, disp: f.disp.clone(), fabrica, buffers: Mutex::new(HashMap::new()), _vivo: Vivo::novo() }.into();
-                IDXGISwapChain1::clone(&nossa)
+            Some(f) => hosp.cast().and_then(|hosp| {
+                let fabrica = IDXGIFactory6::clone(&ComObjectInterface::<IDXGIFactory7>::as_interface_ref(self));
+                Cadeia::nova(hosp, f.disp.clone(), fabrica).map(|c| IDXGISwapChain1::clone(&c))
             }),
         };
         match feita {
@@ -214,6 +228,16 @@ impl IDXGIFactory5_Impl for Fabrica_Impl {
 impl IDXGIFactory6_Impl for Fabrica_Impl {
     fn EnumAdapterByGpuPreference(&self, i: u32, p: DXGI_GPU_PREFERENCE, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
         no_hosp!(self.hosp, EnumAdapterByGpuPreference, i, p, riid, s).ok()
+    }
+}
+
+// Sem a interface no sistema ninguém chega aqui: `FABRICA_NOVA`.
+impl IDXGIFactory7_Impl for Fabrica_Impl {
+    fn RegisterAdaptersChangedEvent(&self, e: HANDLE) -> Result<u32> {
+        unsafe { self.hosp7.as_ref().ok_or(E_NOTIMPL)?.RegisterAdaptersChangedEvent(e) }
+    }
+    fn UnregisterAdaptersChangedEvent(&self, c: u32) -> Result<()> {
+        unsafe { self.hosp7.as_ref().ok_or(E_NOTIMPL)?.UnregisterAdaptersChangedEvent(c) }
     }
 }
 
@@ -370,10 +394,20 @@ impl IDXGISwapChain3_Impl for Cadeia_Impl {
     }
 }
 
+// Idem: `CADEIA_NOVA`.
+impl IDXGISwapChain4_Impl for Cadeia_Impl {
+    fn SetHDRMetaData(&self, t: DXGI_HDR_METADATA_TYPE, n: u32, d: *const c_void) -> Result<()> {
+        let hosp4 = self.hosp4.as_ref().ok_or(E_NOTIMPL)?;
+        no_hosp!(*hosp4, SetHDRMetaData, t, n, d).ok()
+    }
+}
+
 fn nova(hosp: Result<IDXGIFactory6>, riid: *const GUID, s: *mut *mut c_void) -> HRESULT {
     let r = hosp.and_then(|hosp| {
-        let f: IDXGIFactory6 = Fabrica { hosp, _vivo: Vivo::novo() }.into();
-        entregar(f, riid, s)
+        let hosp7 = hosp.cast().ok();
+        let tem7 = hosp7.is_some();
+        let f: IDXGIFactory7 = Fabrica { hosp, hosp7, _vivo: Vivo::novo() }.into();
+        entregar(if tem7 { f } else { sem_interfaces!(f, IDXGIFactory7_Vtbl, FABRICA_NOVA) }, riid, s)
     });
     r.map_or_else(|e| e.code(), |()| HRESULT(0))
 }
@@ -401,11 +435,16 @@ pub(crate) extern "system" fn placa_pode_sumir() -> HRESULT {
 /// Roda no Windows, com um D3D12 qualquer.
 #[cfg(test)]
 mod testes {
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst};
+
     use fruki_contrato::NaPlaca;
+    use windows::Win32::Foundation::E_NOINTERFACE;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, D3D12_COMMAND_QUEUE_DESC};
+    use windows::core::IUnknown_Vtbl;
 
     use super::*;
+    use crate::device10::provas::{CERTAS, com_tabela, envelhecer};
 
     /// A `ResizeBuffers1` leva uma lista de filas, e há sistema que a ignora:
     /// só olhando a lista se vê que nenhuma nossa escapou.
@@ -430,5 +469,139 @@ mod testes {
                 assert_eq!(do_hospedeiro(&[un(&a), ruim]).unwrap_err().code(), E_INVALIDARG);
             }
         }
+    }
+
+    type Metadado = (i32, u32, Vec<u8>);
+    static CHEGOU: Mutex<Vec<Metadado>> = Mutex::new(Vec::new());
+    static RESPOSTA: Mutex<HRESULT> = Mutex::new(HRESULT(0));
+    static VELHA: AtomicBool = AtomicBool::new(false);
+    static CONTA: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe extern "system" fn consulta(eu: *mut c_void, riid: *const GUID, s: *mut *mut c_void) -> HRESULT {
+        // SAFETY: argumentos de `QueryInterface`.
+        unsafe {
+            if VELHA.load(SeqCst) && *riid == IDXGISwapChain4::IID {
+                *s = std::ptr::null_mut();
+                return E_NOINTERFACE;
+            }
+            CONTA.fetch_add(1, SeqCst);
+            *s = eu;
+        }
+        HRESULT(0)
+    }
+    unsafe extern "system" fn mais(_: *mut c_void) -> u32 {
+        CONTA.fetch_add(1, SeqCst) as u32 + 1
+    }
+    unsafe extern "system" fn menos(_: *mut c_void) -> u32 {
+        CONTA.fetch_sub(1, SeqCst) as u32 - 1
+    }
+    unsafe extern "system" fn metadado(_: *mut c_void, t: DXGI_HDR_METADATA_TYPE, n: u32, d: *const c_void) -> HRESULT {
+        // SAFETY: `n` bytes do teste, ou nulo.
+        let b = if d.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(d.cast(), n as usize) }.to_vec() };
+        CHEGOU.lock().unwrap().push((t.0, n, b));
+        *RESPOSTA.lock().unwrap()
+    }
+
+    fn fabrica_do_sistema() -> IDXGIFactory6 {
+        // SAFETY: chamada simples.
+        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap()
+    }
+
+    /// O sistema é de mentira: só o que o teste chama existe nele. Os metadados
+    /// não se leem de volta, então só aqui se vê que chegam inteiros.
+    #[test]
+    fn metadados_de_hdr_chegam_inteiros_e_so_se_o_sistema_os_tem() {
+        let _um = crate::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        let antes = crate::vivos();
+        // O resto da tabela é de `Cadeia`, e ninguém o chama neste ponteiro.
+        let mut t = IDXGISwapChain4_Vtbl::new::<Cadeia_Impl, 0>();
+        t.SetHDRMetaData = metadado;
+        // SAFETY: toda tabela começa pela de `IUnknown`.
+        let base = unsafe { &mut *(&raw mut t).cast::<IUnknown_Vtbl>() };
+        (base.QueryInterface, base.AddRef, base.Release) = (consulta, mais, menos);
+        let objeto: *const IDXGISwapChain4_Vtbl = &t;
+        // SAFETY: `objeto` e a tabela vivem até o fim, e as cadeias somem antes.
+        unsafe {
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            let d = d.unwrap();
+            let nova = |velha| {
+                VELHA.store(velha, SeqCst);
+                CONTA.fetch_add(1, SeqCst);
+                Cadeia::nova(IDXGISwapChain3::from_raw((&raw const objeto).cast_mut().cast()), d.clone(), fabrica_do_sistema()).unwrap()
+            };
+            let c = nova(false);
+            assert_eq!(c.cast::<IDXGISwapChain1>().unwrap().cast::<IDXGISwapChain4>().unwrap().as_raw(), c.as_raw());
+            let x = DXGI_HDR_METADATA_HDR10 { RedPrimary: [34000, 16000], MaxMasteringLuminance: 1000, MaxFrameAverageLightLevel: 400, ..Default::default() };
+            let b = std::slice::from_raw_parts((&raw const x).cast::<u8>(), size_of_val(&x));
+            for r in [HRESULT(0), DXGI_ERROR_INVALID_CALL] {
+                *RESPOSTA.lock().unwrap() = r;
+                for (t, m) in [(DXGI_HDR_METADATA_TYPE_HDR10, Some(b)), (DXGI_HDR_METADATA_TYPE_NONE, None)] {
+                    assert_eq!(c.SetHDRMetaData(t, m).map_or_else(|e| e.code(), |()| HRESULT(0)), r);
+                    assert_eq!(CHEGOU.lock().unwrap().pop(), Some((t.0, m.map_or(0, |m| m.len() as u32), m.unwrap_or_default().to_vec())));
+                }
+            }
+            drop(c);
+            assert_eq!(CONTA.load(SeqCst), 0, "a cadeia do sistema ficou presa ou foi solta demais");
+
+            let c = nova(true);
+            let eu: IUnknown = c.cast().unwrap();
+            for o in [&eu, &c.cast::<IDXGISwapChain3>().unwrap().cast().unwrap()] {
+                assert_eq!(o.cast::<IDXGISwapChain4>().unwrap_err().code(), E_NOINTERFACE);
+                assert_eq!(o.cast::<IDXGISwapChain3>().unwrap().as_raw(), c.as_raw());
+            }
+            assert_eq!(c.cast::<IDXGISwapChain4>().unwrap_err().code(), E_NOINTERFACE);
+            drop((c, eu));
+            assert_eq!(CONTA.load(SeqCst), 0);
+        }
+        assert_eq!(crate::vivos(), antes);
+    }
+
+    static AVISOS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    unsafe extern "system" fn registra(_: *mut c_void, e: HANDLE, c: *mut u32) -> HRESULT {
+        AVISOS.lock().unwrap().push(e.0 as usize);
+        // SAFETY: lugar de quem chama.
+        unsafe { *c = 77 };
+        *RESPOSTA.lock().unwrap()
+    }
+    unsafe extern "system" fn esquece(_: *mut c_void, c: u32) -> HRESULT {
+        AVISOS.lock().unwrap().push(c as usize);
+        *RESPOSTA.lock().unwrap()
+    }
+
+    #[test]
+    fn aviso_de_placa_chega_ao_sistema_e_so_se_ele_o_tem() {
+        let _um = crate::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        let antes = crate::vivos();
+        let nossa = |hosp: &IDXGIFactory6| -> Result<IDXGIFactory7> { criar(|g, s| nova(Ok(hosp.clone()), g, s)) };
+        let hosp = fabrica_do_sistema();
+        com_tabela(hosp.as_raw(), envelhecer::<IDXGIFactory7_Vtbl>(hosp.as_raw()), || {
+            assert_eq!(nossa(&hosp).unwrap_err().code(), E_NOINTERFACE);
+            let f: IDXGIFactory6 = criar(|g, s| nova(Ok(hosp.clone()), g, s)).unwrap();
+            for o in [f.cast::<IUnknown>().unwrap(), f.cast::<IDXGIFactory1>().unwrap().cast().unwrap()] {
+                assert_eq!(o.cast::<IDXGIFactory7>().unwrap_err().code(), E_NOINTERFACE);
+                assert_eq!(o.cast::<IDXGIFactory6>().unwrap().as_raw(), f.as_raw());
+            }
+        });
+        CERTAS.lock().unwrap().clear();
+        if hosp.cast::<IDXGIFactory7>().is_err() {
+            println!("este sistema não tem IDXGIFactory7: só a recusa foi provada");
+            return;
+        }
+        let espia = |t: &mut IDXGIFactory7_Vtbl| (t.RegisterAdaptersChangedEvent, t.UnregisterAdaptersChangedEvent) = (registra, esquece);
+        com_tabela(hosp.as_raw(), espia, || {
+            let f = nossa(&hosp).unwrap();
+            // SAFETY: o sistema aqui é o espião, que só anota.
+            unsafe {
+                *RESPOSTA.lock().unwrap() = HRESULT(0);
+                assert_eq!(f.RegisterAdaptersChangedEvent(HANDLE(0x1234 as _)).unwrap(), 77);
+                f.UnregisterAdaptersChangedEvent(77).unwrap();
+                *RESPOSTA.lock().unwrap() = DXGI_ERROR_INVALID_CALL;
+                assert_eq!(f.RegisterAdaptersChangedEvent(HANDLE(5 as _)).unwrap_err().code(), DXGI_ERROR_INVALID_CALL);
+                assert_eq!(f.UnregisterAdaptersChangedEvent(6).unwrap_err().code(), DXGI_ERROR_INVALID_CALL);
+            }
+        });
+        assert_eq!(*AVISOS.lock().unwrap(), [0x1234, 77, 5, 6]);
+        assert_eq!(crate::vivos(), antes);
     }
 }

@@ -28,7 +28,7 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 | Malhas (`DispatchMesh`) e taxa de sombreamento | idem | repassadas ao sistema; **nenhum programa de prova as desenhou** |
 | Shaders DXIL | [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler) | o sistema já aceita; a Fruki só repassa |
 | TLS, importação adiada e `GetProcAddress` do módulo | [PE Format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#delay-load-import-tables-image-only); como o Windows liga o TLS de um módulo que não foi ele que carregou não é documentado. | TLS e importação adiada continuam recusados. O diagnóstico de importação adiada RVA-based agora lista os símbolos presentes no diretório PE de forma estática, sem mapear o módulo nem resolver símbolos. `GetProcAddress` do módulo continua faltando. Pôr DLLs nossas ao lado do programa está fora do projeto |
-| Camada de depuração (`D3D12GetDebugInterface`, `DXGIGetDebugInterface1`), `IDXGIFactory7`, `IDXGISwapChain4` | documentação do Direct3D 12 e do DXGI | recusado com o nome |
+| Camada de depuração (`D3D12GetDebugInterface`, `DXGIGetDebugInterface1`) | documentação do Direct3D 12 e do DXGI | recusado com o nome |
 | Partes do GDK para PC (entrada, armazenamento, usuário) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |
 | Reflex e Frame Generation | os SDKs públicos da NVIDIA, com a licença deles | nada escrito; Frame Gen ainda precisa de profundidade e vetores de movimento, que só o jogo tem |
 

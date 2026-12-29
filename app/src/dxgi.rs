@@ -6,12 +6,12 @@ use std::process::ExitCode;
 
 use fruki_carregador::Nome;
 use fruki_d3d12::{Marco, nomes, vivos};
-use windows::Win32::Foundation::{HWND, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface, w};
 
@@ -80,7 +80,13 @@ impl Cena {
             self.marco.esperar(self.marco.enviado)?;
             let lido = ler(&self.d, &tela)?;
             c.Present(0, DXGI_PRESENT(0)).ok()?;
-            Ok(lido.len() == pontos * 4 && lido.chunks(4).all(|p| p == cor.map(|x| (x * 255.0) as u8)))
+            let ponto = if tela.GetDesc().Format == DXGI_FORMAT_R10G10B10A2_UNORM {
+                let [r, g, b, a] = cor.map(|x| x as u32);
+                (1023 * (r | g << 10 | b << 20) | 3 * a << 30).to_le_bytes()
+            } else {
+                cor.map(|x| (x * 255.0) as u8)
+            };
+            Ok(lido.len() == pontos * 4 && lido.chunks(4).all(|p| p == ponto))
         }
     }
     /// Espera o que o `Present` pôs na fila, para poder soltar as telas.
@@ -92,6 +98,40 @@ impl Cena {
             c.SetEventOnCompletion(1, Default::default())
         }
     }
+}
+
+/// Os metadados de HDR não se leem de volta, e o Windows não promete que cheguem
+/// ao monitor: aqui só se compara o código. Quem chega ao sistema é conferido em
+/// teste.
+fn metadados(c: &IDXGISwapChain3, p: &mut Placar) -> R<()> {
+    let c4 = c.cast::<IDXGISwapChain4>();
+    p.nota("SwapChain4", codigo(&c4));
+    let Ok(c4) = c4 else { return Ok(()) };
+    certo(igual(&c4, c), "a SwapChain4 é outro objeto")?;
+    // BT.2020 com branco D65, em 1/50000; mil nits no monitor de quem fez.
+    let x = DXGI_HDR_METADATA_HDR10 {
+        RedPrimary: [35400, 14600],
+        GreenPrimary: [8500, 39850],
+        BluePrimary: [6550, 2300],
+        WhitePoint: [15635, 16450],
+        MaxMasteringLuminance: 1000,
+        MinMasteringLuminance: 50,
+        MaxContentLightLevel: 1000,
+        MaxFrameAverageLightLevel: 400,
+    };
+    // SAFETY: os bytes de uma estrutura sem buracos, viva durante as chamadas.
+    unsafe {
+        let b = std::slice::from_raw_parts((&raw const x).cast::<u8>(), size_of_val(&x));
+        for (nome, t, m) in [
+            ("metadados HDR10", DXGI_HDR_METADATA_TYPE_HDR10, Some(b)),
+            ("metadados de tamanho errado", DXGI_HDR_METADATA_TYPE_HDR10, Some(&b[..b.len() - 4])),
+            ("metadados de tipo que não existe", DXGI_HDR_METADATA_TYPE(99), Some(b)),
+            ("sem metadados", DXGI_HDR_METADATA_TYPE_NONE, None),
+        ] {
+            p.nota(nome, codigo(&c4.SetHDRMetaData(t, m)));
+        }
+    }
+    Ok(())
 }
 
 /// Quem é cada tela: a mesma pergunta dá sempre o mesmo objeto enquanto alguém o
@@ -155,6 +195,18 @@ fn percorrer(nome: &'static str, funcao: &dyn Fn(&str) -> R<*const c_void>) -> R
         for (n, r) in [("Factory2", codigo(&fab.cast::<IDXGIFactory2>())), ("Factory5", codigo(&fab.cast::<IDXGIFactory5>())), ("Factory6", codigo(&fab.cast::<IDXGIFactory6>()))] {
             p.quer(n, r, OK)?;
         }
+        let f7 = fab.cast::<IDXGIFactory7>();
+        p.nota("Factory7", codigo(&f7));
+        if let Ok(f7) = &f7 {
+            certo(igual(f7, &fab), "a Factory7 é outro objeto")?;
+            let evento = CreateEventW(None, false, false, None).map_err(no("evento"))?;
+            let registro = f7.RegisterAdaptersChangedEvent(evento);
+            p.nota("RegisterAdaptersChangedEvent", codigo(&registro));
+            if let Ok(r) = registro {
+                p.quer("UnregisterAdaptersChangedEvent", codigo(&f7.UnregisterAdaptersChangedEvent(r)), OK)?;
+            }
+            CloseHandle(evento).map_err(no("evento"))?;
+        }
         p.nega("placa que não existe", codigo(&fab.EnumAdapters1(1000)))?;
 
         // A placa que a fábrica do programa deu, e o dispositivo nela.
@@ -193,6 +245,11 @@ fn percorrer(nome: &'static str, funcao: &dyn Fn(&str) -> R<*const c_void>) -> R
         certo(igual(&dono, &cena.d), "GetDevice deu outro dispositivo")?;
         let mae: IDXGIFactory4 = c.GetParent().map_err(no("GetParent"))?;
         certo(!cena.nosso || igual(&mae, &fab), "GetParent deu outra fábrica")?;
+        if f7.is_ok() {
+            let mae7: IDXGIFactory7 = c.GetParent().map_err(no("GetParent como Factory7"))?;
+            certo(igual(&mae7, &mae), "GetParent deu outra Factory7")?;
+        }
+        metadados(&c, &mut p)?;
         certo(c.GetHwnd().map_err(no("GetHwnd"))? == j.0, "GetHwnd deu outra janela")?;
         let lida = c.GetDesc1().map_err(no("GetDesc1"))?;
         certo((lida.Width, lida.Height, lida.BufferCount) == (160, 120, TELAS), "GetDesc1 deu outra descrição")?;
@@ -266,6 +323,29 @@ fn percorrer(nome: &'static str, funcao: &dyn Fn(&str) -> R<*const c_void>) -> R
             certo(cena.quadro(&c, *cor, 80 * 60).map_err(no("quadro da forma antiga"))?, "a tela da forma antiga não tem a cor")?;
         }
         cena.parar().map_err(no("parar"))?;
+        drop(c);
+
+        // Dez bits por cor, e o espaço de cor do HDR10 se a tela o aceita agora.
+        let j3 = Janela::nova()?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 { Width: 64, Height: 48, Format: DXGI_FORMAT_R10G10B10A2_UNORM, BufferCount: 2, Flags: 0, ..desc };
+        let c = fab.CreateSwapChainForHwnd(&cena.fila, j3.0, &desc, None, None);
+        p.quer("cadeia de dez bits", codigo(&c), OK)?;
+        let c: IDXGISwapChain3 = c.and_then(|c| c.cast()).map_err(no("SwapChain3"))?;
+        let hdr10 = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let apoio = c.CheckColorSpaceSupport(hdr10);
+        p.nota("CheckColorSpaceSupport do HDR10", codigo(&apoio));
+        let apoio = apoio.unwrap_or(0);
+        p.nota("o que ela diz do HDR10", HRESULT(apoio as i32));
+        if apoio & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0 {
+            p.quer("SetColorSpace1 do HDR10", codigo(&c.SetColorSpace1(hdr10)), OK)?;
+        } else {
+            println!("{}: esta tela não está em HDR; os metadados vão sem o espaço de cor dele", p.0);
+        }
+        metadados(&c, &mut p)?;
+        for cor in CORES {
+            certo(cena.quadro(&c, cor, 64 * 48).map_err(no("quadro de dez bits"))?, "a tela de dez bits não tem a cor")?;
+        }
+        cena.parar().map_err(no("parar"))?;
     }
     Ok(p)
 }
@@ -283,7 +363,7 @@ fn tudo() -> R<()> {
         certo(x == y, &format!("{nome}: o sistema deu {x:#010x} e a Fruki {y:#010x}"))?;
     }
     certo(a.1.len() == b.1.len(), "passos a mais ou a menos")?;
-    println!("sistema e fruki: {} códigos iguais, {} quadros com a cor certa e {CICLOS} ciclos de ResizeBuffers em cada um, 0 vivos", a.1.len(), 15 + CICLOS);
+    println!("sistema e fruki: {} códigos iguais, {} quadros com a cor certa e {CICLOS} ciclos de ResizeBuffers em cada um, 0 vivos", a.1.len(), 19 + CICLOS);
     Ok(())
 }
 

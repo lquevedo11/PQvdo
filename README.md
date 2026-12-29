@@ -118,7 +118,8 @@ Limites: não há como saber pelo Windows que dois aparelhos são o mesmo, só q
 | `ID3D12PipelineLibrary` | inteira. Os bytes que o programa dá a `CreatePipelineLibrary` têm de durar o que durar a biblioteca, como no sistema: ele não copia, e a Fruki também não. Se o driver não tem, o erro dele (`DXGI_ERROR_UNSUPPORTED`) chega ao programa |
 | `ID3D12Device2` a `ID3D12Device10`, `ID3D12GraphicsCommandList1` a `8` | oferecidas só se o sistema tem `ID3D12Device10` e a lista 8; senão, todas recusadas. O que falta dentro delas está abaixo |
 | `ID3D12Device11` em diante, lista `9` em diante, `ID3D12PipelineLibrary1`, `ID3D12Resource1`, `ID3D12Heap1`, `ID3D12Fence1` | recusadas com `E_NOINTERFACE` |
-| `IDXGIFactory` a `IDXGIFactory6`, `IDXGISwapChain` a `IDXGISwapChain3` | inteiras, repassadas ao sistema com a fila dele; as telas voltam com a nossa casca. As versões seguintes: `E_NOINTERFACE` |
+| `IDXGIFactory` a `IDXGIFactory6`, `IDXGISwapChain` a `IDXGISwapChain3` | inteiras, repassadas ao sistema com a fila dele; as telas voltam com a nossa casca |
+| `IDXGIFactory7`, `IDXGISwapChain4` | oferecidas só se o sistema as tem; senão, `E_NOINTERFACE`. O aviso de placa que entra ou sai e os metadados de HDR vão ao sistema como vieram, e o código dele volta |
 
 - **Dentro do `ID3D12Device10`, não existe:** objeto de estado e traçado de raios, metacomando, sessão protegida, sessão de cache de shader, rastreador de vida, bloco de memória já existente, sampler feedback. Criar responde `E_NOTIMPL` com a saída nula, e `CheckFeatureSupport` diz que não há, mesmo que o driver tenha.
 - **Comando de lista não devolve código.** Gravar um que não existe marca a lista, e o `Close` dela responde `E_NOTIMPL`. `Reset` limpa.
@@ -129,7 +130,9 @@ Limites: não há como saber pelo Windows que dois aparelhos são o mesmo, só q
 
 ### Apresentação e programas de PC
 
-`fruki.exe dxgi` abre janelas e percorre a apresentação no sistema e na Fruki com a mesma função: criar pelas duas formas, 55 quadros lidos de volta, mudar de tamanho 42 vezes, recusas e quem é dono de quem. Os códigos têm de ser os mesmos.
+`fruki.exe dxgi` abre janelas e percorre a apresentação no sistema e na Fruki com a mesma função: criar pelas duas formas, 59 quadros lidos de volta, quatro deles com dez bits por cor, mudar de tamanho 42 vezes, metadados de HDR, recusas e quem é dono de quem. Os códigos têm de ser os mesmos.
+
+Isto **não é prova de HDR na tela**. Metadado não se lê de volta, a Microsoft [não promete que chegue ao monitor](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_5/nf-dxgi1_5-idxgiswapchain4-sethdrmetadata) e hoje aconselha a não usá-lo; a Fruki só o repassa a quem ainda o usa. O espaço de cor do HDR10 só é ligado no teste se a tela disser que o aceita, e nenhuma disse até agora. O aviso de placa também nunca foi visto funcionar: o DXGI de teste responde `E_NOTIMPL`.
 
 Pedir a mesma tela duas vezes dá o mesmo objeto COM enquanto alguém o segura, também com vários fios pedindo juntos. A Fruki só o lembra por referência fraca: soltas as telas, `ResizeBuffers` é aceito, e com uma na mão é recusado, como no sistema. O próprio comando confere primeiro que o sistema se comporta assim; se numa máquina não for, ele para no lado do sistema.
 

@@ -360,12 +360,13 @@ impl ID3D12Device10_Impl for Dispositivo_Impl {
 
 /// Rodam no Windows, com um D3D12 qualquer que tenha o `ID3D12Device10`.
 #[cfg(test)]
-mod provas {
+pub(crate) mod provas {
     use std::sync::{Mutex, PoisonError};
 
     use fruki_contrato::{Conta, NaPlaca, Onde, Pedido, Politica};
     use windows::Win32::Foundation::LUID;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::IDXGIFactory7;
     use windows::core::{IUnknown, IUnknown_Vtbl, Interface};
 
     use super::*;
@@ -384,7 +385,7 @@ mod provas {
     }
 
     /// Roda `f` com a tabela de `o` trocada pela cópia que `muda` alterou.
-    fn com_tabela<V>(o: *mut c_void, muda: impl FnOnce(&mut V), f: impl FnOnce()) {
+    pub fn com_tabela<V>(o: *mut c_void, muda: impl FnOnce(&mut V), f: impl FnOnce()) {
         // SAFETY: a primeira palavra de `o` é uma tabela que começa por `V`, e
         // volta a ser a dele antes do fim. `f` só chama o que está em `V`.
         unsafe {
@@ -399,11 +400,12 @@ mod provas {
     }
 
     type Consulta = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
-    static CERTAS: Mutex<Vec<(usize, Consulta)>> = Mutex::new(Vec::new());
-    /// Um sistema de antes do `ID3D12Device10` e da `ID3D12GraphicsCommandList8`.
+    pub static CERTAS: Mutex<Vec<(usize, Consulta)>> = Mutex::new(Vec::new());
+    /// Um sistema de antes do `ID3D12Device10`, da `ID3D12GraphicsCommandList8` e
+    /// da `IDXGIFactory7`.
     unsafe extern "system" fn velho(eu: *mut c_void, riid: *const GUID, s: *mut *mut c_void) -> HRESULT {
         unsafe {
-            if [ID3D12Device10::IID, ID3D12GraphicsCommandList8::IID].contains(&*riid) {
+            if [ID3D12Device10::IID, ID3D12GraphicsCommandList8::IID, IDXGIFactory7::IID].contains(&*riid) {
                 *s = std::ptr::null_mut();
                 return E_NOINTERFACE;
             }
@@ -411,7 +413,7 @@ mod provas {
             certa(eu, riid, s)
         }
     }
-    fn envelhecer<V>(o: *mut c_void) -> impl FnOnce(&mut V) {
+    pub fn envelhecer<V>(o: *mut c_void) -> impl FnOnce(&mut V) {
         move |t| {
             // SAFETY: toda tabela começa pela de `IUnknown`.
             let t = unsafe { &mut *(&raw mut *t).cast::<IUnknown_Vtbl>() };
