@@ -147,7 +147,7 @@ impl Politica for Admissao {
     fn criado(&self, p: &Pedido, onde: Onde) {
         let d = &mut *self.dentro();
         if onde == Onde::Pc {
-            d.transbordo.criado(p.id, p.bytes);
+            d.transbordo.criado(p.id);
             return;
         }
         // O sistema pode ter recusado o PC que reservamos.
@@ -338,41 +338,26 @@ mod testes {
     }
 
     #[test]
-    fn so_deixa_de_contar_quando_os_tres_contadores_mostram() {
+    fn a_reserva_conta_ate_o_recurso_ser_liberado() {
         let mut t = Transbordo::default();
-        let mut agora = 0;
-        let mut medir = |t: &mut Transbordo, c: Conta| {
-            agora += 250;
-            t.medir(agora, &c);
-            (agora, t.por_aparecer() / MIB)
-        };
-        let (em, _) = medir(&mut t, no_pc(0));
-        t.reservar(1, 100 * MIB, ALINHAMENTO, em, FrukiHostState::Healthy).unwrap();
-        // Reservado e ainda sem recurso: conta, apareça o que aparecer.
-        assert_eq!(medir(&mut t, no_pc(100)).1, 100);
-        t.criado(1, 100 * MIB);
-        // Um buffer de envio, sem reserva, também mexe nos contadores.
-        t.criado(9, 50 * MIB);
-        // Um contador de cada vez parado, ou o programa do lado soltando memória.
-        let certo = no_pc(150);
-        let (host, cedo) = (certo.pc.unwrap(), no_pc(0).pc.unwrap());
-        for c in [
-            Conta { usado_pc: 0, ..certo },
-            Conta { pc: Some(FrukiHostMemory { physical_free: cedo.physical_free, ..host }), ..certo },
-            Conta { pc: Some(FrukiHostMemory { commit_free: cedo.commit_free, ..host }), ..certo },
-            no_pc(149),
-        ] {
-            assert_eq!(medir(&mut t, c).1, 100, "{c:?}");
+        t.medir(250, &no_pc(0));
+        t.reservar(1, 100 * MIB, ALINHAMENTO, 250, FrukiHostState::Healthy).unwrap();
+        t.criado(1);
+        t.criado(9); // um buffer de envio, sem reserva
+        // Os três contadores caem o tanto certo, ou muito mais: podia ser outro.
+        for (i, mib) in [100, 3000, 0].into_iter().enumerate() {
+            t.medir(500 + 250 * i as u64, &no_pc(mib));
+            assert_eq!(t.reservado(), 100 * MIB, "{mib}");
         }
-        assert_eq!(medir(&mut t, certo).1, 0);
         // Uma medida perdida não dá crédito nem esquece o que já se sabia.
-        medir(&mut t, Conta { pc: None, ..certo });
-        assert_eq!(t.reservar(2, MIB, ALINHAMENTO, 1750, FrukiHostState::Healthy), Err(fruki_core::fruki_spill::FrukiSpillError::Unknown));
-        let (em, falta) = medir(&mut t, certo);
-        assert_eq!(falta, 0);
-        assert!(t.reservar(2, MIB, ALINHAMENTO, em, FrukiHostState::Unknown).is_err());
+        t.medir(1250, &Conta { pc: None, ..no_pc(0) });
+        assert_eq!(t.reservar(2, MIB, ALINHAMENTO, 1250, FrukiHostState::Healthy), Err(fruki_core::fruki_spill::FrukiSpillError::Unknown));
+        assert_eq!(t.reservado(), 100 * MIB);
+        t.medir(1500, &no_pc(0));
+        assert!(t.reservar(2, MIB, ALINHAMENTO, 1500, FrukiHostState::Unknown).is_err());
+        t.liberado(9);
         t.liberado(1);
-        assert_eq!(t.vivos(), 0);
+        assert_eq!((t.vivos(), t.reservado()), (0, 0));
     }
 
     #[test]

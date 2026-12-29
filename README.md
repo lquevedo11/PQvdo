@@ -34,7 +34,7 @@ Runtime próprio para programas Direct3D 12. **Protótipo: não roda jogo nenhum
 | placa cheia, PC sem medida, sob pressão ou sem folga | placa, e o Windows se vira como sem a Fruki | espera |
 
 - A folga é a menor entre RAM livre, commit livre e orçamento não local do DXGI. Falha em qualquer consulta invalida as três.
-- O watermark só anda quando os três contadores mudaram, desde a última medida sem pendência, pelo menos tanto quanto falta aparecer, somado ao que nasceu no PC sem reserva. Na dúvida continua contando em dobro: pode recusar a mais, por exemplo se outro programa soltar memória.
+- **O watermark nunca anda.** A RAM e o commit são do sistema todo e o uso não local é do processo todo: nenhum contador diz que uma queda foi de um recurso certo. Então a reserva conta até o recurso ser liberado, mesmo depois de já aparecer na medida. O que está no PC conta em dobro, o transbordo para mais ou menos na metade da folga real. Só um sinal por recurso permitiria avançar.
 - Buffers de envio e leitura do programa vão para o PC porque ele pede; não são transbordo e não passam por reserva.
 
 O runtime **não** sabe que recurso cada lista usa (tabelas de descritores não dizem), então `note_use` só serve a recursos da própria Fruki; nos do programa vale a regra do D3D12, de soltar só o que a placa já largou.
