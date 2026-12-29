@@ -549,6 +549,8 @@ pub(crate) mod provas {
         com_tabela(hosp.as_raw(), envelhecer::<ID3D12Device10_Vtbl>(hosp.as_raw(), &DISP, 4, E_OUTOFMEMORY), || {
             assert_eq!(NivelDispositivo::negociar(&hosp).err().unwrap().code(), E_OUTOFMEMORY);
             assert_eq!(consultas(hosp.as_raw()), [ID3D12Device10::IID]);
+            // O dispositivo inteiro não nasce, em vez de nascer menor.
+            assert_eq!(envolver(ID3D12Device::clone(&hosp), Box::new(NaPlaca)).unwrap_err().code(), E_OUTOFMEMORY);
         });
         let moderno = nosso(&hosp);
         assert_eq!(moderno.cast::<ID3D12Device9>().unwrap().as_raw(), moderno.as_raw());
@@ -596,6 +598,9 @@ pub(crate) mod provas {
                 recusa!(l2, ID3D12GraphicsCommandList3 ID3D12GraphicsCommandList8);
                 recusa!(eu, ID3D12GraphicsCommandList3 ID3D12GraphicsCommandList8);
                 recusa!(privado, ID3D12GraphicsCommandList3 ID3D12GraphicsCommandList8);
+                let viva = l.downgrade().unwrap().upgrade().unwrap();
+                recusa!(viva, ID3D12GraphicsCommandList3 ID3D12GraphicsCommandList8);
+                assert_eq!(viva.cast::<ID3D12GraphicsCommandList2>().unwrap().as_raw(), l2.as_raw());
                 let p = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER::default();
                 let m = D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT;
                 // Os dois métodos caem no mesmo espião; nenhuma escrita na GPU.
@@ -632,6 +637,10 @@ pub(crate) mod provas {
             let h: ID3D12GraphicsCommandList8 = hosp.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
             com_tabela(h.as_raw(), envelhecer::<ID3D12GraphicsCommandList8_Vtbl>(h.as_raw(), &LISTA, 9, E_NOINTERFACE), || {
                 assert_eq!(NivelLista::negociar(&h).unwrap().nivel(), 8);
+                assert_eq!(consultas(h.as_raw()), [ID3D12GraphicsCommandList8::IID]);
+            });
+            com_tabela(h.as_raw(), envelhecer::<ID3D12GraphicsCommandList8_Vtbl>(h.as_raw(), &LISTA, 3, E_OUTOFMEMORY), || {
+                assert_eq!(Lista::nova(ID3D12Device::clone(&d), ID3D12GraphicsCommandList::clone(&h)).unwrap_err().code(), E_OUTOFMEMORY);
                 assert_eq!(consultas(h.as_raw()), [ID3D12GraphicsCommandList8::IID]);
             });
             let l = Lista::nova(ID3D12Device::clone(&d), ID3D12GraphicsCommandList::clone(&h)).unwrap();

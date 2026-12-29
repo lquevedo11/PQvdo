@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
-use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, HANDLE, HMODULE, HWND, LUID};
+use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, HANDLE, HMODULE, HWND, LUID};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -38,9 +38,17 @@ struct Cadeia {
     _vivo: Vivo,
 }
 
+/// `None` só se o sistema diz que não tem; outra falha é de quem chamou.
+fn se_tem<T: Interface>(hosp: &impl Interface) -> Result<Option<T>> {
+    match hosp.cast() {
+        Err(e) if e.code() == E_NOINTERFACE => Ok(None),
+        r => r.map(Some),
+    }
+}
+
 impl Cadeia {
     fn nova(hosp: IDXGISwapChain3, disp: ID3D12Device, fabrica: IDXGIFactory6) -> Result<IDXGISwapChain4> {
-        let hosp4 = hosp.cast().ok();
+        let hosp4 = se_tem(&hosp)?;
         let tem4 = hosp4.is_some();
         let nova: IDXGISwapChain4 = Self { hosp, hosp4, disp, fabrica, buffers: Mutex::default(), _vivo: Vivo::novo() }.into();
         Ok(if tem4 { nova } else { sem_interfaces!(nova, IDXGISwapChain4_Vtbl, CADEIA_NOVA) })
@@ -404,7 +412,7 @@ impl IDXGISwapChain4_Impl for Cadeia_Impl {
 
 fn nova(hosp: Result<IDXGIFactory6>, riid: *const GUID, s: *mut *mut c_void) -> HRESULT {
     let r = hosp.and_then(|hosp| {
-        let hosp7 = hosp.cast().ok();
+        let hosp7 = se_tem(&hosp)?;
         let tem7 = hosp7.is_some();
         let f: IDXGIFactory7 = Fabrica { hosp, hosp7, _vivo: Vivo::novo() }.into();
         entregar(if tem7 { f } else { sem_interfaces!(f, IDXGIFactory7_Vtbl, FABRICA_NOVA) }, riid, s)
@@ -435,10 +443,10 @@ pub(crate) extern "system" fn placa_pode_sumir() -> HRESULT {
 /// Roda no Windows, com um D3D12 qualquer.
 #[cfg(test)]
 mod testes {
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
 
     use fruki_contrato::NaPlaca;
-    use windows::Win32::Foundation::E_NOINTERFACE;
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, D3D12_COMMAND_QUEUE_DESC};
     use windows::core::IUnknown_Vtbl;
@@ -474,15 +482,17 @@ mod testes {
     type Metadado = (i32, u32, Vec<u8>);
     static CHEGOU: Mutex<Vec<Metadado>> = Mutex::new(Vec::new());
     static RESPOSTA: Mutex<HRESULT> = Mutex::new(HRESULT(0));
-    static VELHA: AtomicBool = AtomicBool::new(false);
+    /// O que a cadeia do sistema responde a quem pede a `IDXGISwapChain4`.
+    static NEGA: Mutex<HRESULT> = Mutex::new(HRESULT(0));
     static CONTA: AtomicIsize = AtomicIsize::new(0);
 
     unsafe extern "system" fn consulta(eu: *mut c_void, riid: *const GUID, s: *mut *mut c_void) -> HRESULT {
         // SAFETY: argumentos de `QueryInterface`.
         unsafe {
-            if VELHA.load(SeqCst) && *riid == IDXGISwapChain4::IID {
+            let nega = *NEGA.lock().unwrap();
+            if nega.is_err() && *riid == IDXGISwapChain4::IID {
                 *s = std::ptr::null_mut();
-                return E_NOINTERFACE;
+                return nega;
             }
             CONTA.fetch_add(1, SeqCst);
             *s = eu;
@@ -525,12 +535,12 @@ mod testes {
             let mut d: Option<ID3D12Device> = None;
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
             let d = d.unwrap();
-            let nova = |velha| {
-                VELHA.store(velha, SeqCst);
+            let nova = |nega| {
+                *NEGA.lock().unwrap() = nega;
                 CONTA.fetch_add(1, SeqCst);
-                Cadeia::nova(IDXGISwapChain3::from_raw((&raw const objeto).cast_mut().cast()), d.clone(), fabrica_do_sistema()).unwrap()
+                Cadeia::nova(IDXGISwapChain3::from_raw((&raw const objeto).cast_mut().cast()), d.clone(), fabrica_do_sistema())
             };
-            let c = nova(false);
+            let c = nova(HRESULT(0)).unwrap();
             assert_eq!(c.cast::<IDXGISwapChain1>().unwrap().cast::<IDXGISwapChain4>().unwrap().as_raw(), c.as_raw());
             let x = DXGI_HDR_METADATA_HDR10 { RedPrimary: [34000, 16000], MaxMasteringLuminance: 1000, MaxFrameAverageLightLevel: 400, ..Default::default() };
             let b = std::slice::from_raw_parts((&raw const x).cast::<u8>(), size_of_val(&x));
@@ -544,14 +554,19 @@ mod testes {
             drop(c);
             assert_eq!(CONTA.load(SeqCst), 0, "a cadeia do sistema ficou presa ou foi solta demais");
 
-            let c = nova(true);
+            assert_eq!(nova(E_OUTOFMEMORY).unwrap_err().code(), E_OUTOFMEMORY);
+            assert_eq!(CONTA.load(SeqCst), 0);
+
+            let c = nova(E_NOINTERFACE).unwrap();
             let eu: IUnknown = c.cast().unwrap();
-            for o in [&eu, &c.cast::<IDXGISwapChain3>().unwrap().cast().unwrap()] {
+            assert!(c.downgrade().unwrap().upgrade().is_none(), "a referência fraca devolveu a recusada");
+            let fraca: IUnknown = c.cast::<IDXGISwapChain3>().unwrap().downgrade().unwrap().upgrade().unwrap().cast().unwrap();
+            for o in [&eu, &fraca, &c.cast::<IDXGISwapChain3>().unwrap().cast().unwrap()] {
                 assert_eq!(o.cast::<IDXGISwapChain4>().unwrap_err().code(), E_NOINTERFACE);
                 assert_eq!(o.cast::<IDXGISwapChain3>().unwrap().as_raw(), c.as_raw());
             }
             assert_eq!(c.cast::<IDXGISwapChain4>().unwrap_err().code(), E_NOINTERFACE);
-            drop((c, eu));
+            drop((c, eu, fraca));
             assert_eq!(CONTA.load(SeqCst), 0);
         }
         assert_eq!(crate::vivos(), antes);
@@ -578,10 +593,15 @@ mod testes {
         com_tabela(hosp.as_raw(), envelhecer::<IDXGIFactory7_Vtbl>(hosp.as_raw(), &FABRICA_NOVA, 0, E_NOINTERFACE), || {
             assert_eq!(nossa(&hosp).unwrap_err().code(), E_NOINTERFACE);
             let f: IDXGIFactory6 = criar(|g, s| nova(Ok(hosp.clone()), g, s)).unwrap();
-            for o in [f.cast::<IUnknown>().unwrap(), f.cast::<IDXGIFactory1>().unwrap().cast().unwrap()] {
+            let fraca = f.downgrade().unwrap().upgrade().unwrap();
+            assert_eq!(fraca.cast::<IDXGIFactory7>().unwrap_err().code(), E_NOINTERFACE);
+            for o in [f.cast::<IUnknown>().unwrap(), fraca.cast().unwrap(), f.cast::<IDXGIFactory1>().unwrap().cast().unwrap()] {
                 assert_eq!(o.cast::<IDXGIFactory7>().unwrap_err().code(), E_NOINTERFACE);
                 assert_eq!(o.cast::<IDXGIFactory6>().unwrap().as_raw(), f.as_raw());
             }
+        });
+        com_tabela(hosp.as_raw(), envelhecer::<IDXGIFactory7_Vtbl>(hosp.as_raw(), &FABRICA_NOVA, 0, E_OUTOFMEMORY), || {
+            assert_eq!(criar::<IDXGIFactory6>(|g, s| nova(Ok(hosp.clone()), g, s)).unwrap_err().code(), E_OUTOFMEMORY);
         });
         CERTAS.lock().unwrap().clear();
         if hosp.cast::<IDXGIFactory7>().is_err() {
