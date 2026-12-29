@@ -18,3 +18,5 @@ windows-core = "=0.62.2"
 
 [profile.release]
 lto = "thin"
+# O PDB leva a pasta da compilação, e o executável leva a assinatura dele.
+strip = "symbols"
