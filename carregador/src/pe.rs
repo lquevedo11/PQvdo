@@ -370,6 +370,132 @@ mod testes {
         assert!(im.montar(MODULO, &mut menor).is_err());
     }
 
+    fn trocar(b: &mut [u8], trocas: &[(usize, u32)]) {
+        for &(em, v) in trocas {
+            b[em..em + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    /// Cada linha troca palavras no módulo de prova. Com erro, só a checagem que
+    /// a linha nomeia o recusa; com `Ok`, é o vizinho que ainda vale.
+    #[test]
+    fn cada_checagem_recusa_o_seu_e_deixa_o_vizinho() {
+        let im = Imagem::ler(MODULO).unwrap();
+        let u32_de = |em| u32_em(MODULO, em, "").unwrap();
+        let pe = u32_de(0x3c) as usize;
+        let op = pe + 24;
+        let tabela = op + (u32_de(pe + 20) & 0xffff) as usize;
+        let n = im.secoes.len();
+        let secao = |i: usize, campo: usize| tabela + 40 * i + campo;
+        let qual = |rva: u32| im.secoes.iter().position(|s| (s.rva..s.rva + s.tamanho).contains(&rva)).unwrap();
+        let arq = |rva: u32| (rva - im.secoes[qual(rva)].rva + im.secoes[qual(rva)].arquivo) as usize;
+        let dir = |i: usize| op + 112 + 8 * i;
+        let secoes = |n: u32| (pe + 4, 0x8664 | n << 16);
+        let opcional = |n: u32| (pe + 20, u32_de(pe + 20) & 0xffff_0000 | n);
+        let fim_tabela = (tabela + 40 * n) as u32;
+
+        let (texto, dados) = (qual(im.entrada), im.secoes.iter().position(|s| s.escreve).unwrap());
+        let (rel, rel_tam) = im.relocacoes;
+        let (r, rs) = (arq(rel), qual(rel));
+        assert_eq!((rel_tam, u32_de(r + 4), u32_de(r + 16)), (24, 12, 12), "a prova tinha dois blocos de 12 bytes");
+        assert_eq!(im.secoes[rs].arquivo + im.secoes[rs].no_arquivo, MODULO.len() as u32, "a relocação era a última do arquivo");
+        // A tabela de relocação andando `d` bytes para a frente.
+        let andar = |d: usize| {
+            let mut t: Vec<_> = (0..6).map(|i| (r + d + 4 * i, u32_de(r + 4 * i))).collect();
+            t.extend([(dir(5), rel + d as u32), (secao(rs, 8), rel_tam + d as u32)]);
+            t
+        };
+        let (imp, imp_tam) = im.importacoes;
+        let i = arq(imp);
+        let nulo = i + imp_tam as usize - 20;
+        let texto_1 = arq(u32_de(i));
+        let ordinal = (i..nulo).step_by(20).map(|d| arq(u32_de(d))).find(|t| u32_de(t + 4) == 0x8000_0000).unwrap();
+        let ate_o_fim = im.tamanho - imp;
+
+        let f = |o| Err(Erro::Formato(o));
+        let (cab, imps, rels, excs) = ("cabeçalho opcional/seções", "tabela de importação", "tabela de relocação", "tabela de exceções");
+        let casos: Vec<(&str, Vec<(usize, u32)>, Res<()>)> = vec![
+            ("sem troca", vec![], Ok(())),
+            ("opcional menor que a parte fixa", vec![opcional(111)], f(cab)),
+            ("opcional além do arquivo", vec![opcional(0xfff0)], f(cab)),
+            ("nenhuma seção", vec![secoes(0)], f(cab)),
+            ("um diretório a mais do que cabe", vec![(op + 108, 17)], f("diretórios fora do cabeçalho opcional")),
+            ("diretórios só até a relocação", vec![(op + 108, 6)], Ok(())),
+            ("tabela de seções um byte fora", vec![(op + 60, fim_tabela - 1)], f("tamanho dos cabeçalhos")),
+            ("tabela de seções justa", vec![(op + 60, fim_tabela)], Ok(())),
+            ("código gravável", vec![(secao(texto, 36), 0xe000_0020)], Err(Erro::SemSuporte("seção executável e gravável"))),
+            ("dados graváveis e sem código", vec![(secao(rs, 36), 0xc000_0040)], Ok(())),
+            ("seção um byte além do arquivo", vec![(secao(rs, 16), im.secoes[rs].no_arquivo + 1)], f("dados de uma seção")),
+            ("seção sem nada no arquivo", vec![(secao(dados, 16), 0), (secao(dados, 20), 0)], Ok(())),
+            ("importação sem endereço", vec![(dir(1), 0)], f(imps)),
+            ("importação sem tamanho", vec![(dir(1) + 4, 0)], f(imps)),
+            ("importação até o fim da imagem", vec![(dir(1) + 4, ate_o_fim)], Ok(())),
+            ("sem importação", vec![(dir(1), 0), (dir(1) + 4, 0)], Ok(())),
+            ("relocação sem endereço", vec![(dir(5), 0)], f(rels)),
+            ("relocação sem tamanho", vec![(dir(5) + 4, 0)], f(rels)),
+            ("exceções sem endereço", vec![(dir(3), 0)], f(excs)),
+            ("exceções sem tamanho", vec![(dir(3) + 4, 0)], f(excs)),
+            ("sem exceções", vec![(dir(3), 0), (dir(3) + 4, 0)], Ok(())),
+            ("relocação desalinhada", andar(2), f(rels)),
+            ("relocação noutro lugar alinhado", andar(4), Ok(())),
+            ("sobra menor que um bloco", vec![(dir(5) + 4, rel_tam + 4)], f(rels)),
+            ("bloco vazio, em que o laço não andaria", vec![(r + 16, 0)], f(rels)),
+            ("bloco além da tabela", vec![(dir(5) + 4, rel_tam - 4)], f(rels)),
+            ("bloco de tamanho ímpar de entradas", vec![(r + 16, 14), (dir(5) + 4, rel_tam + 2)], f(rels)),
+            ("bloco com mais enchimento", vec![(r + 16, 16), (dir(5) + 4, rel_tam + 4)], Ok(())),
+            ("bloco fora do começo da página", vec![(r + 12, u32_de(r + 12) + 4)], f(rels)),
+            ("importação sem terminador", vec![(dir(1) + 4, imp_tam - 1)], f(imps)),
+            ("terminador não todo nulo", vec![(nulo + 4, 1)], f(imps)),
+            ("importação sem onde escrever", vec![(i + 16, 0)], f(imps)),
+            ("dll sem endereço do nome", vec![(i + 12, 0)], f(imps)),
+            ("dll sem nome", vec![(i + 12, imp + imp_tam - 20)], f(imps)),
+            ("ordinal com bit reservado", vec![(ordinal + 4, 0x8000_0100)], f(imps)),
+            ("o maior ordinal", vec![(ordinal, 0xffff)], Ok(())),
+            ("nome com bit reservado", vec![(texto_1 + 4, 0x100)], f(imps)),
+        ];
+        for (nome, trocas, quer) in casos {
+            let mut b = MODULO.to_vec();
+            trocar(&mut b, &trocas);
+            assert_eq!(pronta(&b, 0x1000_0000).map(drop), quer, "{nome}");
+        }
+        // Um byte fora da imagem: cai já na leitura, sem esperar quem use a tabela.
+        for (d, nome) in [(1, imps), (3, excs), (5, rels)] {
+            let mut b = MODULO.to_vec();
+            trocar(&mut b, &[(dir(d) + 4, im.tamanho - u32_de(dir(d)) + 1)]);
+            assert_eq!(Imagem::ler(&b).map(drop), f(nome));
+        }
+    }
+
+    #[test]
+    fn noventa_e_seis_secoes_e_nem_uma_a_mais() {
+        let feita = |n: u32| {
+            let mut b = vec![0; 4096];
+            trocar(&mut b, &[(0, 0x5a4d), (0x3c, 64), (64, 0x4550), (68, 0x8664 | n << 16), (84, 112)]);
+            trocar(&mut b, &[(88, 0x20b), (104, 0x1000), (144, 0x2000), (148, 4096)]);
+            // A primeira tem o código; as outras são vazias, no fim da imagem.
+            trocar(&mut b, &[(208, 0x1000), (212, 0x1000), (236, 0x6000_0020)]);
+            for i in 1..n as usize {
+                trocar(&mut b, &[(212 + 40 * i, 0x2000)]);
+            }
+            Imagem::ler(&b).map(|im| im.secoes.len())
+        };
+        assert_eq!(feita(96), Ok(96));
+        assert_eq!(feita(97), Err(Erro::Formato("cabeçalho opcional/seções")));
+    }
+
+    #[test]
+    fn memoria_ou_arquivo_que_nao_sao_os_da_imagem() {
+        let im = Imagem::ler(MODULO).unwrap();
+        let mut m = vec![0; im.tamanho as usize];
+        assert_eq!(im.montar(MODULO, &mut m), Ok(()));
+        m.extend([0; 8]);
+        assert_eq!(im.montar(MODULO, &mut m), Err(Erro::Formato("destino de outro tamanho")));
+        assert_eq!(im.relocar(&mut m, 0x1000_0000), Err(Erro::Formato("tabela de relocação")));
+        assert_eq!(im.importar(&mut m, |_, _| Some(7)), Err(Erro::Formato("tabela de importação")));
+        m.truncate(im.tamanho as usize);
+        assert_eq!(im.montar(&MODULO[..im.cabecalhos as usize - 1], &mut m), Err(Erro::Formato("cabeçalhos cortados")));
+    }
+
     #[test]
     fn arquivo_estragado_da_erro_e_nunca_panico() {
         for n in 0..MODULO.len().min(4096) {
