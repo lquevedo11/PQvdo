@@ -27,10 +27,16 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 | Traçado de raios (objetos de estado), sampler feedback, metacomandos, sessão protegida, sessão de cache de shader, `ID3D12Device11` em diante, listas `9` em diante | documentação do Direct3D 12 e as especificações em [DirectX-Specs](https://github.com/microsoft/DirectX-Specs) | recusado: interface com `E_NOINTERFACE`, método com `E_NOTIMPL`, e a consulta de recursos diz que não tem |
 | Malhas (`DispatchMesh`) e taxa de sombreamento | idem | repassadas ao sistema; **nenhum programa de prova as desenhou** |
 | Shaders DXIL | [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler) | o sistema já aceita; a Fruki só repassa |
-| TLS, importação adiada e `GetProcAddress` do módulo | especificação "PE Format"; como o Windows liga o TLS de um módulo que não foi ele que carregou não é documentado. | recusado com o nome do que faltou. Pôr DLLs nossas ao lado do programa está fora do projeto |
+| TLS, importação adiada e `GetProcAddress` do módulo | [PE Format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#delay-load-import-tables-image-only); como o Windows liga o TLS de um módulo que não foi ele que carregou não é documentado. | TLS e importação adiada continuam recusados. O diagnóstico de importação adiada RVA-based agora lista os símbolos presentes no diretório PE de forma estática, sem mapear o módulo nem resolver símbolos. `GetProcAddress` do módulo continua faltando. Pôr DLLs nossas ao lado do programa está fora do projeto |
 | Camada de depuração (`D3D12GetDebugInterface`, `DXGIGetDebugInterface1`), `IDXGIFactory7`, `IDXGISwapChain4` | documentação do Direct3D 12 e do DXGI | recusado com o nome |
 | Partes do GDK para PC (entrada, armazenamento, usuário) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |
 | Reflex e Frame Generation | os SDKs públicos da NVIDIA, com a licença deles | nada escrito; Frame Gen ainda precisa de profundidade e vetores de movimento, que só o jogo tem |
+
+### Diagnóstico de importação adiada de PC
+
+O caminho de erro de `Imagem::ler` examina o diretório 13 de PE32+ se existir. Valida limites de bytes efetivos por seção (sem materializar `SizeOfImage`), atributos RVA-based, descritor/INT terminados em zero, nomes e ordinais, e verifica que os campos de armazenamento referenciam faixas da imagem. Atributos VA legados e diretórios que ultrapassam 1024 descritores/símbolos ou nomes de 256 bytes são recusados sem alegar compatibilidade. Uma tabela malformada dá erro de formato. Uma tabela lida dá erro de função **ainda não suportada**, com inventário `dll!nome` e `dll!#ordinal`.
+
+A análise não comprova que o PE seja executável: não executa o delay-load helper, não altera IAT, não grava o handle, não carrega DLLs, não interpreta unload/bound imports e não supera TLS, proteção ou contratos de console. Mantém a recusa antes de qualquer mapeamento pelo carregador. Foi exercitada com cabeçalhos/descritores inventados exclusivamente para teste, sem carregar módulos de jogo. O aplicativo `programa` apenas transmite o erro do carregador.
 
 ## Não tem fonte pública
 

@@ -6,6 +6,8 @@ pub enum Erro {
     Formato(&'static str),
     /// O formato está certo, mas pede algo que o carregador não faz.
     SemSuporte(&'static str),
+    /// Importações adiadas encontradas por inspeção estática, sem executá-las.
+    ImportacoesAdiadas(Vec<String>),
     /// Todos os nomes que ninguém ofereceu, `dll!nome`.
     Faltando(Vec<String>),
     /// O sistema recusou.
@@ -17,6 +19,7 @@ impl fmt::Display for Erro {
         match self {
             Self::Formato(o) => write!(f, "módulo malformado: {o}"),
             Self::SemSuporte(o) => write!(f, "módulo pede o que ainda não existe aqui: {o}"),
+            Self::ImportacoesAdiadas(n) => write!(f, "módulo recusado: importação adiada ainda não suportada ({} símbolos no diretório PE): {}", n.len(), n.join(", ")),
             Self::Faltando(n) => write!(f, "{} importações sem dono: {}", n.len(), n.join(", ")),
             Self::Sistema(o) => write!(f, "o sistema recusou: {o}"),
         }
@@ -110,7 +113,7 @@ impl Imagem {
         let dir = |i: usize| -> Res<(u32, u32)> {
             if i as u32 >= n_dirs { Ok((0, 0)) } else { Ok((campo(112 + 8 * i)?, campo(116 + 8 * i)?)) }
         };
-        for (i, o) in [(9, "variáveis por thread (TLS)"), (13, "importação adiada"), (14, "código .NET")] {
+        for (i, o) in [(9, "variáveis por thread (TLS)"), (14, "código .NET")] {
             if dir(i)?.0 != 0 {
                 return Err(Erro::SemSuporte(o));
             }
@@ -171,7 +174,97 @@ impl Imagem {
         if !cabe(im.excecoes.0, im.excecoes.1) || !im.excecoes.1.is_multiple_of(12) {
             return Err(Erro::Formato("tabela de exceções"));
         }
+        let adiada = dir(13)?;
+        if adiada != (0, 0) {
+            // Diagnóstico somente dos bytes do arquivo. O módulo NÃO passa
+            // por `ler` e, portanto, nunca chega à alocação executável.
+            return Err(Erro::ImportacoesAdiadas(im.diagnosticar_adiadas(b, adiada)?));
+        }
         Ok(im)
+    }
+
+    /// A parte de uma seção que existe simultaneamente na imagem e no
+    /// arquivo. Não materializa SizeOfImage nem lê o preenchimento virtual.
+    fn bytes_de_rva<'a>(&self, b: &'a [u8], rva: u32, o: &'static str) -> Res<&'a [u8]> {
+        let s = self.secoes.iter().find(|s| {
+            (s.rva..s.rva + s.tamanho.min(s.no_arquivo)).contains(&rva)
+        }).ok_or(Erro::Formato(o))?;
+        let de = s.arquivo as usize + (rva - s.rva) as usize;
+        let fim = s.arquivo as usize + s.tamanho.min(s.no_arquivo) as usize;
+        b.get(de..fim).ok_or(Erro::Formato(o))
+    }
+
+    fn faixa_na_imagem(&self, rva: u32, tamanho: u32) -> bool {
+        rva.checked_add(tamanho).is_some_and(|fim| {
+            self.secoes.iter().any(|s| rva >= s.rva && fim <= s.rva + s.tamanho)
+        })
+    }
+
+    /// PE Format da Microsoft, "Delay-Load Directory Table", atributos
+    /// RvaBased, e "Import Lookup Table" PE32+. Sem resolver nenhuma função,
+    /// sem aceitar VAs legados, sem chamar o helper de delay-load.
+    fn diagnosticar_adiadas(&self, b: &[u8], dir: (u32, u32)) -> Res<Vec<String>> {
+        const O: &str = "tabela de importação adiada";
+        const LIMITE: usize = 1024; // Limite explícito do diagnóstico, não do PE.
+        const EXCESSO: &str = "importação adiada: inventário acima do limite de diagnóstico";
+        // Só lemos nomes imprimíveis, não sequências de controle de terminal.
+        let nome = |b: &'_ [u8], em: usize| -> Res<String> {
+            let texto = texto_em(b, em, O)?;
+            if texto.len() > 256 { return Err(Erro::SemSuporte(EXCESSO)); }
+            if texto.is_empty() || !texto.bytes().all(|c| (32..=126).contains(&c)) {
+                return Err(Erro::Formato(O));
+            }
+            Ok(texto.to_owned())
+        };
+        if dir.0 == 0 || dir.1 == 0 {
+            return Err(Erro::Formato(O));
+        }
+        let tabela = self.bytes_de_rva(b, dir.0, O)?.get(..dir.1 as usize).ok_or(Erro::Formato(O))?;
+        let mut nomes = Vec::new();
+        for (nd, d) in tabela.chunks_exact(32).enumerate() {
+            if d == [0; 32] { return Ok(nomes); }
+            if nd >= LIMITE { return Err(Erro::SemSuporte(EXCESSO)); }
+            match u32_em(d, 0, O)? {
+                1 => {} // RvaBased: campos de endereço são RVAs.
+                0 => return Err(Erro::SemSuporte("importação adiada com VAs legados")),
+                _ => return Err(Erro::Formato(O)),
+            }
+            let dll_rva = u32_em(d, 4, O)?;
+            let handle = u32_em(d, 8, O)?;
+            let iat = u32_em(d, 12, O)?;
+            let int = u32_em(d, 16, O)?;
+            let bound = u32_em(d, 20, O)?;
+            let unload = u32_em(d, 24, O)?;
+            if [dll_rva, handle, iat, int].contains(&0) || !self.faixa_na_imagem(handle, 8) {
+                return Err(Erro::Formato(O));
+            }
+            let dll = nome(self.bytes_de_rva(b, dll_rva, O)?, 0)?.to_ascii_lowercase();
+            let int = self.bytes_de_rva(b, int, O)?;
+            let mut slots = None;
+            for (i, t) in int.chunks_exact(8).enumerate() {
+                let e = u64_em(t, 0, O)?;
+                if e == 0 {
+                    slots = Some(((i + 1) * 8) as u32);
+                    break;
+                }
+                if nomes.len() >= LIMITE { return Err(Erro::SemSuporte(EXCESSO)); }
+                let simbolo = if e >> 63 != 0 {
+                    if e & !0x8000_0000_0000_ffff != 0 { return Err(Erro::Formato(O)); }
+                    format!("#{}", e as u16)
+                } else {
+                    if e > 0x7fff_ffff { return Err(Erro::Formato(O)); }
+                    // Hint de dois bytes, seguido pelo nome terminado em zero.
+                    nome(self.bytes_de_rva(b, e as u32, O)?, 2)?
+                };
+                nomes.push(format!("{dll}!{simbolo}"));
+            }
+            let slots = slots.ok_or(Erro::Formato(O))?;
+            for rva in [iat, bound, unload].into_iter().filter(|&x| x != 0) {
+                if !self.faixa_na_imagem(rva, slots) { return Err(Erro::Formato(O)); }
+            }
+        }
+        // O descritor nulo de 32 bytes precisa caber no tamanho declarado.
+        Err(Erro::Formato(O))
     }
 
     /// Copia o arquivo `b` para `m`, zerado e do tamanho da imagem.
@@ -376,8 +469,138 @@ mod testes {
         }
     }
 
+    #[test]
+    fn diagnostico_adiado_tem_limite_explicito_de_inventario() {
+        let mut b = arquivo_adiadas();
+        // A seção de dados cresceu e o INT ficou depois dos nomes anteriores.
+        // 1025 entradas por ordinal, sem tocar na seção PE de código.
+        b.resize(0x4000, 0);
+        let sec = AD_OP + 240 + 40;
+        trocar(&mut b, &[(AD_OP+56, 0x6000), (sec+8, 0x4000), (sec+16, 0x3c00), (AD_DESC+16, 0x2900)]);
+        for i in 0..1025 {
+            let de = 0xd00 + i * 8;
+            b[de..de+8].copy_from_slice(&0x8000_0000_0000_0007u64.to_le_bytes());
+        }
+        assert!(matches!(Imagem::ler(&b), Err(Erro::SemSuporte("importação adiada: inventário acima do limite de diagnóstico"))));
+    }
+
+    #[test]
+    fn diagnostico_adiado_aceita_bytes_arbitrarios_como_dados_sem_panico() {
+        let original = arquivo_adiadas();
+        let mut x = 1u64;
+        let mut acaso = |n: usize| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (x >> 32) as usize % n
+        };
+        for _ in 0..4000 {
+            let mut b = original.clone();
+            for _ in 0..=acaso(3) {
+                let onde = acaso(b.len());
+                b[onde] = [0, 0xff, 0x7f, 0x80, acaso(256) as u8][acaso(5)];
+            }
+            let _ = Imagem::ler(&b);
+        }
+    }
+
     /// Cada linha troca palavras no módulo de prova. Com erro, só a checagem que
     /// a linha nomeia o recusa; com `Ok`, é o vizinho que ainda vale.
+    // Fixture PE inteiramente sintética, sem código executável funcional.
+    // Nunca é passada a Modulo: a única entrada exercitada é Imagem::ler.
+    const AD_OP: usize = 88;
+    const AD_DIR: usize = AD_OP + 112 + 13 * 8;
+    const AD_DESC: usize = 0x400;
+    const AD_INT: usize = 0x500;
+    const AD_DLL: usize = 0x480;
+    const AD_SIMBOLO: usize = 0x600;
+    fn arquivo_adiadas() -> Vec<u8> {
+        let mut b = vec![0; 0x1000];
+        trocar(&mut b, &[(0, 0x5a4d), (0x3c, 64), (64, 0x4550), (68, 0x8664 | 2 << 16), (84, 240)]);
+        trocar(&mut b, &[(AD_OP, 0x20b), (AD_OP+16, 0x1000), (AD_OP+56, 0x3000), (AD_OP+60, 0x200), (AD_OP+108, 16)]);
+        let sec = AD_OP + 240;
+        trocar(&mut b, &[(sec+8, 0x1000), (sec+12, 0x1000), (sec+16, 0x200), (sec+20, 0x200), (sec+36, 0x6000_0020)]);
+        let sec = sec + 40;
+        trocar(&mut b, &[(sec+8, 0x1000), (sec+12, 0x2000), (sec+16, 0xc00), (sec+20, 0x400), (sec+36, 0xc000_0040)]);
+        trocar(&mut b, &[(AD_DIR, 0x2000), (AD_DIR+4, 64)]);
+        trocar(&mut b, &[(AD_DESC, 1), (AD_DESC+4, 0x2080), (AD_DESC+8, 0x2090), (AD_DESC+12, 0x2180), (AD_DESC+16, 0x2100)]);
+        b[AD_DLL..AD_DLL+12].copy_from_slice(b"Fixture.DLL\0");
+        b[AD_INT..AD_INT+8].copy_from_slice(&0x2200u64.to_le_bytes());
+        b[AD_INT+8..AD_INT+16].copy_from_slice(&0x8000_0000_0000_0007u64.to_le_bytes());
+        b[AD_SIMBOLO+2..AD_SIMBOLO+6].copy_from_slice(b"Dia\0");
+        b
+    }
+
+    #[test]
+    fn diagnostico_adiado_lista_nomes_e_ordinal_sem_aceitar_modulo() {
+        let mut b = arquivo_adiadas();
+        let r = vec!["fixture.dll!Dia".to_owned(), "fixture.dll!#7".to_owned()];
+        assert_eq!(Imagem::ler(&b).map(drop), Err(Erro::ImportacoesAdiadas(r.clone())));
+        let msg = Imagem::ler(&b).unwrap_err().to_string();
+        assert!(msg.contains("módulo recusado"), "{msg}");
+        assert!(r.iter().all(|n| msg.contains(n)));
+        // Mesma fixture com segundo descritor legítimo, terminador deslocado.
+        let d = b[AD_DESC..AD_DESC+32].to_vec();
+        b[AD_DESC+32..AD_DESC+64].copy_from_slice(&d);
+        trocar(&mut b, &[(AD_DIR+4, 96), (AD_DESC+32+4, 0x20a0)]);
+        b[0x4a0..0x4a0+10].copy_from_slice(b"Outra.DLL\0");
+        let mut esperado = r;
+        esperado.extend(["outra.dll!Dia".to_owned(), "outra.dll!#7".to_owned()]);
+        assert_eq!(Imagem::ler(&b).map(drop), Err(Erro::ImportacoesAdiadas(esperado)));
+        // Ausência genuína de diretório é diferente de presença não suportada.
+        trocar(&mut b, &[(AD_DIR, 0), (AD_DIR+4, 0)]);
+        assert!(Imagem::ler(&b).is_ok());
+    }
+
+    #[test]
+    fn diagnostico_adiado_rejeita_metadados_cortados_e_rvas_falsos() {
+        const O: &str = "tabela de importação adiada";
+        for (descricao, trocas) in [
+            ("RVA zero", vec![(AD_DIR, 0)]),
+            ("tamanho zero", vec![(AD_DIR+4, 0)]),
+            ("tamanho sem o terminador", vec![(AD_DIR+4, 63)]),
+            ("tabela fora dos bytes efetivos da seção", vec![(AD_DIR+4, 0xc01)]),
+            ("RVA no buraco entre cabeçalhos e seção", vec![(AD_DIR, 0x800)]),
+            ("atributos reservados", vec![(AD_DESC, 3)]),
+            ("DLL sem endereço", vec![(AD_DESC+4, 0)]),
+            ("DLL no preenchimento virtual", vec![(AD_DESC+4, 0x2d00)]),
+            ("handle atravessa o fim da imagem", vec![(AD_DESC+8, 0x2fff)]),
+            ("IAT curta", vec![(AD_DESC+12, 0x2ff8)]),
+            ("INT sem endereço", vec![(AD_DESC+16, 0)]),
+            ("BIAT curta", vec![(AD_DESC+20, 0x2ff8)]),
+            ("UIAT curta", vec![(AD_DESC+24, 0x2ff8)]),
+            ("nome aponta para dado sem bytes", vec![(AD_INT, 0x2d00)]),
+            ("nome não cabe com o hint", vec![(AD_INT, 0x2bff)]),
+            ("bit reservado do ordinal", vec![(AD_INT+12, 0x8000_0100)]),
+        ] {
+            let mut b = arquivo_adiadas();
+            trocar(&mut b, &trocas);
+            assert_eq!(Imagem::ler(&b).map(drop), Err(Erro::Formato(O)), "{descricao}");
+        }
+        let mut b = arquivo_adiadas();
+        trocar(&mut b, &[(AD_DESC, 0)]);
+        assert_eq!(Imagem::ler(&b).map(drop), Err(Erro::SemSuporte("importação adiada com VAs legados")));
+        let mut b = arquivo_adiadas();
+        trocar(&mut b, &[(AD_DESC+16, 0x2bf8)]);
+        b[0xff8..].copy_from_slice(&0x8000_0000_0000_0007u64.to_le_bytes());
+        assert_eq!(Imagem::ler(&b).map(drop), Err(Erro::Formato(O)), "INT sem terminador no arquivo");
+        let mut b = arquivo_adiadas();
+        b[AD_SIMBOLO+2] = 27;
+        assert_eq!(Imagem::ler(&b).map(drop), Err(Erro::Formato(O)), "nome não imprimível");
+    }
+
+    #[test]
+    fn diagnostico_adiado_nao_aloca_tamanho_declarado_e_exige_terminador() {
+        // 4 GiB – 1 de SizeOfImage não tornam o arquivo maior. Ler o
+        // diretório (sempre recusado) deve continuar a usar só os bytes reais.
+        let mut b = arquivo_adiadas();
+        trocar(&mut b, &[(AD_OP+56, u32::MAX)]);
+        assert!(matches!(Imagem::ler(&b), Err(Erro::ImportacoesAdiadas(_))));
+        for tam in 0..b.len() {
+            assert!(Imagem::ler(&b[..tam]).is_err());
+        }
+    }
+
+    /// Cada linha troca palavras no módulo de prova. Com erro, só a checagem que
+    /// a linha nomeia a recusa; com `Ok`, é o vizinho que ainda vale.
     #[test]
     fn cada_checagem_recusa_o_seu_e_deixa_o_vizinho() {
         let im = Imagem::ler(MODULO).unwrap();
