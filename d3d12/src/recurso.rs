@@ -5,7 +5,7 @@ use fruki_contrato::{FrukiClass, Onde, Pedido, Politica, Uso};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, implement};
+use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, Ref, Result, implement, interface};
 
 use crate::comum::{IFruki, Nucleo, Vivo, como_objeto, criar, entregar, hospedeiro_de, novo_id};
 
@@ -272,6 +272,33 @@ impl ID3D12PipelineLibrary_Impl for Biblioteca_Impl {
     fn Serialize(&self, d: *mut c_void, n: usize) -> Result<()> {
         no_hosp!(self.hosp, Serialize, d, n).ok()
     }
+}
+/// Só para ter um objeto COM que carregue bytes.
+#[interface("c1f4b0d6-2e8a-4c57-9b13-7a60d9e4f825")]
+unsafe trait IPresos: IUnknown {}
+#[implement(IPresos)]
+struct Presos {
+    _dados: Vec<u8>,
+    _vivo: Vivo,
+}
+impl IPresos_Impl for Presos_Impl {}
+
+/// Uma biblioteca de pipelines dona dos próprios bytes; vazia se `dados` for.
+///
+/// O sistema guarda o ponteiro sem copiar. Os bytes ficam presos à biblioteca
+/// *dele* e só somem quando ela sumir, não quando a última referência que se
+/// vê daqui for solta: ele pode segurar a dele por mais tempo.
+pub fn biblioteca(disp: &ID3D12Device1, dados: Vec<u8>) -> Result<ID3D12PipelineLibrary> {
+    const PRESOS: GUID = GUID::from_u128(0x6d0f_35b2_a94e_4e21_8c7f_1e52_b3d8_0a96);
+    let (p, n) = if dados.is_empty() { (std::ptr::null(), 0) } else { (dados.as_ptr(), dados.len()) };
+    // Antes de `b`: se algo falhar abaixo, a biblioteca é solta primeiro.
+    let presos: IUnknown = IPresos::from(Presos { _dados: dados, _vivo: Vivo::novo() }).into();
+    let b: ID3D12PipelineLibrary = criar(|g, s| no_hosp!(*disp, CreatePipelineLibrary, p.cast(), n, g, s))?;
+    if n > 0 {
+        // SAFETY: um objeto vivo, que a biblioteca passa a contar.
+        unsafe { b.SetPrivateDataInterface(&PRESOS, &presos) }?;
+    }
+    Ok(b)
 }
 #[implement(ID3D12Fence, IFruki)]
 pub(crate) struct Cerca {

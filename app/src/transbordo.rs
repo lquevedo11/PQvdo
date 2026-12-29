@@ -172,7 +172,7 @@ fn rota(nome: &str, teto: Option<u64>) -> Result<Fim, String> {
 
     let mut e = Envios::novo(&disp, 2 * BYTES as u64, BYTES as u64, 1).map_err(do_driver)?;
     let d = desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, LADO.into(), LADO, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
-    e.pedir(1, FrukiClass::Visible, d, dados(1, BYTES)).map_err(|x| format!("pedido: {x:?}"))?;
+    e.pedir(1, FrukiClass::Visible, d, dados(1, BYTES)).map_err(|(x, _)| format!("pedido: {x:?}"))?;
     let comeco = Instant::now();
     let mut veio = None;
     while veio.is_none() && comeco.elapsed() < ESPERA {

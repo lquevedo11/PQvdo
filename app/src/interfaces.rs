@@ -15,13 +15,13 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{GUID, HRESULT, IUnknown, Interface, w};
+use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, w};
 
-use crate::cache::{self, Cache, Chave, Origem, montar};
+use crate::cache::{Cache, Chave, Origem, montar};
 use crate::enviar::{desc, ler};
 use crate::{conferir, placa};
 
-static CS: &[u8] = include_bytes!("../../gerado/interfaces_cs.dxil");
+pub static CS: &[u8] = include_bytes!("../../gerado/interfaces_cs.dxil");
 static VS: &[u8] = include_bytes!("../../gerado/interfaces_vs.dxil");
 static PS: &[u8] = include_bytes!("../../gerado/interfaces_ps.dxil");
 const LADO: u32 = 64;
@@ -90,11 +90,11 @@ fn emprestada(r: &ID3D12RootSignature) -> ManuallyDrop<Option<ID3D12RootSignatur
     unsafe { std::mem::transmute_copy(r) }
 }
 
-fn desc_c(r: &ID3D12RootSignature) -> D3D12_COMPUTE_PIPELINE_STATE_DESC {
+pub fn desc_c(r: &ID3D12RootSignature) -> D3D12_COMPUTE_PIPELINE_STATE_DESC {
     D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: emprestada(r), CS: codigo_de(CS), ..Default::default() }
 }
 
-fn desc_g(r: &ID3D12RootSignature) -> D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+pub fn desc_g(r: &ID3D12RootSignature) -> D3D12_GRAPHICS_PIPELINE_STATE_DESC {
     let mut d = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         pRootSignature: emprestada(r),
         VS: codigo_de(VS),
@@ -310,7 +310,7 @@ fn biblioteca(d: &ID3D12Device1, raiz: &ID3D12RootSignature, psos: [&ID3D12Pipel
             p.nota("referências depois da biblioteca", HRESULT((contagem(&marca) - antes) as i32));
             Ok::<_, String>(())
         };
-        let bib = cache::biblioteca(d, &[]);
+        let bib = fruki_d3d12::biblioteca(d, Vec::new());
         p.nota("biblioteca vazia", codigo(&bib));
         if codigo(&bib) == DXGI_ERROR_UNSUPPORTED {
             return Ok(None);
@@ -434,7 +434,7 @@ fn com_cache(criar: Criar, pasta: &Path, certa: &[Vec<u8>; 2]) -> R<()> {
     // SAFETY: bytes nossos.
     let raiz: ID3D12RootSignature = unsafe { d.CreateRootSignature(0, CS) }.map_err(no("assinatura"))?;
     let vez = |o: &str, quer: &dyn Fn(&Origem) -> bool, contas: (u32, u32)| -> R<Vec<u8>> {
-        let mut c = Cache::abrir(&d, chave.clone(), pasta).map_err(no("cache"))?;
+        let mut c = Cache::abrir(&d, chave.clone(), pasta);
         let t = Instant::now();
         let a = c.computacao(&d, "encher", &desc_c(&raiz)).map_err(no("cache"))?;
         let b = c.grafico(&d, "pintar", &desc_g(&raiz)).map_err(no("cache"))?;
@@ -464,6 +464,23 @@ fn com_cache(criar: Criar, pasta: &Path, certa: &[Vec<u8>; 2]) -> R<()> {
     vez("de outro driver", &recusado("driver"), (0, 2))?;
     por(&montar(&chave, &[0x5a; 256]))?;
     vez("inteiro, mas não do driver", &recusado("o sistema recusou"), (0, 2))?;
+    // Bibliotecas boas, da mesma placa, mas de outro cache: uma com os nomes
+    // trocados entre si, outra com um nome que não é nosso.
+    let outra = |nomes: [PCWSTR; 2]| -> windows::core::Result<Vec<u8>> {
+        // SAFETY: objetos deste dispositivo, e um lugar do tamanho pedido.
+        unsafe {
+            let b = fruki_d3d12::biblioteca(&d, Vec::new())?;
+            b.StorePipeline(nomes[0], &d.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc_g(&raiz))?)?;
+            b.StorePipeline(nomes[1], &d.CreateComputePipelineState::<ID3D12PipelineState>(&desc_c(&raiz))?)?;
+            let mut v = vec![0; b.GetSerializedSize()];
+            b.Serialize(&mut v)?;
+            Ok(montar(&chave, &v))
+        }
+    };
+    por(&outra([w!("encher"), w!("pintar")]).map_err(no("cache"))?)?;
+    vez("de outro cache, nomes trocados", &|o| *o == Origem::Lido, (0, 0))?;
+    por(&outra([w!("nada"), w!("nenhum")]).map_err(no("cache"))?)?;
+    vez("de outro cache, outros nomes", &|o| *o == Origem::Lido, (0, 2))?;
     vez("de volta", &|o| *o == Origem::Lido, (2, 0))?;
     drop((raiz, d));
     certo(vivos() == 0, "cache: sobrou objeto vivo")

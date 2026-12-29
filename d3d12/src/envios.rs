@@ -147,13 +147,16 @@ impl Envios {
     }
 
     /// Põe na fila. `dados` traz todas as partes na ordem do D3D12, linhas sem
-    /// folga.
-    pub fn pedir(&mut self, chave: u64, classe: FrukiClass, desc: D3D12_RESOURCE_DESC, dados: Vec<u8>) -> std::result::Result<(), ErroEnvio> {
-        let (partes, pede, bytes) = self.medir(&desc).ok_or(ErroEnvio::Descricao)?;
+    /// folga. Recusado, eles voltam com o motivo: com a fila cheia é só pedir
+    /// de novo mais tarde.
+    pub fn pedir(&mut self, chave: u64, classe: FrukiClass, desc: D3D12_RESOURCE_DESC, dados: Vec<u8>) -> std::result::Result<(), (ErroEnvio, Vec<u8>)> {
+        let Some((partes, pede, bytes)) = self.medir(&desc) else { return Err((ErroEnvio::Descricao, dados)) };
         if dados.len() as u64 != pede {
-            return Err(ErroEnvio::Tamanho { veio: dados.len() as u64, pede });
+            return Err((ErroEnvio::Tamanho { veio: dados.len() as u64, pede }, dados));
         }
-        self.agenda.enqueue(FrukiUpload { key: chave, bytes, class: classe }).map_err(ErroEnvio::Fila)?;
+        if let Err(e) = self.agenda.enqueue(FrukiUpload { key: chave, bytes, class: classe }) {
+            return Err((ErroEnvio::Fila(e), dados));
+        }
         self.trabalhos.insert(chave, Trabalho { desc, partes, dados });
         Ok(())
     }

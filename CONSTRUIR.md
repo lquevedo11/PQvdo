@@ -37,9 +37,9 @@ Com as ferramentas da tabela, o mesmo commit dá o mesmo `fruki.exe`, byte a byt
 
 ## Origem desta branch
 
-Nasce do commit `4a8e882` da `fruki-core-original`, com o núcleo inteiro em `nucleo/`, hoje em `48db576`. Para conferir que ninguém mexeu nele, estes dois têm de ser iguais:
+Nasce do commit `4a8e882` da `fruki-core-original`, com o núcleo inteiro em `nucleo/`, hoje em `a62dc29`. Para conferir que ninguém mexeu nele, estes dois têm de ser iguais:
 
     git rev-parse HEAD:nucleo
-    git rev-parse 48db576^{tree}
+    git rev-parse a62dc29^{tree}
 
 Para trazer uma versão nova do núcleo: `git merge -X subtree=nucleo <commit>`.

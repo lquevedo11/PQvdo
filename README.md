@@ -48,6 +48,7 @@ O runtime **não** sabe que recurso cada lista usa (tabelas de descritores não 
 - Cria o recurso, passando pela `Politica` com a classe do pedido, e enche-o pela fila de cópia. No máximo `por_vez` bytes por chamada.
 - `complete` só depois de a placa **terminar** a cópia, e não no envio como o núcleo permite: até lá a chave não repete e ninguém recebe um recurso pela metade.
 - Sem lugar, ou sem memória, o pedido volta com `retry` e nada se perde. Recusado pelo D3D12, é entregue como erro e os outros seguem.
+- Com a fila cheia o `pedir` recusa e **devolve os dados**, para pedir de novo. O núcleo guarda um lugar para o essencial e um para o visível (com três ou mais), então os adiantados parados por pressão no PC não barram o que se vê.
 - O recurso chega em `COMMON`, sem precisar de barreira.
 
 Quem chama hoje é só o `conferir`. Um programa carregado faz as próprias cópias, e a Fruki não tem como saber a prioridade delas.
@@ -73,7 +74,7 @@ Limites: não há como saber pelo Windows que dois aparelhos são o mesmo, só q
 | Interface | Estado |
 |---|---|
 | `ID3D12Device1` | os três métodos, repassados ao sistema com os objetos dele. Num sistema que não a tem (Windows 10 antes da 1607) a criação do dispositivo falha com `E_NOINTERFACE`, em vez de anunciar o que não funcionaria |
-| `ID3D12PipelineLibrary` | inteira. Os bytes dados a `CreatePipelineLibrary` têm de durar o que durar a biblioteca, como no sistema: ele não copia. Se o driver não tem, o erro dele (`DXGI_ERROR_UNSUPPORTED`) chega ao programa |
+| `ID3D12PipelineLibrary` | inteira. Os bytes que o programa dá a `CreatePipelineLibrary` têm de durar o que durar a biblioteca, como no sistema: ele não copia, e a Fruki também não. Se o driver não tem, o erro dele (`DXGI_ERROR_UNSUPPORTED`) chega ao programa |
 | `ID3D12Device2` em diante, `ID3D12PipelineLibrary1` | recusadas com `E_NOINTERFACE` |
 
 - **Um dispositivo por placa.** Criar de novo com o primeiro ainda vivo devolve o mesmo objeto, com a política com que ele nasceu.
@@ -86,6 +87,8 @@ Limites: não há como saber pelo Windows que dois aparelhos são o mesmo, só q
 
 - A chave é a placa, a versão do driver e a da Fruki. Sem versão do driver não há cache. O Direct3D ainda recusa por conta própria o que for de outro driver, placa ou versão dele.
 - Arquivo de outra chave, cortado, estragado ou recusado pelo sistema nunca é erro: começa vazio e é trocado inteiro. A soma pega estrago, não má-fé.
+- Os bytes do nosso cache ficam presos à biblioteca do sistema (`fruki_d3d12::biblioteca`), e só somem quando ela sumir, mesmo que ele a segure além da nossa última referência.
+- Sem biblioteca no sistema, ou com cada leitura recusada, os pipelines são criados toda vez e nada mais muda.
 - O ganho de tempo **não foi medido** numa placa física.
 
 ## O que o runtime recusa

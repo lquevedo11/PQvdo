@@ -1,9 +1,9 @@
 //! Pede recursos de todo jeito aos envios da Fruki, lê de volta o que chegou à
 //! placa e compara byte a byte.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use fruki_contrato::{Admissao, Conta, Epocas, FrukiClass, FrukiHostState, Onde, Pedido, Politica};
@@ -22,11 +22,18 @@ const BUFFER: u64 = POR_VEZ * 5 / 2;
 /// Quantas vezes um adiantado ouve "agora não" antes de passar.
 const RECUSAS: u32 = 5;
 
-/// O livro de verdade, com a memória do PC sempre boa e algumas recusas.
+/// O livro de verdade, com a memória do PC como o teste quer e algumas recusas.
 struct Recusa {
     livro: Admissao,
+    estado: Mutex<FrukiHostState>,
     faltam: AtomicU32,
     ouvidas: AtomicU32,
+}
+
+impl Recusa {
+    fn nova(estado: FrukiHostState, faltam: u32) -> Arc<Self> {
+        Arc::new(Self { livro: Admissao::nova(0, 0), estado: Mutex::new(estado), faltam: AtomicU32::new(faltam), ouvidas: AtomicU32::new(0) })
+    }
 }
 
 impl Politica for Recusa {
@@ -38,7 +45,7 @@ impl Politica for Recusa {
         self.livro.colocar(p, medir)
     }
     fn pc(&self, _: &dyn Fn() -> Conta) -> FrukiHostState {
-        FrukiHostState::Healthy
+        *self.estado.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn criado(&self, p: &Pedido, onde: Onde) {
         self.livro.criado(p, onde);
@@ -195,25 +202,25 @@ fn pedidos() -> Vec<(FrukiClass, D3D12_RESOURCE_DESC)> {
 
 pub fn conferir() -> Result<(), String> {
     let erro = |e: windows::core::Error| format!("envios: {e}");
-    let livro = Arc::new(Recusa { livro: Admissao::nova(0, 0), faltam: AtomicU32::new(RECUSAS), ouvidas: AtomicU32::new(0) });
+    let livro = Recusa::nova(FrukiHostState::Healthy, RECUSAS);
     let disp = envolver(placa::dispositivo()?, Box::new(livro.clone())).map_err(erro)?;
     let mut e = Envios::novo(&disp, BUFFER, POR_VEZ, 64).map_err(erro)?;
 
     let todos = pedidos();
     for (i, (classe, d)) in todos.iter().enumerate() {
-        e.pedir(i as u64, *classe, *d, dados(i as u64, bytes(d))).map_err(|x| format!("envios: pedido {i}: {x:?}"))?;
+        e.pedir(i as u64, *classe, *d, dados(i as u64, bytes(d))).map_err(|(x, _)| format!("envios: pedido {i}: {x:?}"))?;
     }
     // O que não pode entrar.
     let b = |n| desc(D3D12_RESOURCE_DIMENSION_BUFFER, n, 1, 1, 1, DXGI_FORMAT_UNKNOWN);
     let grande = (POR_VEZ + 1) as usize;
-    certo(matches!(e.pedir(0, FrukiClass::Visible, b(4), vec![0; 4]), Err(ErroEnvio::Fila(FrukiQueueError::Duplicate))), "aceitou chave repetida")?;
-    certo(matches!(e.pedir(900, FrukiClass::Visible, b(4), vec![0; 3]), Err(ErroEnvio::Tamanho { veio: 3, pede: 4 })), "aceitou dados curtos")?;
-    certo(matches!(e.pedir(901, FrukiClass::Visible, b(grande as u64), vec![0; grande]), Err(ErroEnvio::Fila(FrukiQueueError::ExceedsMaximumTransfer))), "aceitou maior que o limite")?;
+    certo(matches!(e.pedir(0, FrukiClass::Visible, b(4), vec![0; 4]), Err((ErroEnvio::Fila(FrukiQueueError::Duplicate), _))), "aceitou chave repetida")?;
+    certo(matches!(e.pedir(900, FrukiClass::Visible, b(4), vec![0; 3]), Err((ErroEnvio::Tamanho { veio: 3, pede: 4 }, _))), "aceitou dados curtos")?;
+    certo(matches!(e.pedir(901, FrukiClass::Visible, b(grande as u64), vec![0; grande]), Err((ErroEnvio::Fila(FrukiQueueError::ExceedsMaximumTransfer), _))), "aceitou maior que o limite")?;
     let alvo = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..todos[0].1 };
-    certo(matches!(e.pedir(902, FrukiClass::Visible, alvo, vec![]), Err(ErroEnvio::Descricao)), "aceitou um alvo")?;
+    certo(matches!(e.pedir(902, FrukiClass::Visible, alvo, vec![]), Err((ErroEnvio::Descricao, _))), "aceitou um alvo")?;
     // E um que só o D3D12 recusa, na hora de criar: não pode parar os outros.
     let torto = D3D12_RESOURCE_DESC { Alignment: 12_345, ..b(64) };
-    e.pedir(903, FrukiClass::Visible, torto, vec![7; 64]).map_err(|x| format!("envios: {x:?}"))?;
+    e.pedir(903, FrukiClass::Visible, torto, vec![7; 64]).map_err(|(x, _)| format!("envios: {x:?}"))?;
 
     let comeco = Instant::now();
     let (mut prontos, mut ordem) = (HashMap::new(), Vec::new());
@@ -271,10 +278,77 @@ pub fn conferir() -> Result<(), String> {
         certo(veio == dados(i as u64, bytes(d)), &format!("o recurso {i} chegou diferente"))?;
     }
     // A chave volta a valer depois de entregue; e soltar tudo com uma cópia no meio.
-    e.pedir(0, FrukiClass::Essential, b(1000), dados(0, 1000)).map_err(|x| format!("envios: {x:?}"))?;
+    e.pedir(0, FrukiClass::Essential, b(1000), dados(0, 1000)).map_err(|(x, _)| format!("envios: {x:?}"))?;
     e.quadro().map_err(erro)?;
     drop((e, prontos, porta, disp));
     certo(vivos() == 0 && livro.livro.vivos() == 0, "sobrou recurso vivo")?;
     println!("envios: {} recursos idênticos em {vezes} lotes de até {} KB, {adiados} adiados, 1 recusado, 0 vivos", todos.len(), maior >> 10);
+    sob_pressao()
+}
+
+/// Com a memória do PC apertada, os adiantados lotam a fila e param. O que se vê
+/// ainda tem de entrar e chegar, e nada recusado ou adiado pode se perder.
+fn sob_pressao() -> Result<(), String> {
+    use FrukiClass::{Essential, Prefetch, Visible};
+    const VAGAS: usize = 8;
+    let erro = |e: windows::core::Error| format!("envios sob pressão: {e}");
+    let feitio = |c: u64| desc(D3D12_RESOURCE_DIMENSION_BUFFER, 50_000 + 777 * c, 1, 1, 1, DXGI_FORMAT_UNKNOWN);
+    for estado in [FrukiHostState::Constrained, FrukiHostState::Recovering, FrukiHostState::Unknown] {
+        let livro = Recusa::nova(estado, 0);
+        let disp = envolver(placa::dispositivo()?, Box::new(livro.clone())).map_err(erro)?;
+        let mut e = Envios::novo(&disp, BUFFER, POR_VEZ, VAGAS).map_err(erro)?;
+        let (mut prontos, mut ordem, mut fora) = (HashMap::new(), Vec::new(), VecDeque::new());
+        // Dez adiantados e, com a fila já lotada deles, os urgentes.
+        let todos: Vec<_> = (0..10).map(|c| (c, Prefetch)).chain([(10, Visible), (11, Visible), (12, Essential)]).collect();
+        for &(c, classe) in &todos {
+            match e.pedir(c, classe, feitio(c), dados(c, feitio(c).Width as usize)) {
+                Ok(()) => {}
+                Err((ErroEnvio::Fila(FrukiQueueError::Full), d)) => fora.push_back((c, classe, d)),
+                Err((x, _)) => return Err(format!("envios sob pressão: pedido {c}: {x:?}")),
+            }
+        }
+        let recusados: Vec<_> = fora.iter().map(|x| x.0).collect();
+        certo(recusados == [6, 7, 8, 9, 11], &format!("com {estado:?} a fila recusou {recusados:?}"))?;
+        let mut andar = |e: &mut Envios, fora: &mut VecDeque<(u64, FrukiClass, Vec<u8>)>, ate: usize| -> Result<usize, String> {
+            let (comeco, mut adiados) = (Instant::now(), 0);
+            while prontos.len() < ate {
+                certo(comeco.elapsed() < Duration::from_secs(20), "sob pressão: não terminou em 20 s")?;
+                let passo = e.quadro().map_err(erro)?;
+                adiados += passo.adiados;
+                for x in passo.entregas {
+                    ordem.push(x.chave);
+                    certo(prontos.insert(x.chave, x.recurso.map_err(erro)?).is_none(), "sob pressão: entregou duas vezes")?;
+                }
+                for _ in 0..fora.len() {
+                    let Some((c, classe, d)) = fora.pop_front() else { break };
+                    match e.pedir(c, classe, feitio(c), d) {
+                        Ok(()) => {}
+                        Err((ErroEnvio::Fila(FrukiQueueError::Full), d)) => fora.push_back((c, classe, d)),
+                        Err((x, _)) => return Err(format!("envios sob pressão: de novo {c}: {x:?}")),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(adiados)
+        };
+        andar(&mut e, &mut fora, 3)?;
+        for _ in 0..20 {
+            let p = e.quadro().map_err(erro)?;
+            certo(p.enviados == 0 && p.entregas.is_empty(), "sob pressão: um adiantado andou")?;
+        }
+        certo(e.pendentes() == VAGAS - 2 && fora.len() == 4, "sob pressão: os adiantados saíram do lugar")?;
+        // A pressão passa, e a política ainda diz "agora não" algumas vezes.
+        livro.faltam.store(RECUSAS, Relaxed);
+        *livro.estado.lock().unwrap_or_else(PoisonError::into_inner) = FrukiHostState::Healthy;
+        let adiados = andar(&mut e, &mut fora, todos.len())?;
+        certo(adiados as u32 >= RECUSAS && livro.ouvidas.load(Relaxed) == RECUSAS, "sob pressão: o adiado não voltou")?;
+        certo(ordem[..3] == [12, 10, 11] && ordem.len() == todos.len() && fora.is_empty() && e.pendentes() == 0, "sob pressão: ordem ou conta errada")?;
+        for &(c, _) in &todos {
+            certo(ler(&disp, &prontos[&c]).map_err(erro)? == dados(c, feitio(c).Width as usize), &format!("sob pressão: o recurso {c} chegou diferente"))?;
+        }
+        drop((e, prontos, disp));
+        certo(vivos() == 0 && livro.livro.vivos() == 0, "sob pressão: sobrou recurso vivo")?;
+    }
+    println!("envios sob pressão: urgentes entram com a fila lotada, 5 recusados e {RECUSAS} adiados voltam, 13 de 13 idênticos, 3 estados da RAM");
     Ok(())
 }
