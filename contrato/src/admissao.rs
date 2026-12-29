@@ -338,7 +338,7 @@ mod testes {
     }
 
     #[test]
-    fn so_deixa_de_contar_quando_os_tres_contadores_mostram() {
+    fn so_deixa_de_contar_apos_a_liberacao_real() {
         let mut t = Transbordo::default();
         let mut agora = 0;
         let mut medir = |t: &mut Transbordo, c: Conta| {
@@ -364,15 +364,16 @@ mod testes {
         ] {
             assert_eq!(medir(&mut t, c).1, 100, "{c:?}");
         }
-        assert_eq!(medir(&mut t, certo).1, 0);
+        assert_eq!(medir(&mut t, certo).1, 100);
         // Uma medida perdida não dá crédito nem esquece o que já se sabia.
         medir(&mut t, Conta { pc: None, ..certo });
         assert_eq!(t.reservar(2, MIB, ALINHAMENTO, 1750, FrukiHostState::Healthy), Err(fruki_core::fruki_spill::FrukiSpillError::Unknown));
         let (em, falta) = medir(&mut t, certo);
-        assert_eq!(falta, 0);
+        assert_eq!(falta, 100);
         assert!(t.reservar(2, MIB, ALINHAMENTO, em, FrukiHostState::Unknown).is_err());
         t.liberado(1);
         assert_eq!(t.vivos(), 0);
+        assert_eq!(t.por_aparecer(), 0);
     }
 
     #[test]
