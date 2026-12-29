@@ -5,15 +5,20 @@
 #![forbid(unsafe_code)]
 
 mod admissao;
+mod anel;
 
 pub use admissao::Admissao;
+pub use anel::Anel;
+pub use fruki_core::fruki_memory::{FrukiClass, FrukiHostState};
 
 use fruki_core::fruki_memory::FrukiHostMemory;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Muda quando um campo ou método muda de sentido ou some.
-pub const VERSAO: u32 = 1;
+///
+/// 2: `Pedido::classe`, `colocar` pode adiar, e `pc`.
+pub const VERSAO: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Onde {
@@ -41,6 +46,9 @@ pub struct Pedido {
     pub id: u64,
     pub bytes: u64,
     pub uso: Uso,
+    /// O que o programa cria é sempre `Visible`: ele não diz mais que isso. As
+    /// outras classes vêm de quem pede por [`FrukiClass`], como os envios.
+    pub classe: FrukiClass,
 }
 
 /// A memória como o sistema a conta agora, em bytes.
@@ -84,7 +92,14 @@ pub trait Politica: Send + Sync {
     ///
     /// `medir` pergunta ao sistema na hora. Fica com quem decide porque a
     /// medida e o que já foi confirmado têm de ser lidos sob a mesma trava.
-    fn colocar(&self, pedido: &Pedido, medir: &dyn Fn() -> Conta) -> Onde;
+    ///
+    /// `None` é "agora não", e só vale para `Prefetch`: nada foi reservado, e
+    /// quem pediu tenta de novo depois. Para o resto conta como a placa.
+    fn colocar(&self, pedido: &Pedido, medir: &dyn Fn() -> Conta) -> Option<Onde>;
+    /// Como está a memória do PC. Sem saber, ninguém adianta trabalho.
+    fn pc(&self, _medir: &dyn Fn() -> Conta) -> FrukiHostState {
+        FrukiHostState::Unknown
+    }
     /// Todo recurso com memória própria e todo bloco, com o lugar em que ficou
     /// de fato: se o sistema recusar o PC, a resposta aqui é a placa.
     fn criado(&self, _pedido: &Pedido, _onde: Onde) {}
@@ -100,14 +115,17 @@ pub trait Politica: Send + Sync {
 pub struct NaPlaca;
 
 impl Politica for NaPlaca {
-    fn colocar(&self, _: &Pedido, _: &dyn Fn() -> Conta) -> Onde {
-        Onde::Placa
+    fn colocar(&self, _: &Pedido, _: &dyn Fn() -> Conta) -> Option<Onde> {
+        Some(Onde::Placa)
     }
 }
 
 impl<P: Politica + ?Sized> Politica for std::sync::Arc<P> {
-    fn colocar(&self, pedido: &Pedido, medir: &dyn Fn() -> Conta) -> Onde {
+    fn colocar(&self, pedido: &Pedido, medir: &dyn Fn() -> Conta) -> Option<Onde> {
         (**self).colocar(pedido, medir)
+    }
+    fn pc(&self, medir: &dyn Fn() -> Conta) -> FrukiHostState {
+        (**self).pc(medir)
     }
     fn criado(&self, pedido: &Pedido, onde: Onde) {
         (**self).criado(pedido, onde);
@@ -150,8 +168,11 @@ impl Protegida {
 }
 
 impl Politica for Protegida {
-    fn colocar(&self, pedido: &Pedido, medir: &dyn Fn() -> Conta) -> Onde {
-        self.com(Onde::Placa, |p| p.colocar(pedido, medir))
+    fn colocar(&self, pedido: &Pedido, medir: &dyn Fn() -> Conta) -> Option<Onde> {
+        self.com(Some(Onde::Placa), |p| p.colocar(pedido, medir))
+    }
+    fn pc(&self, medir: &dyn Fn() -> Conta) -> FrukiHostState {
+        self.com(FrukiHostState::Unknown, |p| p.pc(medir))
     }
     fn criado(&self, pedido: &Pedido, onde: Onde) {
         self.com((), |p| p.criado(pedido, onde));
@@ -215,17 +236,17 @@ mod testes {
     fn um_panico_desliga_a_politica_e_deixa_tudo_na_placa() {
         struct Ruim;
         impl Politica for Ruim {
-            fn colocar(&self, p: &Pedido, _: &dyn Fn() -> Conta) -> Onde {
+            fn colocar(&self, p: &Pedido, _: &dyn Fn() -> Conta) -> Option<Onde> {
                 assert!(p.bytes < 10, "de propósito");
-                Onde::Pc
+                Some(Onde::Pc)
             }
         }
         let p = Protegida::nova(Box::new(Ruim));
-        let pedido = |bytes| Pedido { id: 1, bytes, uso: Uso::Buffer };
-        assert_eq!(p.colocar(&pedido(1), &Conta::default), Onde::Pc);
-        assert_eq!(p.colocar(&pedido(10), &Conta::default), Onde::Placa);
+        let pedido = |bytes| Pedido { id: 1, bytes, uso: Uso::Buffer, classe: FrukiClass::Visible };
+        assert_eq!(p.colocar(&pedido(1), &Conta::default), Some(Onde::Pc));
+        assert_eq!(p.colocar(&pedido(10), &Conta::default), Some(Onde::Placa));
         assert!(p.desligada());
-        assert_eq!(p.colocar(&pedido(1), &Conta::default), Onde::Placa);
+        assert_eq!(p.colocar(&pedido(1), &Conta::default), Some(Onde::Placa));
     }
 
     #[test]

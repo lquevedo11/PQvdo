@@ -10,6 +10,8 @@ use crate::{Conta, Onde, Pedido, Politica};
 
 /// Entre duas medidas. O livro da `fruki-core` já desconta o que nasce no meio.
 const MEDIR_A_CADA_MS: u64 = 10;
+/// O intervalo que o `FrukiHostGuard` aceita entre duas amostras do PC.
+const PC_A_CADA_MS: u64 = 250;
 /// O alinhamento padrão de um recurso do D3D12.
 const ALINHAMENTO: u64 = 64 << 10;
 
@@ -86,21 +88,34 @@ impl Admissao {
 }
 
 impl Politica for Admissao {
-    fn colocar(&self, p: &Pedido, medir: &dyn Fn() -> Conta) -> Onde {
+    fn colocar(&self, p: &Pedido, medir: &dyn Fn() -> Conta) -> Option<Onde> {
         let agora = self.agora();
         let d = &mut *self.dentro();
         let velha = d.medido_em.is_none_or(|em| agora - em >= MEDIR_A_CADA_MS);
         if velha {
             d.medir(agora, self.essencial, self.externa, medir);
         }
-        let mut r = d.reservar(p, FrukiClass::Visible, agora);
+        let mut r = d.reservar(p, p.classe, agora);
         if r == Err(FrukiMemoryError::BudgetExceeded) && !velha {
             // Pode ter sido solta memória desde a última medida.
             d.medir(agora, self.essencial, self.externa, medir);
-            r = d.reservar(p, FrukiClass::Visible, agora);
+            r = d.reservar(p, p.classe, agora);
+        }
+        if r.is_err() && p.classe == FrukiClass::Prefetch {
+            // Adiantar trabalho não vale tirar o lugar de ninguém: espera.
+            return None;
         }
         let falta_no_pc = matches!(d.pc.state(agora), FrukiHostState::Constrained | FrukiHostState::Recovering);
-        if r == Err(FrukiMemoryError::BudgetExceeded) && !d.unificada && !falta_no_pc { Onde::Pc } else { Onde::Placa }
+        Some(if r == Err(FrukiMemoryError::BudgetExceeded) && !d.unificada && !falta_no_pc { Onde::Pc } else { Onde::Placa })
+    }
+
+    fn pc(&self, medir: &dyn Fn() -> Conta) -> FrukiHostState {
+        let agora = self.agora();
+        let d = &mut *self.dentro();
+        if d.medido_em.is_none_or(|em| agora - em >= PC_A_CADA_MS) {
+            d.medir(agora, self.essencial, self.externa, medir);
+        }
+        d.pc.state(agora)
     }
 
     fn criado(&self, p: &Pedido, onde: Onde) {
@@ -150,7 +165,7 @@ mod testes {
         Conta { orcamento: 5120 * MIB, usado: usado_mib * MIB, pc: Some(pc), ..Default::default() }
     }
     fn textura(id: u64, mib: u64) -> Pedido {
-        Pedido { id, bytes: mib * MIB, uso: Uso::Textura }
+        Pedido { id, bytes: mib * MIB, uso: Uso::Textura, classe: FrukiClass::Visible }
     }
 
     #[test]
@@ -160,7 +175,7 @@ mod testes {
         let medir = || conta(usado.get());
         let mut na_placa = Vec::new();
         for id in 1..=100 {
-            let onde = a.colocar(&textura(id, 100), &medir);
+            let onde = a.colocar(&textura(id, 100), &medir).unwrap();
             if onde == Onde::Placa {
                 usado.set(usado.get() + 100);
                 na_placa.push(id);
@@ -175,7 +190,7 @@ mod testes {
         }
         assert_eq!(a.vivos(), 0);
         usado.set(1024);
-        assert_eq!(a.colocar(&textura(101, 100), &medir), Onde::Placa);
+        assert_eq!(a.colocar(&textura(101, 100), &medir), Some(Onde::Placa));
         a.desfeito(101);
         assert_eq!(a.vivos(), 0);
     }
@@ -184,9 +199,9 @@ mod testes {
     fn mede_de_novo_antes_de_mandar_para_o_pc() {
         let a = Admissao::nova(0, 0);
         let usado = Cell::new(5000);
-        assert_eq!(a.colocar(&textura(1, 100), &|| conta(usado.get())), Onde::Pc);
+        assert_eq!(a.colocar(&textura(1, 100), &|| conta(usado.get())), Some(Onde::Pc));
         usado.set(1000);
-        assert_eq!(a.colocar(&textura(2, 100), &|| conta(usado.get())), Onde::Placa);
+        assert_eq!(a.colocar(&textura(2, 100), &|| conta(usado.get())), Some(Onde::Placa));
     }
 
     #[test]
@@ -194,14 +209,14 @@ mod testes {
         let cheio = conta(5000);
         let pobre = FrukiHostMemory { physical_free: 100 * MIB, ..cheio.pc.unwrap() };
         for c in [Conta { unificada: true, ..cheio }, Conta { pc: Some(pobre), ..cheio }, Conta { orcamento: 0, ..cheio }] {
-            assert_eq!(Admissao::nova(0, 0).colocar(&textura(1, 100), &|| c), Onde::Placa, "{c:?}");
+            assert_eq!(Admissao::nova(0, 0).colocar(&textura(1, 100), &|| c), Some(Onde::Placa), "{c:?}");
         }
     }
 
     #[test]
     fn o_que_nasce_a_forca_entra_na_conta_quando_cabe() {
         let a = Admissao::nova(0, 0);
-        let alvo = |id, mib| Pedido { id, bytes: mib * MIB, uso: Uso::Alvo };
+        let alvo = |id, mib| Pedido { id, bytes: mib * MIB, uso: Uso::Alvo, classe: FrukiClass::Visible };
         // Antes de qualquer medida não há livro, e nada quebra.
         a.criado(&alvo(1, 10), Onde::Placa);
         a.liberado(1);
@@ -209,6 +224,30 @@ mod testes {
         a.criado(&textura(2, 1), Onde::Placa);
         a.criado(&alvo(3, 3000), Onde::Placa);
         assert_eq!(a.vivos(), 2);
-        assert_eq!(a.colocar(&textura(4, 1000), &|| conta(1024 + 3001)), Onde::Pc, "o alvo já ocupa o lugar");
+        assert_eq!(a.colocar(&textura(4, 1000), &|| conta(1024 + 3001)), Some(Onde::Pc), "o alvo já ocupa o lugar");
+    }
+
+    #[test]
+    fn adiantado_espera_e_nao_ocupa_o_livro() {
+        let a = Admissao::nova(0, 0);
+        let usado = Cell::new(5000);
+        let medir = || conta(usado.get());
+        let antes = |id, mib| Pedido { classe: FrukiClass::Prefetch, ..textura(id, mib) };
+        assert_eq!(a.colocar(&antes(1, 100), &medir), None);
+        assert_eq!(a.vivos(), 0);
+        // O mesmo tamanho, visível, tem para onde ir.
+        assert_eq!(a.colocar(&textura(2, 100), &medir), Some(Onde::Pc));
+        usado.set(1000);
+        assert_eq!(a.colocar(&antes(3, 100), &medir), Some(Onde::Placa));
+        a.criado(&antes(3, 100), Onde::Placa);
+        assert_eq!(a.vivos(), 1);
+    }
+
+    #[test]
+    fn o_estado_do_pc_vem_de_uma_medida() {
+        let falta = |c: Conta| Conta { pc: c.pc.map(|p| FrukiHostMemory { physical_free: 100 * MIB, ..p }), ..c };
+        assert_eq!(Admissao::nova(0, 0).pc(&|| conta(0)), FrukiHostState::Healthy);
+        assert_eq!(Admissao::nova(0, 0).pc(&|| falta(conta(0))), FrukiHostState::Constrained);
+        assert_eq!(Admissao::nova(0, 0).pc(&|| Conta { pc: None, ..conta(0) }), FrukiHostState::Unknown);
     }
 }

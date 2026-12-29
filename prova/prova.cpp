@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d12.h>
+#include <xinput.h>
 #include "cena.h"
 
 extern "C" __declspec(dllimport) void fruki_relato(UINT largura, UINT altura, UINT passo, const void* pontos);
@@ -12,6 +13,10 @@ extern "C" __declspec(dllimport) void fruki_relato(UINT largura, UINT altura, UI
 extern "C" __declspec(dllimport) void fruki_tamanho(UINT* largura, UINT* altura);
 // Põe a imagem, em COPY_SOURCE, na janela de quem carregou. Zero: acabou.
 extern "C" __declspec(dllimport) int fruki_apresentar(ID3D12CommandQueue* fila, ID3D12Resource* imagem);
+// A placa em que desenhar; emprestada, e nula para a primeira do sistema.
+extern "C" __declspec(dllimport) IUnknown* fruki_placa();
+// O que o módulo, no lugar de um jogo, viu do controle neste quadro.
+extern "C" __declspec(dllimport) void fruki_controle(DWORD resposta, const XINPUT_STATE* estado);
 extern "C" int _fltused = 0;
 extern "C" void* memset(void* d, int v, size_t n) { for (size_t i = 0; i < n; i++) ((volatile BYTE*)d)[i] = (BYTE)v; return d; }
 extern "C" void* memcpy(void* d, const void* o, size_t n) { for (size_t i = 0; i < n; i++) ((volatile BYTE*)d)[i] = ((const BYTE*)o)[i]; return d; }
@@ -150,9 +155,10 @@ static int prova(ID3D12Device* d, HANDLE evento) {
 
     CRIA(ID3D12GraphicsCommandList, l, CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, aloc, encher, SAI(l)));
     SIM(l->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT);
+    float extra = 0;
     for (UINT q = 0;; q++) {
         if (q) { OK(aloc->Reset()); OK(l->Reset(aloc, encher)); }
-        struct { UINT semente; float giro; UINT lado, sobra; } k = {77 + (q < 2 ? q : 0), q < 2 ? 0.4f + q : q * 0.01f, L / 8, 0};
+        struct { UINT semente; float giro; UINT lado, sobra; } k = {77 + (q < 2 ? q : 0), q < 2 ? 0.4f + q : q * 0.01f + extra, L / 8, 0};
         // Computação: enche as cores.
         D3D12_RESOURCE_BARRIER b = vira(cores, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         l->ResourceBarrier(1, &b);
@@ -192,7 +198,13 @@ static int prova(ID3D12Device* d, HANDLE evento) {
         SIM(WaitForSingleObject(evento, 20000) == WAIT_OBJECT_0);
         SIM(cerca->GetCompletedValue() == 2 + q); OK(d->GetDeviceRemovedReason());
         if (!segue) return 0;
-        if (q >= 2) continue;
+        if (q >= 2) {
+            // O direcional esquerdo gira a cena.
+            XINPUT_STATE x = {}; DWORD r = XInputGetState(0, &x);
+            fruki_controle(r, &x);
+            extra += x.Gamepad.sThumbLX * (0.1f / 32768);
+            continue;
+        }
         const void* pontos = nullptr; OK(volta->Map(0, nullptr, (void**)&pontos));
         fruki_relato(L, A, fa.Footprint.RowPitch, pontos);
         D3D12_RANGE nao = {0, 0}; volta->Unmap(0, &nao);
@@ -202,7 +214,7 @@ static int prova(ID3D12Device* d, HANDLE evento) {
 extern "C" int Principal() {
     fruki_tamanho(&L, &A);
     ID3D12Device* d = nullptr;
-    OK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)));
+    OK(D3D12CreateDevice(fruki_placa(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)));
     HANDLE evento = CreateEventW(nullptr, FALSE, FALSE, nullptr); SIM(evento);
     int r = prova(d, evento);
     CloseHandle(evento); d->Release();

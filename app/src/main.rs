@@ -5,12 +5,25 @@ mod conferir;
 #[cfg(windows)]
 mod ensaio;
 #[cfg(windows)]
+mod enviar;
+#[cfg(windows)]
 mod janela;
 #[cfg(windows)]
 mod painel;
+#[cfg(windows)]
+mod placa;
 
 fn main() -> std::process::ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let qual = args.iter().position(|a| a == "--placa").map(|i| args.drain(i..args.len().min(i + 2)).nth(1).unwrap_or_default());
+    #[cfg(windows)]
+    if matches!(args.first().map(String::as_str), Some("conferir" | "janela" | "ensaio"))
+        && let Err(e) = placa::escolher(qual.as_deref())
+    {
+        return conferir::sair(Err(e));
+    }
+    #[cfg(not(windows))]
+    drop(qual);
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         #[cfg(windows)]
         ["conferir"] => conferir::tudo(None),
@@ -30,7 +43,8 @@ fn main() -> std::process::ExitCode {
                  fruki conferir [pasta]   desenha a cena de prova pelo D3D12 do sistema e pela Fruki, e compara\n  \
                  fruki janela             a cena numa janela, com o menu (F9 e F10)\n  \
                  fruki ensaio <pasta>     usa o menu sozinho, confere o efeito e guarda as telas\n  \
-                 fruki --version",
+                 fruki --version\n\n\
+                 --placa <parte do nome>  escolhe a placa; sem isto, a de maior desempenho",
                 env!("CARGO_PKG_VERSION")
             );
             std::process::ExitCode::from(2)

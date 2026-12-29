@@ -9,11 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use fruki_carregador::{Modulo, Nome};
 use fruki_contrato::{Admissao, Conta, Epocas, Onde, Pedido, Politica};
-use crate::janela;
+use crate::{ensaio, enviar, janela, placa};
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LoadLibraryExW};
 use windows::core::{HSTRING, PCSTR};
 
@@ -66,9 +63,9 @@ struct Fixa {
 }
 
 impl Politica for Fixa {
-    fn colocar(&self, _: &Pedido, _: &dyn Fn() -> Conta) -> Onde {
+    fn colocar(&self, _: &Pedido, _: &dyn Fn() -> Conta) -> Option<Onde> {
         self.contas.pedidos.fetch_add(1, Relaxed);
-        self.onde
+        Some(self.onde)
     }
     fn criado(&self, p: &Pedido, onde: Onde) {
         self.contas.criados.fetch_add(1, Relaxed);
@@ -95,6 +92,11 @@ pub fn rodar(nome: &str, runtime: bool) -> Result<Vec<Vec<u8>>, String> {
         ("fruki.dll", Nome::Texto("fruki_relato")) => Some(relato as *const c_void as u64),
         ("fruki.dll", Nome::Texto("fruki_tamanho")) => Some(janela::tamanho as *const c_void as u64),
         ("fruki.dll", Nome::Texto("fruki_apresentar")) => Some(janela::apresentar as *const c_void as u64),
+        ("fruki.dll", Nome::Texto("fruki_placa")) => Some(placa::para_o_modulo as *const c_void as u64),
+        ("fruki.dll", Nome::Texto("fruki_controle")) => Some(ensaio::controle_visto as *const c_void as u64),
+        // O módulo só tem o controle que a Fruki mostra. A lib do SDK pode ligar
+        // a função pelo nome ou pelo número.
+        ("xinput1_4.dll", Nome::Texto("XInputGetState") | Nome::Ordinal(2)) => Some(fruki_entrada::xinput_get_state as *const c_void as u64),
         ("d3d12.dll", Nome::Texto(f)) if runtime => fruki_d3d12::nomes(f),
         ("d3d12.dll", Nome::Ordinal(n)) if runtime => fruki_d3d12::ordinal(n).and_then(fruki_d3d12::nomes),
         ("d3d12.dll" | "kernel32.dll", f) => do_sistema(dll, f),
@@ -113,26 +115,7 @@ pub fn rodar(nome: &str, runtime: bool) -> Result<Vec<Vec<u8>>, String> {
     Ok(imagens)
 }
 
-fn placa() -> Option<(String, bool)> {
-    use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE};
-    let mut d: Option<ID3D12Device> = None;
-    let mut a = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-    // SAFETY: consultas.
-    unsafe {
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut d).ok()?;
-        let d = d?;
-        d.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut a).cast(), size_of_val(&a) as u32).ok()?;
-        let nome = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(d.GetAdapterLuid()))
-            .and_then(|p| p.GetDesc1())
-            .map_or("sem nome no DXGI".to_owned(), |i| String::from_utf16_lossy(&i.Description));
-        Some((nome.trim_end_matches('\0').to_owned(), a.UMA.as_bool()))
-    }
-}
-
 fn conferir(saida: Option<&Path>) -> Result<(), String> {
-    let (nome, unificada) = placa().ok_or("nenhuma placa com Direct3D 12 aqui")?;
-    println!("placa: {nome}{}", if unificada { " (memória unificada)" } else { "" });
     let certa = rodar("sistema", false)?;
     let varia = certa[0] != certa[1] && certa[0][certa[0].len() / 2..].chunks(4).any(|p| p != &certa[0][certa[0].len() - 4..]);
     if !varia {
@@ -181,7 +164,7 @@ fn conferir(saida: Option<&Path>) -> Result<(), String> {
         return Err("fruki, livro do núcleo: imagem ou contas não batem".to_owned());
     }
     println!("fruki, livro do núcleo: imagem idêntica, livro zerado");
-    Ok(())
+    enviar::conferir()
 }
 
 pub fn tudo(saida: Option<&Path>) -> ExitCode {

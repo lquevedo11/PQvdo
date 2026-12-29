@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use fruki_contrato::{Onde, Pedido, Politica, Uso};
+use fruki_contrato::{FrukiClass, Onde, Pedido, Politica, Uso};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -111,20 +111,26 @@ fn uso(d: &D3D12_RESOURCE_DESC) -> Uso {
 }
 
 /// Um recurso com memória própria. `criar_em` cria com as propriedades dadas.
+/// `None` só para `Prefetch`, quando a política prefere esperar.
 pub(crate) fn proprio(
     nucleo: &Arc<Nucleo>,
     disp: ID3D12Device,
     p: &D3D12_HEAP_PROPERTIES,
     f: D3D12_HEAP_FLAGS,
     d: &D3D12_RESOURCE_DESC,
+    classe: FrukiClass,
     criar_em: impl Fn(&D3D12_HEAP_PROPERTIES, *const GUID, *mut *mut c_void) -> HRESULT,
-) -> Result<ID3D12Resource> {
+) -> Result<Option<ID3D12Resource>> {
     // SAFETY: consulta com uma descrição do programa.
     let bytes = unsafe { nucleo.hosp.GetResourceAllocationInfo(0, std::slice::from_ref(d)) }.SizeInBytes;
-    let pedido = Pedido { id: novo_id(), bytes, uso: uso(d) };
+    let pedido = Pedido { id: novo_id(), bytes, uso: uso(d), classe };
     // Tamanho impossível: o sistema recusa logo abaixo, e a política nem vê.
     let pode = bytes != u64::MAX && deslocavel(p, f, d);
-    let quer = if pode { nucleo.politica.colocar(&pedido, &|| nucleo.conta()) } else { Onde::Placa };
+    let quer = match pode.then(|| nucleo.politica.colocar(&pedido, &|| nucleo.conta())) {
+        Some(Some(onde)) => onde,
+        Some(None) if classe == FrukiClass::Prefetch => return Ok(None),
+        _ => Onde::Placa,
+    };
     let no_pc = (quer == Onde::Pc).then(|| {
         let fora = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -146,7 +152,7 @@ pub(crate) fn proprio(
     };
     let do_pc = deslocado || !matches!(p.Type, D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_CUSTOM);
     let registro = Registro::novo(nucleo, pedido, if do_pc { Onde::Pc } else { Onde::Placa });
-    Ok(embrulhar(disp, hosp, Some(registro), deslocado))
+    Ok(Some(embrulhar(disp, hosp, Some(registro), deslocado)))
 }
 
 #[implement(ID3D12Heap, IFruki)]
@@ -168,7 +174,7 @@ pub(crate) fn bloco(nucleo: &Arc<Nucleo>, disp: ID3D12Device, hosp: ID3D12Heap) 
     // SAFETY: consulta.
     let d = unsafe { hosp.GetDesc() };
     let onde = if matches!(d.Properties.Type, D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK) { Onde::Pc } else { Onde::Placa };
-    let registro = Registro::novo(nucleo, Pedido { id: novo_id(), bytes: d.SizeInBytes, uso: Uso::Bloco }, onde);
+    let registro = Registro::novo(nucleo, Pedido { id: novo_id(), bytes: d.SizeInBytes, uso: Uso::Bloco, classe: FrukiClass::Visible }, onde);
     com_retorno!(
         Bloco { _registro: registro, hosp, disp, _vivo: Vivo::novo() }.into(),
         ID3D12Heap,

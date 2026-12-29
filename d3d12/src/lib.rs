@@ -11,10 +11,12 @@
 mod comum;
 mod apresenta;
 mod dispositivo;
+mod envios;
 mod fila;
 mod lista;
 mod recurso;
 
 pub use apresenta::{Apresentador, Feito, Painel};
 pub use comum::vivos;
+pub use envios::{Entrega, Envios, ErroEnvio, Passo};
 pub use dispositivo::{envolver, nomes, ordinal, usar_politica};

@@ -1,8 +1,8 @@
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use fruki_contrato::{NaPlaca, Politica, Protegida};
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, HANDLE, LUID};
+use fruki_contrato::{FrukiClass, NaPlaca, Politica, Protegida};
+use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, HANDLE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter3, IDXGIFactory4};
@@ -17,7 +17,7 @@ use crate::fila;
 #[implement(ID3D12Device, IFruki)]
 pub(crate) struct Dispositivo {
     pub hosp: ID3D12Device,
-    nucleo: Arc<Nucleo>,
+    pub nucleo: Arc<Nucleo>,
     _vivo: Vivo,
 }
 
@@ -180,8 +180,8 @@ impl ID3D12Device_Impl for Dispositivo_Impl {
     ) -> Result<()> {
         // SAFETY: descrições do programa, conforme o contrato.
         let (p, d) = unsafe { (&*p, &*d) };
-        let r = proprio(&self.nucleo, self.eu(), p, f, d, |p, g, s| no_hosp!(self.hosp, CreateCommittedResource, p, f, d, e, c, g, s))?;
-        entregar(r, riid, s)
+        let r = proprio(&self.nucleo, self.eu(), p, f, d, FrukiClass::Visible, |p, g, s| no_hosp!(self.hosp, CreateCommittedResource, p, f, d, e, c, g, s))?;
+        entregar(r.ok_or(E_OUTOFMEMORY)?, riid, s)
     }
     fn CreateHeap(&self, d: *const D3D12_HEAP_DESC, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
         let h = criar(|g, s| no_hosp!(self.hosp, CreateHeap, d, g, s))?;

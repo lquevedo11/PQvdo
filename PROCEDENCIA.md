@@ -2,11 +2,11 @@
 
 Escrito do zero para a Fruki. Nenhum arquivo, trecho, tabela, shader ou binário de Polar, VODKA, Tequila, Beddie ou outro port, nem de jogo.
 
-Fontes: a documentação pública do Direct3D 12 e do DXGI, o cabeçalho `d3d12.h` do SDK do Windows (usado para compilar a prova; não está aqui) e a especificação "PE Format" da Microsoft.
+Fontes: a documentação pública do Direct3D 12 e do DXGI, o cabeçalho `d3d12.h` do SDK do Windows (usado para compilar a prova; não está aqui) e a especificação "PE Format" da Microsoft; para os controles, a documentação do XInput, do Raw Input e do HID do Windows. A ordem dos botões do DualSense é a que o descritor HID do próprio aparelho declara, como conhecida publicamente; **falta conferir num aparelho**.
 
 Dependências: as crates `windows` da Microsoft (MIT ou Apache-2.0) e as que elas trazem.
 
-**Ressalva.** Quem escreveu `contrato/`, `carregador/`, `d3d12/`, `app/` e `prova/` tinha lido antes o código da Polar e de outros ports. Isto é código original, não uma "sala limpa" no sentido jurídico, que pede autores sem esse contato.
+**Ressalva.** Quem escreveu `contrato/`, `carregador/`, `d3d12/`, `entrada/`, `app/` e `prova/` tinha lido antes o código da Polar e de outros ports. Isto é código original, não uma "sala limpa" no sentido jurídico, que pede autores sem esse contato.
 
 O que a Fruki assumiu: carregar o módulo, ligar as importações, os objetos COM, as filas e seus relógios, onde a memória nasce, a apresentação e o painel. O que **não** assumiu: executar os comandos na placa, que é do D3D12 do sistema; e nada do dialeto do console.
 

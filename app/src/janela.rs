@@ -11,6 +11,7 @@ use fruki_core::fruki_menu::{FrukiAction, FrukiHotkey, FrukiMenu, FrukiMenuInten
 use fruki_core::fruki_settings::*;
 use fruki_core::fruki_telemetry::FrukiFrameWindow;
 use fruki_d3d12::Apresentador;
+use fruki_entrada::{Aparelhos, Entrada, Troca, publicar};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Resource};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -22,12 +23,16 @@ use windows::core::{Interface, Result, w};
 use crate::ensaio::Ensaio;
 use crate::painel::{Dados, Pintor};
 
+/// As linhas do menu depois dos ajustes: trocar cada atalho do controle.
+pub const ATALHOS: [FrukiHotkey; 2] = [FrukiHotkey::F9, FrukiHotkey::F10];
 pub const TAMANHO: (u32, u32) = (1280, 720);
 /// De quanto em quanto o painel aberto refaz os números.
 const REFAZER: Duration = Duration::from_millis(100);
 
 thread_local! {
     static TELA: RefCell<Option<Tela>> = const { RefCell::new(None) };
+    /// Avisos de controle ligado e desligado.
+    static LIGADOS: RefCell<Vec<(WPARAM, LPARAM)>> = const { RefCell::new(Vec::new()) };
     /// Teclas apertadas na janela: qual, e se é repetição.
     static TECLAS: RefCell<VecDeque<(u16, bool)>> = const { RefCell::new(VecDeque::new()) };
 }
@@ -38,6 +43,12 @@ pub struct Tela {
     pintor: Pintor,
     pub menu: FrukiMenu,
     pub ajustes: FrukiSettings,
+    pub entrada: Entrada,
+    /// `None` no ensaio, que traz o próprio controle.
+    aparelhos: Option<Aparelhos>,
+    /// Como acabou a última troca de atalho.
+    aviso: Option<(FrukiHotkey, Troca)>,
+    comeco: Instant,
     /// Pedidos de efeito imediato ainda não vistos valendo.
     pedidos: Vec<FrukiSettingIntent>,
     pub quadros: FrukiFrameWindow,
@@ -54,6 +65,10 @@ extern "system" fn mensagem(janela: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESU
         // F10 chega como tecla de sistema e abriria o menu da janela.
         WM_KEYDOWN | WM_SYSKEYDOWN if m == WM_KEYDOWN || w.0 == usize::from(VK_F10.0) => {
             TECLAS.with_borrow_mut(|t| t.push_back((w.0 as u16, l.0 & 1 << 30 != 0)));
+            LRESULT(0)
+        }
+        WM_INPUT_DEVICE_CHANGE => {
+            LIGADOS.with_borrow_mut(|f| f.push((w, l)));
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -135,8 +150,14 @@ fn seguinte(s: &FrukiSettingState, sobe: Option<bool>) -> FrukiValue {
 impl Tela {
     fn tecla(&mut self, vk: u16, repete: bool) {
         let acao = match VIRTUAL_KEY(vk) {
-            VK_F9 => return self.menu.key_down(FrukiHotkey::F9, repete),
-            VK_F10 => return self.menu.key_down(FrukiHotkey::F10, repete),
+            // O teclado manda sempre, com qualquer coisa acontecendo no controle.
+            tecla @ (VK_F9 | VK_F10) => {
+                if !repete {
+                    self.entrada.desistir();
+                }
+                return self.menu.key_down(if tecla == VK_F9 { FrukiHotkey::F9 } else { FrukiHotkey::F10 }, repete);
+            }
+            VK_ESCAPE if !repete && self.entrada.desistir() => return,
             VK_UP => FrukiAction::Up,
             VK_DOWN => FrukiAction::Down,
             VK_LEFT => FrukiAction::AdjustLeft,
@@ -146,12 +167,27 @@ impl Tela {
             VK_ESCAPE => FrukiAction::Back,
             _ => return,
         };
-        let linhas = if self.menu.panel() == FrukiPanel::Advanced { self.ajustes.entries().count() } else { 0 };
+        self.agir(acao, repete);
+    }
+
+    fn agir(&mut self, acao: FrukiAction, repete: bool) {
+        if self.entrada.trocando().is_some() {
+            return;
+        }
+        let ajustes = self.ajustes.entries().count();
+        let linhas = if self.menu.panel() == FrukiPanel::Advanced { ajustes + ATALHOS.len() } else { 0 };
         let (linha, sobe) = match self.menu.navigate(acao, repete, &[linhas]).intent {
             Some(FrukiMenuIntent::Activate { row, .. }) => (row, None),
             Some(FrukiMenuIntent::Adjust { row, increase, .. }) => (row, Some(increase)),
             None => return,
         };
+        if let Some(&qual) = linha.checked_sub(ajustes).and_then(|i| ATALHOS.get(i)) {
+            if sobe.is_none() && self.entrada.fonte().is_some() {
+                self.aviso = None;
+                self.entrada.trocar(qual, self.agora());
+            }
+            return;
+        }
         let Some(s) = self.ajustes.entries().nth(linha) else { return };
         let (id, novo) = (s.spec.id, seguinte(s, sobe));
         if novo == s.requested {
@@ -162,6 +198,35 @@ impl Tela {
         {
             self.pedidos.push(p);
         }
+    }
+
+    fn agora(&self) -> u64 {
+        self.comeco.elapsed().as_millis() as u64
+    }
+
+    /// Lê o controle, dá ao menu o que é do menu e publica o resto para o
+    /// programa. `true` se algo mudou no painel.
+    fn controle(&mut self) -> bool {
+        // SAFETY: consulta.
+        let frente = unsafe { GetForegroundWindow() } == self.janela;
+        let (lido, foco) = match (&self.ensaio, &mut self.aparelhos) {
+            (Some(e), _) => (Some((fruki_entrada::Fonte::XInput(0), e.controle())), true),
+            (None, Some(a)) => (a.ler(), frente),
+            (None, None) => (None, frente),
+        };
+        let (trocava, tinha) = (self.entrada.trocando(), self.entrada.fonte());
+        let q = self.entrada.quadro(lido, foco, self.menu.panel() != FrukiPanel::Closed, self.agora());
+        publicar(q.jogo);
+        if let Some((qual, t)) = trocava.zip(q.troca) {
+            self.aviso = Some((qual, t));
+        }
+        if let Some(a) = q.atalho {
+            self.menu.key_down(a, false);
+        }
+        if let Some((a, repete)) = q.acao {
+            self.agir(a, repete);
+        }
+        q.atalho.is_some() || q.acao.is_some() || q.troca.is_some() || tinha != self.entrada.fonte()
     }
 
     fn medir(&mut self) {
@@ -191,8 +256,16 @@ impl Tela {
                 self.fim.get_or_insert(Ok(()));
                 return Ok(false);
             }
+            if let (WM_INPUT, Some(a)) = (m.message, &mut self.aparelhos) {
+                a.mensagem(m.message, m.wParam, m.lParam);
+            }
             // SAFETY: a mensagem que acabou de chegar.
             unsafe { DispatchMessageW(&m) };
+        }
+        for (w, l) in LIGADOS.take() {
+            if let Some(a) = &mut self.aparelhos {
+                a.mensagem(WM_INPUT_DEVICE_CHANGE, w, l);
+            }
         }
         self.medir();
         let mut mudou = false;
@@ -200,13 +273,14 @@ impl Tela {
             self.tecla(vk, repete);
             mudou = true;
         }
+        mudou |= self.controle();
         let ap = match &mut self.apresentador {
             Some(a) => a,
             vazio => vazio.insert(Apresentador::novo(fila, imagem, self.janela)?),
         };
         let velho = self.pintado.is_none_or(|p| p.elapsed() >= REFAZER);
         if mudou || self.menu.panel() != FrukiPanel::Closed && velho {
-            let dados = Dados { menu: &self.menu, ajustes: &self.ajustes, quadros: &self.quadros, conta: ap.conta() };
+            let dados = Dados { menu: &self.menu, ajustes: &self.ajustes, quadros: &self.quadros, conta: ap.conta(), entrada: &self.entrada, aviso: self.aviso };
             self.pintor.pintar(&dados);
             self.pintado = Some(Instant::now());
         }
@@ -269,8 +343,17 @@ pub fn rodar(ensaio: Option<PathBuf>) -> std::result::Result<(), String> {
     let mut contagens_por_s = 0;
     // SAFETY: consulta.
     unsafe { QueryPerformanceFrequency(&mut contagens_por_s) }.map_err(sistema)?;
+    let janela = abrir().map_err(sistema)?;
+    let aparelhos = match &ensaio {
+        Some(_) => None,
+        None => Some(Aparelhos::novo(janela).map_err(sistema)?),
+    };
     let tela = Tela {
-        janela: abrir().map_err(sistema)?,
+        janela,
+        entrada: Entrada::default(),
+        aparelhos,
+        aviso: None,
+        comeco: Instant::now(),
         apresentador: None,
         pintor: Pintor::novo(TAMANHO.1).map_err(sistema)?,
         menu: FrukiMenu::default(),

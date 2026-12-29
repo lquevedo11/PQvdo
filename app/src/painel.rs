@@ -2,13 +2,16 @@
 //! runtime aplica de fato.
 
 use fruki_contrato::Conta;
-use fruki_core::fruki_menu::{FrukiMenu, FrukiPanel};
+use fruki_core::fruki_menu::{FrukiHotkey, FrukiMenu, FrukiPanel};
 use fruki_core::fruki_settings::{FrukiApply, FrukiSettingId, FrukiSettingState, FrukiSettingStatus, FrukiSettings, FrukiValue};
 use fruki_core::fruki_telemetry::FrukiFrameWindow;
 use fruki_d3d12::Painel;
+use fruki_entrada::{Entrada, Troca, por_extenso};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::core::w;
+
+use crate::janela::ATALHOS;
 
 /// 0xRRGGBB.
 const GRAFITE: u32 = 0x1b2024;
@@ -31,6 +34,42 @@ pub struct Dados<'a> {
     pub ajustes: &'a FrukiSettings,
     pub quadros: &'a FrukiFrameWindow,
     pub conta: Conta,
+    pub entrada: &'a Entrada,
+    pub aviso: Option<(FrukiHotkey, Troca)>,
+}
+
+impl Dados<'_> {
+    fn do_atalho(&self, qual: FrukiHotkey) -> (&'static str, u32) {
+        if self.entrada.trocando() == Some(qual) {
+            return match self.aviso {
+                Some((q, Troca::Demais)) if q == qual => ("no máximo dois botões", AMBAR),
+                _ => ("aperte um ou dois botões", AMBAR),
+            };
+        }
+        match self.aviso {
+            _ if self.entrada.fonte().is_none() => ("sem controle", CINZA),
+            Some((q, Troca::Feita(..))) if q == qual => ("trocado", TURQUESA),
+            Some((q, Troca::Conflito)) if q == qual => ("já é do outro painel", AMBAR),
+            Some((q, Troca::Desistiu)) if q == qual => ("não mudou", CINZA),
+            _ => ("aplicado", TURQUESA),
+        }
+    }
+}
+
+fn nome_atalho(qual: FrukiHotkey) -> &'static str {
+    match qual {
+        FrukiHotkey::F9 => "Controle: painel rápido",
+        FrukiHotkey::F10 => "Controle: este painel",
+    }
+}
+
+/// O que a gaveta diz de uma linha.
+struct Ficha {
+    titulo: &'static str,
+    texto: &'static str,
+    linhas: [(&'static str, String); 4],
+    estado: (&'static str, u32),
+    quando: &'static str,
 }
 
 #[derive(Clone, Copy)]
@@ -227,44 +266,71 @@ impl Pintor {
         let y = self.grafico(y, l, 84, d);
         self.memoria(y, l, &d.conta);
         let mut y = y + 30;
-        for (i, s) in d.ajustes.entries().enumerate() {
+        let ajustes = d.ajustes.entries().map(|s| (nome(s.spec.id), valor(s.spec.id, s.requested), estado(s)));
+        let atalhos = ATALHOS.map(|q| (nome_atalho(q), por_extenso(d.entrada.atalho(q), d.entrada.fonte()), d.do_atalho(q)));
+        for (i, (nome, valor, (est, cor))) in ajustes.chain(atalhos).enumerate() {
             if i == d.menu.focus().1 {
                 self.cheio(10, y, l - 20, 32, GRAFITE_CLARO);
                 self.cheio(10, y, 3, 32, TURQUESA);
             }
-            let (est, cor) = estado(s);
-            self.texto((22, y, 220, 32), Letra::Texto, CLARO, DT_LEFT | DT_VCENTER | DT_SINGLELINE, nome(s.spec.id));
-            self.texto((240, y, 150, 32), Letra::Texto, CLARO, DT_LEFT | DT_VCENTER | DT_SINGLELINE, &valor(s.spec.id, s.requested));
-            self.texto((l - 170, y, 150, 32), Letra::Miuda, cor, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, est);
+            self.texto((22, y, 210, 32), Letra::Texto, CLARO, DT_LEFT | DT_VCENTER | DT_SINGLELINE, nome);
+            self.texto((232, y, 150, 32), Letra::Texto, CLARO, DT_LEFT | DT_VCENTER | DT_SINGLELINE, &valor);
+            self.texto((l - 180, y, 160, 32), Letra::Miuda, cor, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, est);
             y += 36;
         }
-        self.texto((16, a - 26, l - 32, 18), Letra::Miuda, CINZA, DT_LEFT, "Setas escolhem    Enter muda    Espaço explica    Esc volta");
+        self.texto((16, a - 26, l - 32, 18), Letra::Miuda, CINZA, DT_LEFT, "Setas escolhem    Enter ou A muda    Espaço ou Y explica    Esc ou B volta    F10 fecha");
     }
 
-    fn gaveta(&self, s: &FrukiSettingState) {
+    fn gaveta(&self, f: &Ficha) {
         let (x, y, l, a) = (PRINCIPAL.0 + VAO, 60, GAVETA.0, GAVETA.1);
-        let id = s.spec.id;
         self.moldura(x, y, l, a);
-        self.texto((x + 16, y + 10, l - 32, 32), Letra::Numero, TURQUESA, DT_LEFT, nome(id));
-        self.texto((x + 16, y + 48, l - 32, 150), Letra::Texto, CLARO, DT_LEFT | DT_WORDBREAK, id.explain());
-        let linhas = [
-            ("Valendo", valor(id, s.effective)),
-            ("Pedido", valor(id, s.requested)),
-            ("Antes", s.previous_effective.map_or("sem mudança".to_owned(), |v| valor(id, v))),
-            ("Padrão", valor(id, s.spec.default)),
-        ];
-        for (i, (rotulo, v)) in linhas.iter().enumerate() {
+        self.texto((x + 16, y + 10, l - 32, 32), Letra::Numero, TURQUESA, DT_LEFT, f.titulo);
+        self.texto((x + 16, y + 48, l - 32, 150), Letra::Texto, CLARO, DT_LEFT | DT_WORDBREAK, f.texto);
+        for (i, (rotulo, v)) in f.linhas.iter().enumerate() {
             let y = y + 204 + 22 * i as i32;
             self.texto((x + 16, y, 90, 20), Letra::Miuda, CINZA, DT_LEFT, rotulo);
             self.texto((x + 106, y, l - 122, 20), Letra::Miuda, CLARO, DT_LEFT, v);
         }
-        let (est, cor) = estado(s);
+        let (est, cor) = f.estado;
         self.texto((x + 16, y + 300, l - 32, 20), Letra::Texto, cor, DT_LEFT, est);
-        let quando = match s.spec.apply {
-            FrukiApply::Immediate => "Muda na hora",
-            FrukiApply::Restart => "Muda ao reiniciar",
-        };
-        self.texto((x + 16, y + 326, l - 32, 20), Letra::Miuda, CINZA, DT_LEFT, quando);
+        self.texto((x + 16, y + 326, l - 32, 20), Letra::Miuda, CINZA, DT_LEFT, f.quando);
+    }
+
+    fn ficha(d: &Dados) -> Option<Ficha> {
+        let linha = d.menu.focus().1;
+        if let Some(s) = d.ajustes.entries().nth(linha) {
+            let id = s.spec.id;
+            return Some(Ficha {
+                titulo: nome(id),
+                texto: id.explain(),
+                linhas: [
+                    ("Valendo", valor(id, s.effective)),
+                    ("Pedido", valor(id, s.requested)),
+                    ("Antes", s.previous_effective.map_or("sem mudança".to_owned(), |v| valor(id, v))),
+                    ("Padrão", valor(id, s.spec.default)),
+                ],
+                estado: estado(s),
+                quando: match s.spec.apply {
+                    FrukiApply::Immediate => "Muda na hora",
+                    FrukiApply::Restart => "Muda ao reiniciar",
+                },
+            });
+        }
+        let qual = *ATALHOS.get(linha - d.ajustes.entries().count())?;
+        let fonte = d.entrada.fonte();
+        Some(Ficha {
+            titulo: if qual == FrukiHotkey::F9 { "Painel rápido" } else { "Este painel" },
+            texto: "O botão, ou par de botões, que abre e fecha no controle. Num par, o jogo ainda vê o primeiro botão até o segundo chegar; \
+                    um botão só não tem isso. F9 e F10 no teclado valem sempre.",
+            linhas: [
+                ("Valendo", por_extenso(d.entrada.atalho(qual), fonte)),
+                ("Padrão", por_extenso(Entrada::default().atalho(qual), fonte)),
+                ("Teclado", format!("{qual:?}")),
+                ("Guardado", "até fechar o programa".to_owned()),
+            ],
+            estado: d.do_atalho(qual),
+            quando: "Muda na hora",
+        })
     }
 
     /// Redesenha com os dados de agora.
@@ -284,9 +350,9 @@ impl Pintor {
             }
             FrukiPanel::Advanced => {
                 self.principal(d);
-                match d.ajustes.entries().nth(d.menu.focus().1).filter(|_| d.menu.drawer_is_open()) {
-                    Some(s) => {
-                        self.gaveta(s);
+                match Self::ficha(d).filter(|_| d.menu.drawer_is_open()) {
+                    Some(f) => {
+                        self.gaveta(&f);
                         (PRINCIPAL.0 + VAO + GAVETA.0, PRINCIPAL.1)
                     }
                     None => PRINCIPAL,

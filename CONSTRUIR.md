@@ -26,7 +26,7 @@ No Windows: um "x64 Native Tools Command Prompt", com o LLVM no `PATH`, chamando
 
 | Comando | Tem de dar |
 |---|---|
-| `cargo test --release --locked -p fruki-core -p fruki-contrato -p fruki-carregador` | tudo passa, em qualquer sistema |
+| `cargo test --release --locked -p fruki-core -p fruki-contrato -p fruki-carregador -p fruki-entrada` | tudo passa, em qualquer sistema (depois do `fazer.sh`: o carregador é provado com o módulo) |
 | `fruki.exe conferir saida` | última linha `CERTO`, código 0 |
 | `fruki.exe ensaio telas` | última linha `CERTO`, código 0 (abre uma janela por alguns segundos) |
 

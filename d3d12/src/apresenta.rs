@@ -85,7 +85,7 @@ fn vira(r: &ID3D12Resource, de: D3D12_RESOURCE_STATES, para: D3D12_RESOURCE_STAT
     }
 }
 
-fn buffer(disp: &ID3D12Device, tipo: D3D12_HEAP_TYPE, bytes: u64) -> Result<ID3D12Resource> {
+pub(crate) fn buffer(disp: &ID3D12Device, tipo: D3D12_HEAP_TYPE, bytes: u64) -> Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: bytes,
@@ -108,7 +108,7 @@ fn criar_recurso(disp: &ID3D12Device, tipo: D3D12_HEAP_TYPE, d: &D3D12_RESOURCE_
     Ok(r.expect("criado com sucesso"))
 }
 
-fn no_buffer(r: &ID3D12Resource, f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> D3D12_TEXTURE_COPY_LOCATION {
+pub(crate) fn no_buffer(r: &ID3D12Resource, f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION {
         pResource: emprestar(r.as_raw()),
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -116,11 +116,11 @@ fn no_buffer(r: &ID3D12Resource, f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> D3D12
     }
 }
 
-fn na_textura(r: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
+pub(crate) fn na_textura(r: &ID3D12Resource, parte: u32) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION {
         pResource: emprestar(r.as_raw()),
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: parte },
     }
 }
 
@@ -259,7 +259,7 @@ impl Apresentador {
                 let volta = buffer(&self.disp, D3D12_HEAP_TYPE_READBACK, n)?;
                 self.lista.ResourceBarrier(&[vira(&tela, estado, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 estado = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                self.lista.CopyTextureRegion(&no_buffer(&volta, f), 0, 0, 0, &na_textura(&tela), None);
+                self.lista.CopyTextureRegion(&no_buffer(&volta, f), 0, 0, 0, &na_textura(&tela, 0), None);
                 Some(volta)
             } else {
                 None
@@ -342,7 +342,7 @@ impl Apresentador {
             let n = self.painel.as_mut().expect("posto acima");
             n.versao = p.versao;
             self.lista.ResourceBarrier(&[vira(&n.textura, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            self.lista.CopyTextureRegion(&na_textura(&n.textura), 0, 0, 0, &no_buffer(envio, f), None);
+            self.lista.CopyTextureRegion(&na_textura(&n.textura, 0), 0, 0, 0, &no_buffer(envio, f), None);
             self.lista.ResourceBarrier(&[vira(&n.textura, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
         }
         Ok(())

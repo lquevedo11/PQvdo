@@ -1,12 +1,15 @@
 //! Usa o menu pela janela, com teclas de verdade, e confere o que mudou na tela.
 
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
-use fruki_core::fruki_menu::FrukiPanel;
+use fruki_core::fruki_menu::{FrukiBinding, FrukiButton as B, FrukiHotkey, FrukiPanel};
 use fruki_core::fruki_settings::{FrukiSettingId, FrukiSettingStatus, FrukiValue};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+use fruki_entrada::Controle;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Input::XboxController::{XINPUT_GAMEPAD, XINPUT_STATE};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
 
 use crate::janela::{TAMANHO, Tela as Janela};
@@ -21,6 +24,14 @@ enum Passo {
     Tela(&'static str),
     /// Mede tantos quadros com o VSync assim.
     Medir(bool, u32),
+    /// O controle fica assim até o próximo.
+    Aperta(&'static [B]),
+    /// Se o módulo, no lugar do jogo, viu algo além do controle parado.
+    Viu(bool),
+    /// Trocando este atalho, ou nenhum.
+    Trocando(Option<FrukiHotkey>),
+    /// O atalho do painel rápido.
+    Atalho(&'static [B]),
 }
 use Passo::*;
 
@@ -34,7 +45,38 @@ const ROTEIRO: &[Passo] = &[
     Tecla(VK_RIGHT), Medir(true, 30),
     Tecla(VK_ESCAPE), Aberto(FrukiPanel::Advanced, false),
     Tecla(VK_ESCAPE), Aberto(FrukiPanel::Closed, false), Tela("fechado"),
+    // Daqui em diante só o controle. Fechado, o jogo vê.
+    Aperta(&[]), Viu(false), Aperta(&[B::South]), Viu(true), Aperta(&[]), Viu(false),
+    // O par abre o painel, uma vez só, e o jogo não vê nada.
+    Aperta(PAR), Viu(false), Aberto(FrukiPanel::Advanced, false), Aperta(&[]), Viu(false),
+    // Desce até o atalho do painel rápido, abre a gaveta e troca.
+    Aperta(&[B::DpadDown]), Aperta(&[]), Aperta(&[B::DpadDown]), Aperta(&[]), Aperta(&[B::North]), Viu(false), Aberto(FrukiPanel::Advanced, true),
+    Aperta(&[]), Aperta(&[B::South]), Viu(false), Trocando(Some(FrukiHotkey::F9)), Tela("trocando"),
+    Aperta(&[]), Aperta(&[B::Lb]), Aperta(NOVO), Viu(false), Aperta(&[]), Viu(false), Trocando(None), Atalho(NOVO), Tela("trocado"),
+    // Volta: a gaveta, depois o painel, e o botão ainda apertado não vaza.
+    Aperta(&[B::East]), Aperta(&[]), Aperta(&[B::East]), Viu(false), Aberto(FrukiPanel::Closed, false), Aperta(&[]), Viu(false),
+    // O atalho novo vale. Uma troca largada no meio pelo F10 o guarda.
+    Aperta(NOVO), Viu(false), Aberto(FrukiPanel::Quick, false), Aperta(&[]), Aperta(NOVO), Viu(false), Aberto(FrukiPanel::Closed, false),
+    Aperta(&[]), Tecla(VK_F10), Tecla(VK_UP), Tecla(VK_UP), Tecla(VK_RETURN), Aberto(FrukiPanel::Advanced, false), Trocando(Some(FrukiHotkey::F9)),
+    Aperta(&[B::West]), Viu(false), Tecla(VK_F10), Viu(false), Aberto(FrukiPanel::Closed, false), Trocando(None), Atalho(NOVO), Aperta(&[]), Viu(false),
 ];
+const PAR: &[B] = &[B::LeftStick, B::RightStick];
+const NOVO: &[B] = &[B::Lb, B::West];
+
+fn mascara(b: &[B]) -> u32 {
+    b.iter().fold(0, |m, b| m | b.mask())
+}
+
+/// Quantas leituras do módulo tiveram algo apertado ou movido, e quantas houve.
+static VISTO: Mutex<(u32, u32)> = Mutex::new((0, 0));
+
+/// Chamada pelo módulo com o que o `XInputGetState` dele respondeu.
+pub extern "system" fn controle_visto(resposta: u32, estado: *const XINPUT_STATE) {
+    // SAFETY: o módulo passa a estrutura dele.
+    let agiu = resposta == 0 && unsafe { (*estado).Gamepad } != XINPUT_GAMEPAD::default();
+    let mut v = VISTO.lock().unwrap_or_else(PoisonError::into_inner);
+    *v = (v.0 + u32::from(agiu), v.1 + 1);
+}
 
 pub struct Ensaio {
     pasta: PathBuf,
@@ -42,6 +84,7 @@ pub struct Ensaio {
     /// Quadros neste passo; o primeiro ainda pode ser de antes da tecla.
     quadros: u32,
     desde: Instant,
+    controle: Controle,
 }
 
 fn certo(c: bool, o: impl Into<String>) -> Result<(), String> {
@@ -50,7 +93,11 @@ fn certo(c: bool, o: impl Into<String>) -> Result<(), String> {
 
 impl Ensaio {
     pub fn novo(pasta: PathBuf) -> Self {
-        Self { pasta, passo: 0, quadros: 0, desde: Instant::now() }
+        Self { pasta, passo: 0, quadros: 0, desde: Instant::now(), controle: Controle::default() }
+    }
+
+    pub fn controle(&self) -> Controle {
+        self.controle
     }
 
     pub fn quer_tela(&self) -> bool {
@@ -67,7 +114,10 @@ impl Ensaio {
         self.passo += 1;
         self.quadros = 0;
         self.desde = Instant::now();
-        (self.passo == ROTEIRO.len()).then_some(Ok(()))
+        (self.passo == ROTEIRO.len()).then(|| {
+            println!("controle: atalho, troca e volta certos, e nada do menu chegou ao módulo");
+            Ok(())
+        })
     }
 
     fn um(&mut self, t: &Janela, intervalo: u32, telas: Option<(Vec<u8>, Vec<u8>)>, onde: Option<Caixa>) -> Result<bool, String> {
@@ -100,6 +150,31 @@ impl Ensaio {
                 }
                 let fps = f64::from(*n) / self.desde.elapsed().as_secs_f64();
                 println!("VSync {}: {n} quadros, {fps:.0} por segundo", if *vsync { "ligado" } else { "desligado" });
+                Ok(true)
+            }
+            Aperta(b) => {
+                self.controle = Controle { botoes: mascara(b), ..Default::default() };
+                Ok(true)
+            }
+            Viu(algo) => {
+                let mut v = VISTO.lock().unwrap_or_else(PoisonError::into_inner);
+                if self.quadros == 1 {
+                    // A última leitura ainda foi do que valia antes.
+                    *v = (0, 0);
+                }
+                if v.1 < 5 {
+                    return Ok(false);
+                }
+                certo((v.0 != 0) == *algo, format!("o módulo viu algo em {} de {} leituras", v.0, v.1))?;
+                Ok(true)
+            }
+            Trocando(qual) => {
+                certo(t.entrada.trocando() == *qual, format!("trocando {:?}", t.entrada.trocando()))?;
+                Ok(true)
+            }
+            Atalho(b) => {
+                let a = t.entrada.atalho(FrukiHotkey::F9);
+                certo(a == FrukiBinding::new(mascara(b)).ok(), format!("o atalho é {a:?}"))?;
                 Ok(true)
             }
             Passo::Tela(nome) => {

@@ -19,10 +19,10 @@ for s in vs_6_0:Vertice:vs ps_6_0:Pixel:ps; do
   IFS=: read -r perfil entrada nome <<<"$s"
   "$DXC" -nologo -T "$perfil" -E "$entrada" -Fo "gerado/painel_$nome.dxil" d3d12/src/painel.hlsl
 done
-printf 'LIBRARY fruki.dll\nEXPORTS\n fruki_relato\n fruki_tamanho\n fruki_apresentar\n' > gerado/meio/fruki.def
+printf 'LIBRARY fruki.dll\nEXPORTS\n fruki_relato\n fruki_tamanho\n fruki_apresentar\n fruki_placa\n fruki_controle\n' > gerado/meio/fruki.def
 llvm-lib -nologo -machine:x64 -def:gerado/meio/fruki.def -out:gerado/meio/fruki.lib
 clang-cl -nologo -c -O2 -GS- -W3 -Igerado -Wno-unused-command-line-argument -Fogerado/meio/prova.obj prova/prova.cpp
 lld-link -nologo -entry:Principal -subsystem:console -nodefaultlib -dynamicbase -Brepro \
-  -out:gerado/prova.bin gerado/meio/prova.obj gerado/meio/fruki.lib d3d12.lib kernel32.lib dxguid.lib
+  -out:gerado/prova.bin gerado/meio/prova.obj gerado/meio/fruki.lib d3d12.lib xinput.lib kernel32.lib dxguid.lib
 sha256sum -c --quiet prova/gerado.sha256 ||
   echo "Hash diferente: outra versão das ferramentas (as de referência estão no CONSTRUIR.md) ou fonte mudada. Quem decide é o 'fruki conferir'."

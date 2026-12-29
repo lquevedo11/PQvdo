@@ -1,0 +1,11 @@
+[package]
+name = "fruki-entrada"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fruki-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Devices_HumanInterfaceDevice", "Win32_Foundation", "Win32_UI_Input", "Win32_UI_Input_XboxController", "Win32_UI_WindowsAndMessaging"] }

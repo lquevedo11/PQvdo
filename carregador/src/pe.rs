@@ -247,7 +247,7 @@ mod testes {
     use super::*;
 
     /// O módulo de prova, feito por `prova/fazer.sh`.
-    const MODULO: &[u8] = include_bytes!("../../prova/prova.bin");
+    const MODULO: &[u8] = include_bytes!("../../gerado/prova.bin");
 
     fn pronta(b: &[u8], base: u64) -> Res<Vec<u8>> {
         let im = Imagem::ler(b)?;
