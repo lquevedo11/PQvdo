@@ -93,11 +93,20 @@ impl Imagem {
         let n_secoes = u16_em(b, pe + 6, "seções")? as usize;
         let tam_opcional = u16_em(b, pe + 20, "cabeçalho opcional")? as usize;
         let op = pe + 24;
+        // O tamanho declarado é o limite; bytes das seções não podem se
+        // passar por campos do cabeçalho opcional.
+        let fim_op = op.checked_add(tam_opcional).ok_or(Erro::Formato("cabeçalho opcional"))?;
+        if tam_opcional < 112 || fim_op > b.len() || n_secoes == 0 || n_secoes > 96 {
+            return Err(Erro::Formato("cabeçalho opcional/seções"));
+        }
         if u16_em(b, op, "cabeçalho opcional")? != 0x20b {
             return Err(Erro::SemSuporte("imagem que não é PE32+"));
         }
         let campo = |d: usize| u32_em(b, op + d, "cabeçalho opcional");
         let n_dirs = campo(108)?;
+        if n_dirs as usize > (tam_opcional - 112) / 8 {
+            return Err(Erro::Formato("diretórios fora do cabeçalho opcional"));
+        }
         let dir = |i: usize| -> Res<(u32, u32)> {
             if i as u32 >= n_dirs { Ok((0, 0)) } else { Ok((campo(112 + 8 * i)?, campo(116 + 8 * i)?)) }
         };
@@ -133,7 +142,8 @@ impl Imagem {
             relocacoes: dir(5)?,
         };
         let cabe = |rva: u32, tam: u32| rva.checked_add(tam).is_some_and(|fim| fim <= im.tamanho);
-        if im.cabecalhos as usize > b.len() || !cabe(0, im.cabecalhos) {
+        let fim_secoes = fim_op.checked_add(40 * n_secoes).ok_or(Erro::Formato("tabela de seções"))?;
+        if im.cabecalhos as usize > b.len() || !cabe(0, im.cabecalhos) || fim_secoes > im.cabecalhos as usize {
             return Err(Erro::Formato("tamanho dos cabeçalhos"));
         }
         // Sem sobreposição e em páginas inteiras: a proteção é por página.
@@ -142,7 +152,18 @@ impl Imagem {
             if !s.rva.is_multiple_of(4096) || s.rva < livre || !cabe(s.rva, s.tamanho) {
                 return Err(Erro::Formato("seção fora do lugar"));
             }
+            if s.executa && s.escreve {
+                return Err(Erro::SemSuporte("seção executável e gravável"));
+            }
+            if s.no_arquivo != 0 && (s.arquivo as usize).checked_add(s.no_arquivo as usize).is_none_or(|fim| fim > b.len()) {
+                return Err(Erro::Formato("dados de uma seção"));
+            }
             livre = s.rva + s.tamanho;
+        }
+        for (dir, nome) in [(im.importacoes, "tabela de importação"), (im.relocacoes, "tabela de relocação"), (im.excecoes, "tabela de exceções")] {
+            if (dir.0 == 0) != (dir.1 == 0) || !cabe(dir.0, dir.1) {
+                return Err(Erro::Formato(nome));
+            }
         }
         if !im.secoes.iter().any(|s| s.executa && (s.rva..s.rva + s.tamanho).contains(&im.entrada)) {
             return Err(Erro::Formato("ponto de entrada fora do código"));
@@ -159,7 +180,7 @@ impl Imagem {
             return Err(Erro::Formato("destino de outro tamanho"));
         }
         let cab = self.cabecalhos as usize;
-        m[..cab].copy_from_slice(&b[..cab]);
+        m[..cab].copy_from_slice(b.get(..cab).ok_or(Erro::Formato("cabeçalhos cortados"))?);
         for s in &self.secoes {
             let n = s.no_arquivo.min(s.tamanho) as usize;
             let de = s.arquivo as usize;
@@ -172,6 +193,9 @@ impl Imagem {
     /// Corrige os endereços absolutos para uma imagem que vai viver em `base`.
     pub fn relocar(&self, m: &mut [u8], base: u64) -> Res<()> {
         const O: &str = "tabela de relocação";
+        if m.len() != self.tamanho as usize {
+            return Err(Erro::Formato(O));
+        }
         let delta = base.wrapping_sub(self.base);
         if delta == 0 {
             return Ok(());
@@ -180,14 +204,15 @@ impl Imagem {
         if tam == 0 {
             return Err(Erro::SemSuporte("imagem sem relocação fora do endereço dela"));
         }
-        let fim = em + tam;
-        while em + 8 <= fim {
+        let fim = em.checked_add(tam).filter(|&fim| fim <= m.len()).ok_or(Erro::Formato(O))?;
+        while em < fim {
+            if fim - em < 8 || !em.is_multiple_of(4) { return Err(Erro::Formato(O)); }
             let pagina = u32_em(m, em, O)? as usize;
             let bloco = u32_em(m, em + 4, O)? as usize;
-            if bloco < 8 || em + bloco > fim {
+            if bloco < 8 || !bloco.is_multiple_of(4) || !pagina.is_multiple_of(4096) || bloco > fim - em {
                 return Err(Erro::Formato(O));
             }
-            for i in (em + 8..em + bloco - 1).step_by(2) {
+            for i in (em + 8..em + bloco).step_by(2) {
                 let e = u16_em(m, i, O)?;
                 match e >> 12 {
                     0 => {}
@@ -207,25 +232,35 @@ impl Imagem {
     /// Escreve o endereço de cada importação. Sem dono, a lista vem inteira.
     pub fn importar(&self, m: &mut [u8], mut dono: impl FnMut(&str, Nome) -> Option<u64>) -> Res<()> {
         const O: &str = "tabela de importação";
+        if m.len() != self.tamanho as usize { return Err(Erro::Formato(O)); }
         let mut faltando = Vec::new();
         let mut d = self.importacoes.0 as usize;
         if self.importacoes.1 == 0 {
             return Ok(());
         }
+        let fim = d.checked_add(self.importacoes.1 as usize).filter(|&fim| fim <= m.len()).ok_or(Erro::Formato(O))?;
         loop {
+            if fim - d < 20 { return Err(Erro::Formato(O)); }
+            let descritor = bytes::<20>(m, d, O)?;
+            if descritor == [0; 20] { break; }
             let (nomes, dll, enderecos) = (u32_em(m, d, O)?, u32_em(m, d + 12, O)?, u32_em(m, d + 16, O)?);
-            if dll == 0 {
-                break;
-            }
+            if dll == 0 || enderecos == 0 { return Err(Erro::Formato(O)); }
             d += 20;
             let dll = texto_em(m, dll as usize, O)?.to_ascii_lowercase();
+            if dll.is_empty() { return Err(Erro::Formato(O)); }
             let nomes = if nomes == 0 { enderecos } else { nomes } as usize;
             for i in 0.. {
                 let e = u64_em(m, nomes + 8 * i, O)?;
                 if e == 0 {
                     break;
                 }
-                let nome = if e >> 63 != 0 { Nome::Ordinal(e as u16) } else { Nome::Texto(texto_em(m, (e as u32) as usize + 2, O)?) };
+                let nome = if e >> 63 != 0 {
+                    if e & !0x8000_0000_0000_ffff != 0 { return Err(Erro::Formato(O)); }
+                    Nome::Ordinal(e as u16)
+                } else {
+                    if e > 0x7fff_ffff { return Err(Erro::Formato(O)); }
+                    Nome::Texto(texto_em(m, e as usize + 2, O)?)
+                };
                 match dono(&dll, nome) {
                     Some(f) => {
                         let onde = enderecos as usize + 8 * i;
@@ -292,6 +327,47 @@ mod testes {
         assert!(n.contains(&"d3d12.dll!#101".to_owned()));
         assert!(n.contains(&"fruki.dll!fruki_relato".to_owned()));
         assert!(n.iter().all(|n| !n.starts_with("kernel32")));
+    }
+
+    #[test]
+    fn recusa_cabecalho_opcional_cortado_e_secoes_executaveis_gravaveis() {
+        let pe = u32_em(MODULO, 0x3c, "").unwrap() as usize;
+        let op = pe + 24;
+        let mut b = MODULO.to_vec();
+        b[pe + 20..pe + 22].copy_from_slice(&112u16.to_le_bytes());
+        assert!(Imagem::ler(&b).is_err());
+        let mut b = MODULO.to_vec();
+        let sec = op + u16_em(&b, pe + 20, "").unwrap() as usize;
+        let bits = u32_em(&b, sec + 36, "").unwrap() | 0xa000_0000;
+        b[sec + 36..sec + 40].copy_from_slice(&bits.to_le_bytes());
+        assert!(Imagem::ler(&b).is_err());
+    }
+
+    #[test]
+    fn recusa_importacao_e_relocacao_fora_do_limite_declarado() {
+        let mut im = Imagem::ler(MODULO).unwrap();
+        let mut m = vec![0; im.tamanho as usize];
+        im.montar(MODULO, &mut m).unwrap();
+        // Tabela de descritores declarada sem espaço para o terminador nulo.
+        im.importacoes.1 = 20;
+        assert!(im.importar(&mut m, |_, _| Some(7)).is_err());
+        let mut im = Imagem::ler(MODULO).unwrap();
+        im.montar(MODULO, &mut m).unwrap();
+        im.relocacoes.1 -= 1;
+        assert!(im.relocar(&mut m, im.base + 0x10000).is_err());
+    }
+
+    #[test]
+    fn rejeita_thunk_com_bits_reservados_e_destino_curto() {
+        let im = Imagem::ler(MODULO).unwrap();
+        let mut m = vec![0; im.tamanho as usize];
+        im.montar(MODULO, &mut m).unwrap();
+        let rva = u32_em(&m, im.importacoes.0 as usize, "").unwrap() as usize;
+        let val = u64_em(&m, rva, "").unwrap() | (1 << 40);
+        m[rva..rva+8].copy_from_slice(&val.to_le_bytes());
+        assert!(im.importar(&mut m, |_, _| Some(7)).is_err());
+        let mut menor = vec![0; 4];
+        assert!(im.montar(MODULO, &mut menor).is_err());
     }
 
     #[test]
