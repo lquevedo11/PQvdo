@@ -80,15 +80,15 @@ Quem chama hoje é só o `conferir`. Um programa carregado faz as próprias cóp
 - **admissão**, a `Admissao` de verdade ouvindo o mesmo teto, com 512 KB guardados para o essencial;
 - **segura**, a mesma admissão e a mesma reserva, com o adiantado parado enquanto um visível espera lugar. Só existe neste teste: a política da Fruki não mudou.
 
-O que vale é a **oferta entregue no prazo**. As ofertas são as linhas do calendário, e não o que chegou; o prazo corre do instante marcado nele, e não de quando se pediu. Num corte fixo, com fila ainda, cada uma está em um só estado: no prazo, tarde, pendente vencida, pendente a vencer ou recusada. Esvaziar e ler de volta vêm depois e não mudam a conta. Perder ou atrasar uma oferta só pode piorar.
+O que vale é a **oferta entregue no prazo**. As ofertas são as linhas do calendário, e não o que chegou; o prazo corre do instante marcado nele, e não de quando se pediu. Num corte fixo, com fila ainda, cada uma está em um só estado: no prazo, tarde, pendente vencida, pendente a vencer ou recusada. Esvaziar e ler de volta vêm depois e não mudam a conta. Perder ou atrasar uma oferta nunca melhora a conta da classe dela.
+
+Pode melhorar a de outra, porque abre lugar: por isso as classes se leem juntas, e uma oferta que nunca chega, nem depois do corte, dá `NÃO MEDIDO`.
 
 - Os prazos são 17,5 ms para o essencial, 52,5 para o visível e 102,5 para o adiantado. **São escolha nossa**, e a resposta depende deles: por isso saem também outros três de cada um. Caem no meio de um passo de 5 ms, porque as entregas só se veem no começo de cada um.
 - Um prazo maior deixa mais ofertas `a vencer` no corte. É igual para todos os lados, mas as porcentagens de prazos diferentes não se comparam entre si.
 - O p95 e o p99 são **secundários**: só veem o que chegou até o corte, e melhoram se o que demora se perder.
 - `ofertas.csv` tem uma linha por oferta e corrida: chave, classe, bytes, oferta, limite, corte, vezes que pediu, vezes que achou a fila cheia, adiamentos, quando foi admitida, entregue ou recusada de vez, e como estava no corte e no fim.
 - **Ruído zero não é certeza.** É o mesmo calendário repetido, e por software quase nada varia. Outro calendário, outro teto ou outros tamanhos podem dar outra resposta.
-
-
 - **Só compara trabalho igual.** Cada recurso é lido de volta e conferido, e bytes, cópias e imagem final têm de ser os mesmos nas 16 corridas. Se uma oferta nunca chegar, os quadros atrasarem, o teto não apertar ou o PC ficar sem folga, dá `NÃO MEDIDO`, código 3.
 - **O essencial nunca espera**, em lado nenhum: os `Envios` não deixam. Este teste não pode mostrar essencial mais rápido, só se ele cabe no teto.
 - **Passar do teto aqui não custa nada.** Numa placa cheia custaria, e este teste não diz quanto. Um lado que espera menos porque passou do teto não ganhou.
