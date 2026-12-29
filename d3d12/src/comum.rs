@@ -50,7 +50,7 @@ impl Nucleo {
 ///
 /// O sinal pode falhar depois de a lista já ter ido: a placa trabalha e a cerca
 /// não vai contar. Por isso o que falta sinalizar é lembrado e tentado de novo.
-pub(crate) struct Marco {
+pub struct Marco {
     disp: ID3D12Device,
     pub fila: ID3D12CommandQueue,
     pub cerca: ID3D12Fence,

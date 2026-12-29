@@ -59,6 +59,18 @@ Quem chama hoje é só o `conferir`. Um programa carregado faz as próprias cóp
 
 `FrukiContent` ainda não tem quem o chame: falta um manifesto de verdade.
 
+### Medição
+
+`fruki.exe medir <pasta>` repete uma carga nossa, sempre a mesma, com e sem o controlador de memória (`Admissao`), numa ordem em que os dois lados pegam cada momento por igual. Cada quadro sobe recursos pelos `Envios`, faz uma computação, oito desenhos e oito cópias. Escreve na pasta `quadros.csv`, com cada quadro de cada corrida, e o cache dos nossos dois pipelines.
+
+- **Tempos separados:** CPU no envio, CPU no desenho, CPU parada esperando a placa, e a placa por carimbos de tempo da fila gráfica. A cópia da fila de cópia não tem carimbo: sai o tempo do pedido à entrega, que inclui a espera de um quadro para o outro.
+- **Só compara o que é igual:** os bytes enviados, a imagem e os últimos buffers têm de ser idênticos em todas as corridas, e iguais ao que foi pedido. Se o controlador adiou e a carga mudou, dá `NÃO MEDIDO`, código 3.
+- **O ruído vai ao lado da diferença:** é a maior distância entre corridas do mesmo lado. Diferença menor que ele, ou que 5%, sai como `não se distingue`. São muitas linhas, e uma pode passar por acaso: só vale o que se repete rodando de novo.
+- **O lado "sem" ainda é a Fruki**, só que com tudo na placa e nada esperando. Isto não mede a Fruki contra o D3D12 do sistema.
+- **Cache frio é sem o nosso arquivo.** O do próprio driver não se apaga daqui.
+- Usa poucas dezenas de MB. Com menos de 1 GB livre na RAM ou no orçamento da placa não começa.
+- Sem janela nem VSync: os FPS são de quadros prontos, não exibidos. **Não dizem nada de jogo**, e por software só provam que o instrumento funciona.
+
 ### Controle
 
 `fruki_entrada::Entrada` recebe a leitura crua e devolve o que é do menu e o que é do jogo. O programa carregado só tem o `XInputGetState` da Fruki, que mostra o segundo.
@@ -133,6 +145,7 @@ O que impede carregar um jogo: [INTERFACES.md](INTERFACES.md). Roteiro da primei
     fruki.exe ensaio <pasta>      usa o menu com teclas e confere a tela
     fruki.exe transbordo          reserva, cria, lê e libera uma textura na memória do PC
     fruki.exe interfaces [pasta]  o ID3D12Device1 no sistema e na Fruki, com os mesmos códigos e bytes
+    fruki.exe medir <pasta>       a mesma carga com e sem o controlador de memória, com os tempos e o ruído
     fruki.exe janela              a cena com o menu: F9 e F10
 
 Como construir, com que versões, e o que tem de dar certo: [CONSTRUIR.md](CONSTRUIR.md).

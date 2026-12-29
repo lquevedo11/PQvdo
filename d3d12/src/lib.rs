@@ -22,7 +22,7 @@ mod recurso;
 static UM_POR_VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub use apresenta::{Apresentador, Feito, Painel};
-pub use comum::{executar, retidas, vivos};
+pub use comum::{Marco, executar, retidas, vivos};
 pub use envios::{Entrega, Envios, ErroEnvio, Passo};
 pub use dispositivo::{envolver, medir, nomes, ordinal, usar_politica};
 pub use recurso::{biblioteca, lugar_real};
