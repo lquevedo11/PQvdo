@@ -67,8 +67,8 @@ struct Lote {
 /// Cria recursos e enche-os pela fila de cópia, na ordem do
 /// `FrukiStreamScheduler`, sem passar de um tanto por vez.
 ///
-/// Um pedido só termina quando a placa acaba a cópia e `quadro` o entrega: até lá a chave não pode
-/// repetir, e ninguém recebe um recurso pela metade.
+/// Um pedido só termina quando a placa acaba a cópia e `quadro` o entrega: até
+/// lá a chave não pode repetir, e ninguém recebe um recurso pela metade.
 ///
 /// shortcut: os dados ficam em memória até a cópia sair; ler direto do arquivo
 /// para o buffer quando houver de onde ler.
@@ -331,10 +331,10 @@ pub(crate) mod provas {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
     use std::sync::{Mutex, mpsc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use fruki_contrato::{Conta, Onde, Pedido};
-    use windows::Win32::Foundation::{E_FAIL, HANDLE};
+    use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG;
@@ -353,7 +353,6 @@ pub(crate) mod provas {
     /// mas cada um pode mentir sozinho.
     static PERDIDO: AtomicBool = AtomicBool::new(false);
     static CERCA_NO_FIM: AtomicBool = AtomicBool::new(false);
-    static NAO_ESPERA: AtomicBool = AtomicBool::new(false);
     static TABELAS: Mutex<Option<(ID3D12CommandQueue_Vtbl, ID3D12Fence_Vtbl, ID3D12Device_Vtbl)>> = Mutex::new(None);
     static ORDEM: Mutex<Vec<&str>> = Mutex::new(Vec::new());
 
@@ -374,17 +373,11 @@ pub(crate) mod provas {
         }
         let f = certas(|t| t.1.GetCompletedValue);
         // SAFETY: idem.
-        unsafe { f(c) }
-    }
-    unsafe extern "system" fn espera(c: *mut c_void, v: u64, e: HANDLE) -> HRESULT {
-        if NAO_ESPERA.load(SeqCst) {
-            return E_FAIL;
+        let v = unsafe { f(c) };
+        if v > 0 {
+            ORDEM.lock().unwrap().push("cerca");
         }
-        let f = certas(|t| t.1.SetEventOnCompletion);
-        // SAFETY: idem.
-        let r = unsafe { f(c, v, e) };
-        ORDEM.lock().unwrap().push("esperou");
-        r
+        v
     }
     unsafe extern "system" fn motivo(d: *mut c_void) -> HRESULT {
         if PERDIDO.load(SeqCst) {
@@ -449,7 +442,7 @@ pub(crate) mod provas {
     fn com_espiao(f: impl FnOnce(Envios) + Send + 'static) {
         let _um = crate::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
         FALHAM.store(0, SeqCst);
-        [&PERDIDO, &CERCA_NO_FIM, &NAO_ESPERA].into_iter().for_each(|x| x.store(false, SeqCst));
+        [&PERDIDO, &CERCA_NO_FIM].into_iter().for_each(|x| x.store(false, SeqCst));
         let (diz, ouve) = mpsc::channel();
         std::thread::spawn(move || {
             // SAFETY: os objetos do sistema vivem até as trocas serem desfeitas.
@@ -466,7 +459,7 @@ pub(crate) mod provas {
                 let nossa = e.marco.cerca.clone();
                 espiar(&fila, &cerca, &nossa, &hosp);
                 let q = Troca::<ID3D12CommandQueue_Vtbl>::nova(fila.as_raw(), |t| t.Signal = sinal);
-                let c = Troca::<ID3D12Fence_Vtbl>::nova(nossa.as_raw(), |t| (t.GetCompletedValue, t.SetEventOnCompletion) = (chegou, espera));
+                let c = Troca::<ID3D12Fence_Vtbl>::nova(nossa.as_raw(), |t| t.GetCompletedValue = chegou);
                 // A tabela do dispositivo é a de uma versão mais nova: só um
                 // método muda, no lugar, numa cópia do tamanho dela.
                 let d1: ID3D12Device1 = hosp.cast().unwrap();
@@ -550,28 +543,28 @@ pub(crate) mod provas {
             drop(e);
             let o = ORDEM.lock().unwrap().clone();
             let (primeira, liberou) = (o.first().copied(), o.iter().filter(|x| **x == "liberou").count());
-            assert!(primeira == Some("esperou") && liberou >= 4, "{o:?}");
+            assert!(primeira == Some("cerca") && liberou >= 4, "{o:?}");
         });
     }
 
     #[test]
     fn sem_cerca_e_sem_perda_confirmada_nada_e_liberado() {
-        // O sinal nunca vai, a espera falha, ou a cerca diz o fim sem o sistema
-        // confirmar perda nenhuma.
-        for (espera_falha, fim) in [(false, false), (true, false), (true, true)] {
+        // O sinal nunca vai; vai, e a placa não anda; ou a cerca diz o fim sem o
+        // sistema confirmar perda nenhuma.
+        for (vai, fim) in [(false, false), (true, false), (true, true)] {
             com_espiao(move |mut e| {
                 pedir(&mut e, 0..4);
-                FALHAM.store(if espera_falha { 0 } else { u32::MAX }, SeqCst);
-                NAO_ESPERA.store(espera_falha, SeqCst);
+                FALHAM.store(if vai { 0 } else { u32::MAX }, SeqCst);
                 let porta = e.disp.clone();
                 // SAFETY: segura a placa, para a cerca não chegar sozinha.
                 let porta: ID3D12Fence = unsafe { porta.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
                 unsafe { e.fila().Wait(&porta, 1) }.unwrap();
-                assert_eq!(e.quadro().is_err(), !espera_falha);
+                assert_eq!(e.quadro().is_err(), !vai);
                 CERCA_NO_FIM.store(fim, SeqCst);
                 let (antes, retidas_antes) = (vivos(), retidas());
                 drop(e);
                 assert_eq!(retidas(), retidas_antes + 1, "prendeu sem contar");
+                // Mesmo com a placa andando depois, o que ficou preso não volta.
                 let o = ORDEM.lock().unwrap().clone();
                 // SAFETY: a CPU abre a porta.
                 unsafe { porta.Signal(1) }.unwrap();
@@ -579,6 +572,30 @@ pub(crate) mod provas {
                 assert!(!o.contains(&"liberou") && vivos() > 4 && vivos() <= antes, "{o:?}");
             });
         }
+    }
+
+    #[test]
+    fn soltar_ainda_espera_a_placa_que_anda_a_tempo() {
+        com_espiao(|mut e| {
+            // SAFETY: a placa só passa daqui quando a CPU abrir a porta.
+            let porta: ID3D12Fence = unsafe { e.disp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+            unsafe { e.fila().Wait(&porta, 1) }.unwrap();
+            pedir(&mut e, 0..4);
+            e.quadro().unwrap();
+            let (antes, comeco) = (retidas(), Instant::now());
+            let abre = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                ORDEM.lock().unwrap().push("abriu");
+                // SAFETY: idem.
+                unsafe { porta.Signal(1) }.unwrap();
+            });
+            drop(e);
+            assert!(comeco.elapsed() >= Duration::from_millis(150));
+            abre.join().unwrap();
+            let o = ORDEM.lock().unwrap().clone();
+            assert!(o[0] == "abriu" && o.iter().filter(|x| **x == "liberou").count() >= 4, "{o:?}");
+            assert_eq!(retidas(), antes);
+        });
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use fruki_core::fruki_memory::FrukiHostMemory;
 use fruki_contrato::{Conta, Protegida, Relogio};
@@ -102,17 +103,37 @@ impl Marco {
         // Perder o dispositivo também acorda quem espera.
         if self.ate()? >= valor { Ok(()) } else { Err(E_UNEXPECTED.into()) }
     }
+    /// Se a placa largou tudo ou o sistema confirma que o dispositivo se perdeu.
+    /// Pergunta até [`ESPERA_AO_SOLTAR`], em vez de pedir um aviso: a cerca pode
+    /// nunca andar, e um evento teria de viver tanto quanto ela.
+    fn largou(&mut self) -> bool {
+        let fim = Instant::now() + ESPERA_AO_SOLTAR;
+        loop {
+            let _ = self.sinalizar();
+            // SAFETY: consulta.
+            if self.ate().is_ok_and(|v| v >= self.enviado) || unsafe { self.disp.GetDeviceRemovedReason() }.is_err() {
+                return true;
+            }
+            if Instant::now() >= fim {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     /// Solta `uso`, que é tudo o que as listas enviadas tocam, depois de a placa
     /// acabar ou de o sistema confirmar que o dispositivo se perdeu. Sem nenhuma
-    /// das duas provas fica preso para sempre, e [`retidas`] conta.
+    /// das duas provas no prazo fica preso para sempre, e [`retidas`] conta.
     pub fn soltar<T>(&mut self, uso: T) {
-        // SAFETY: consulta.
-        if self.esperar(self.enviado).is_err() && unsafe { self.disp.GetDeviceRemovedReason() }.is_ok() {
+        if !self.largou() {
             RETIDAS.fetch_add(1, Relaxed);
             std::mem::forget((uso, self.fila.clone(), self.cerca.clone()));
         }
     }
 }
+
+/// Mais que os 2 s em que o Windows costuma dar uma placa travada por perdida:
+/// se ela se perder, dá tempo de saber.
+const ESPERA_AO_SOLTAR: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
 
 static RETIDAS: AtomicUsize = AtomicUsize::new(0);
 

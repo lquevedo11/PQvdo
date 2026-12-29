@@ -51,6 +51,7 @@ O runtime **não** sabe que recurso cada lista usa (tabelas de descritores não 
 - Sem lugar, ou sem memória, o pedido volta com `retry` e nada se perde. Recusado pelo D3D12, é entregue como erro e os outros seguem.
 - Com a fila cheia o `pedir` recusa e **devolve os dados**, para pedir de novo. O núcleo guarda um lugar para o essencial e um para o visível (com três ou mais), então os adiantados parados por pressão no PC não barram o que se vê.
 - Se o sinal da cerca falhar depois de a cópia já ter ido, `quadro` devolve o erro, nada se perde e o sinal é tentado de novo na chamada seguinte. Ao soltar, os `Envios`, o apresentador e `executar` só devolvem memória com a cerca no valor ou com a perda que `GetDeviceRemovedReason` confirma; a cerca em `u64::MAX` sozinha não basta.
+- Ao soltar, e só ali, a espera tem prazo: 5 s. Uma placa que não anda e não é dada por perdida não prende o programa. A espera de cada quadro segue sem prazo.
 - Sem nenhuma das duas provas **a memória fica presa até o fim do programa**, de propósito, e continua contada como viva. `fruki_d3d12::retidas()` diz quantas vezes, e o `fruki.exe` mostra e acaba em `ERRO`. O normal é zero.
 - O recurso chega em `COMMON`, sem precisar de barreira.
 
