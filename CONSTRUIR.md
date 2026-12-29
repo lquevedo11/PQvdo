@@ -17,10 +17,10 @@ No Windows: um "x64 Native Tools Command Prompt", com o LLVM no `PATH`, chamando
 
     export DXC=dxc
     bash prova/fazer.sh
-    export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/Brepro --remap-path-prefix=$PWD=fruki --remap-path-prefix=$HOME/.cargo/registry/src=crates"
+    export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/Brepro -C link-arg=/DEBUG:NONE --remap-path-prefix=$PWD=fruki --remap-path-prefix=$HOME/.cargo/registry/src=crates"
     cargo build --release --locked -p fruki --target x86_64-pc-windows-msvc
 
-O `/Brepro` tira a data do executável, e os `remap` tiram os caminhos desta máquina.
+Com as ferramentas da tabela, o mesmo commit dá o mesmo `fruki.exe`, byte a byte, em qualquer pasta: `/Brepro` tira a data, `/DEBUG:NONE` tira o arquivo de símbolos, que leva a pasta, e os `remap` tiram os caminhos da máquina.
 
 `fazer.sh` escreve `gerado/` (fora do git) e compara com `prova/gerado.sha256`. Com as versões da tabela os quatro arquivos saem idênticos, byte a byte. Com outras o hash muda sem que nada esteja errado, e quem decide é o `conferir`.
 
