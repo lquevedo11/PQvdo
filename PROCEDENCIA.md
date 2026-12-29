@@ -2,7 +2,7 @@
 
 Escrito do zero para a Fruki. Nenhum arquivo, trecho, tabela, shader ou binário de Polar, VODKA, Tequila, Beddie ou outro port, nem de jogo.
 
-Fontes: a documentação pública do Direct3D 12 e do DXGI, o cabeçalho `d3d12.h` do SDK do Windows (usado para compilar a prova; não está aqui) e a especificação "PE Format" da Microsoft; para os controles, a documentação do XInput, do Raw Input e do HID do Windows. A ordem dos botões do DualSense é a que o descritor HID do próprio aparelho declara, como conhecida publicamente; **falta conferir num aparelho**. Os exemplos do DirectX-Graphics-Samples (MIT) só foram compilados à parte e abertos, para teste: nenhum trecho deles está aqui.
+Fontes: a documentação pública do Direct3D 12 e do DXGI, o cabeçalho `d3d12.h` do SDK do Windows (usado para compilar a prova; não está aqui) e a especificação "PE Format" da Microsoft; para os controles, a documentação do XInput, do Raw Input e do HID do Windows. A ordem dos botões do DualSense é a que o descritor HID do próprio aparelho declara, como conhecida publicamente; **falta conferir num aparelho**. Os exemplos do DirectX-Graphics-Samples (MIT) só foram compilados à parte e abertos, para teste: nenhum trecho deles está aqui. O `prova/multithreading/` é nosso: não traz nada deles, só aponta para o commit e os pacotes. Do Xbox-GDK-Samples (MIT) foram vistos a lista de arquivos e os nomes dos cabeçalhos que um exemplo inclui, para dizer o que falta; nada foi usado.
 
 Dependências: as crates `windows` da Microsoft (MIT ou Apache-2.0) e as que elas trazem.
 

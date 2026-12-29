@@ -1,31 +1,54 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{E_NOTIMPL, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::{BOOL, GUID, IUnknown, Interface, PCWSTR, Ref, Result, implement};
 
 use crate::comum::{IFruki, Vivo, como_objeto, emprestar};
+use crate::lista8::Grupos;
 use crate::recurso::{Alocador, Assinatura, Consultas, Descritores, Indireta, Pipeline, Recurso};
+
+/// O que só se oferece com o `ID3D12GraphicsCommandList8` do sistema por trás.
+const NOVAS: [GUID; 8] = [
+    ID3D12GraphicsCommandList1::IID,
+    ID3D12GraphicsCommandList2::IID,
+    ID3D12GraphicsCommandList3::IID,
+    ID3D12GraphicsCommandList4::IID,
+    ID3D12GraphicsCommandList5::IID,
+    ID3D12GraphicsCommandList6::IID,
+    ID3D12GraphicsCommandList7::IID,
+    ID3D12GraphicsCommandList8::IID,
+];
 
 /// Uma lista de comandos. Cada comando vai direto para a do sistema: sem
 /// gravação intermediária não há cópia, nem espera, nem trabalho no envio.
-#[implement(ID3D12GraphicsCommandList, IFruki)]
+#[implement(ID3D12GraphicsCommandList8, IFruki)]
 pub(crate) struct Lista {
     pub hosp: ID3D12GraphicsCommandList,
+    /// `None` num sistema sem `ID3D12GraphicsCommandList8`: ali a nossa também o recusa.
+    pub hosp8: Option<ID3D12GraphicsCommandList8>,
     disp: ID3D12Device,
     /// Para trocar os recursos de um lote de barreiras sem alocar a cada um.
     /// O D3D12 já proíbe usar uma lista de duas threads ao mesmo tempo.
     barreiras: RefCell<Vec<D3D12_RESOURCE_BARRIER>>,
+    pub grupos: RefCell<Grupos>,
+    /// Gravaram um comando que não temos. Ele não devolve código, então quem
+    /// recusa é o `Close`, como o D3D12 faz com erro de gravação.
+    pub recusada: Cell<bool>,
     _vivo: Vivo,
 }
 filho!(Lista_Impl);
 
 impl Lista {
-    pub fn nova(disp: ID3D12Device, hosp: ID3D12GraphicsCommandList) -> ID3D12GraphicsCommandList {
-        Self { hosp, disp, barreiras: RefCell::default(), _vivo: Vivo::novo() }.into()
+    pub fn nova(disp: ID3D12Device, hosp: ID3D12GraphicsCommandList) -> Result<ID3D12GraphicsCommandList8> {
+        let hosp8 = hosp.cast().ok();
+        let tem8 = hosp8.is_some();
+        let nova: ID3D12GraphicsCommandList8 =
+            Self { hosp, hosp8, disp, barreiras: RefCell::default(), grupos: RefCell::default(), recusada: Cell::new(false), _vivo: Vivo::novo() }.into();
+        Ok(if tem8 { nova } else { sem_interfaces!(nova, ID3D12GraphicsCommandList8_Vtbl, NOVAS) })
     }
 }
 
@@ -77,10 +100,13 @@ macro_rules! diretos {
 
 impl ID3D12GraphicsCommandList_Impl for Lista_Impl {
     fn Close(&self) -> Result<()> {
-        no_hosp!(self.hosp, Close).ok()
+        no_hosp!(self.hosp, Close).ok()?;
+        if self.recusada.get() { Err(E_NOTIMPL.into()) } else { Ok(()) }
     }
     fn Reset(&self, a: Ref<ID3D12CommandAllocator>, p: Ref<ID3D12PipelineState>) -> Result<()> {
-        no_hosp!(self.hosp, Reset, cru!(a, Alocador), cru!(p, Pipeline)).ok()
+        no_hosp!(self.hosp, Reset, cru!(a, Alocador), cru!(p, Pipeline)).ok()?;
+        self.recusada.set(false);
+        Ok(())
     }
     fn ClearState(&self, p: Ref<ID3D12PipelineState>) {
         no_hosp!(self.hosp, ClearState, cru!(p, Pipeline));
@@ -148,6 +174,8 @@ impl ID3D12GraphicsCommandList_Impl for Lista_Impl {
         no_hosp!(self.hosp, ResourceBarrier, n, lote.as_ptr());
     }
     fn ExecuteBundle(&self, l: Ref<ID3D12GraphicsCommandList>) {
+        // Uma lista nossa responde as duas interfaces no mesmo ponteiro.
+        let l = emprestar::<ID3D12GraphicsCommandList8>(l.as_ref().map_or(std::ptr::null_mut(), |l| l.as_raw()));
         no_hosp!(self.hosp, ExecuteBundle, cru!(l, Lista));
     }
     fn SetDescriptorHeaps(&self, n: u32, h: *const Option<ID3D12DescriptorHeap>) {

@@ -391,6 +391,7 @@ mod testes {
     /// só olhando a lista se vê que nenhuma nossa escapou.
     #[test]
     fn a_lista_de_filas_vai_com_as_do_sistema() {
+        let _um = crate::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
         let mut hosp: Option<ID3D12Device> = None;
         // SAFETY: objetos criados e soltos aqui.
         unsafe {

@@ -14,15 +14,30 @@ use crate::lista::Lista;
 use crate::recurso::{Alocador, Assinatura, Biblioteca, Bloco, Cerca, Consultas, Indireta, Pipeline, Recurso, bloco, descritores, embrulhar, proprio};
 use crate::{dxgi, fila};
 
-#[implement(ID3D12Device1, IFruki)]
+#[implement(ID3D12Device10, IFruki)]
 pub(crate) struct Dispositivo {
     pub hosp: ID3D12Device,
     /// O mesmo objeto do sistema. Sem ele o dispositivo nem nasce, e assim
     /// quem recebe `ID3D12Device1` recebe os três métodos de verdade.
     hosp1: ID3D12Device1,
+    /// `None` num sistema sem `ID3D12Device10`: ali o nosso também o recusa.
+    pub hosp10: Option<ID3D12Device10>,
     pub nucleo: Arc<Nucleo>,
     _vivo: Vivo,
 }
+
+/// O que só se oferece com o `ID3D12Device10` do sistema por trás.
+const NOVAS: [GUID; 9] = [
+    ID3D12Device2::IID,
+    ID3D12Device3::IID,
+    ID3D12Device4::IID,
+    ID3D12Device5::IID,
+    ID3D12Device6::IID,
+    ID3D12Device7::IID,
+    ID3D12Device8::IID,
+    ID3D12Device9::IID,
+    ID3D12Device10::IID,
+];
 
 /// Um dispositivo nosso por cima de `hosp`, sempre novo. O programa passa pelo
 /// [`criar_dispositivo`], que devolve o mesmo enquanto ele viver.
@@ -30,6 +45,8 @@ pub(crate) struct Dispositivo {
 /// `E_NOINTERFACE` se o sistema não tem `ID3D12Device1` (Windows 10 antes da 1607).
 pub fn envolver(hosp: ID3D12Device, politica: Box<dyn Politica>) -> Result<ID3D12Device> {
     let hosp1 = hosp.cast()?;
+    let hosp10 = hosp.cast::<ID3D12Device10>().ok();
+    let tem10 = hosp10.is_some();
     let mut arq = D3D12_FEATURE_DATA_ARCHITECTURE::default();
     // SAFETY: consultas com estruturas nossas.
     let (placa, soube) = unsafe {
@@ -48,13 +65,20 @@ pub fn envolver(hosp: ID3D12Device, politica: Box<dyn Politica>) -> Result<ID3D1
         relogios: Mutex::default(),
     });
     let nosso = com_retorno!(
-        Dispositivo { hosp, hosp1, nucleo, _vivo: Vivo::novo() }.into(),
-        ID3D12Device1,
-        ID3D12Device1_Vtbl,
-        base__.GetResourceAllocationInfo(m: u32, n: u32, d: *const D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_ALLOCATION_INFO,
-        base__.GetCustomHeapProperties(m: u32, t: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES,
-        base__.GetAdapterLuid() -> LUID
+        Dispositivo { hosp, hosp1, hosp10, nucleo, _vivo: Vivo::novo() }.into(),
+        ID3D12Device10,
+        ID3D12Device10_Vtbl,
+        base__.base__.base__.base__.base__.base__.base__.base__.base__.base__
+            .GetResourceAllocationInfo(m: u32, n: u32, d: *const D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_ALLOCATION_INFO,
+        base__.base__.base__.base__.base__.base__.base__.base__.base__.base__
+            .GetCustomHeapProperties(m: u32, t: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES,
+        base__.base__.base__.base__.base__.base__.base__.base__.base__.base__.GetAdapterLuid() -> LUID,
+        base__.base__.base__.base__.base__.base__
+            .GetResourceAllocationInfo1(m: u32, n: u32, d: *const D3D12_RESOURCE_DESC, i: *mut D3D12_RESOURCE_ALLOCATION_INFO1) -> D3D12_RESOURCE_ALLOCATION_INFO,
+        base__.base__
+            .GetResourceAllocationInfo2(m: u32, n: u32, d: *const D3D12_RESOURCE_DESC1, i: *mut D3D12_RESOURCE_ALLOCATION_INFO1) -> D3D12_RESOURCE_ALLOCATION_INFO
     );
+    let nosso = if tem10 { nosso } else { sem_interfaces!(nosso, ID3D12Device10_Vtbl, NOVAS) };
     Ok(ID3D12Device::clone(&nosso))
 }
 
@@ -64,8 +88,8 @@ pub(crate) fn nosso(disp: &ID3D12Device) -> Option<&Dispositivo> {
         return None;
     }
     // SAFETY: conferido acima que é nosso, e o nosso responde `ID3D12Device`
-    // no mesmo ponteiro de `ID3D12Device1`.
-    Some(unsafe { std::mem::transmute::<&ID3D12Device, &ID3D12Device1>(disp).as_impl() })
+    // no mesmo ponteiro de `ID3D12Device10`.
+    Some(unsafe { std::mem::transmute::<&ID3D12Device, &ID3D12Device10>(disp).as_impl() })
 }
 
 /// A memória agora, como a política a recebe, e o LUID da placa que respondeu.
@@ -100,14 +124,14 @@ impl ID3D12Object_Impl for Dispositivo_Impl {
 }
 
 impl Dispositivo_Impl {
-    fn eu(&self) -> ID3D12Device {
-        ID3D12Device::clone(&ComObjectInterface::<ID3D12Device1>::as_interface_ref(self))
+    pub fn eu(&self) -> ID3D12Device {
+        ID3D12Device::clone(&ComObjectInterface::<ID3D12Device10>::as_interface_ref(self))
     }
 }
 
 /// Os objetos do sistema de uma lista do programa. Nulo, ou de outro
 /// dispositivo que não os nossos, é recusado aqui: o driver não tem de aguentar.
-fn hospedeiros<T: Interface>(n: u32, o: *const Option<T>) -> Result<Vec<*mut c_void>> {
+pub(crate) fn hospedeiros<T: Interface>(n: u32, o: *const Option<T>) -> Result<Vec<*mut c_void>> {
     if n == 0 {
         return Ok(Vec::new());
     }
@@ -172,10 +196,30 @@ impl ID3D12Device_Impl for Dispositivo_Impl {
         &self, no: u32, t: D3D12_COMMAND_LIST_TYPE, a: Ref<ID3D12CommandAllocator>, p: Ref<ID3D12PipelineState>, riid: *const GUID, s: *mut *mut c_void,
     ) -> Result<()> {
         let h = criar(|g, s| no_hosp!(self.hosp, CreateCommandList, no, t, cru!(a, Alocador), cru!(p, Pipeline), g, s))?;
-        entregar(Lista::nova(self.eu(), h), riid, s)
+        entregar(Lista::nova(self.eu(), h)?, riid, s)
     }
     fn CheckFeatureSupport(&self, f: D3D12_FEATURE, d: *mut c_void, n: u32) -> Result<()> {
-        no_hosp!(self.hosp, CheckFeatureSupport, f, d, n).ok()
+        no_hosp!(self.hosp, CheckFeatureSupport, f, d, n).ok()?;
+        // O que o driver tem e nós recusamos não pode ser anunciado.
+        // SAFETY: o sistema aceitou o tamanho e preencheu a estrutura deste pedido.
+        unsafe {
+            match f {
+                D3D12_FEATURE_D3D12_OPTIONS5 => (*d.cast::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>()).RaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED,
+                D3D12_FEATURE_D3D12_OPTIONS7 => {
+                    (*d.cast::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>()).SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
+                }
+                D3D12_FEATURE_EXISTING_HEAPS => (*d.cast::<D3D12_FEATURE_DATA_EXISTING_HEAPS>()).Supported = false.into(),
+                D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT => {
+                    (*d.cast::<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_SUPPORT>()).Support = D3D12_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAG_NONE;
+                }
+                D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPE_COUNT => (*d.cast::<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPE_COUNT>()).Count = 0,
+                D3D12_FEATURE_SHADER_CACHE => {
+                    (*d.cast::<D3D12_FEATURE_DATA_SHADER_CACHE>()).SupportFlags.0 &= !D3D12_SHADER_CACHE_SUPPORT_SHADER_SESSION_DELETE.0;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
     fn CreateDescriptorHeap(&self, d: *const D3D12_DESCRIPTOR_HEAP_DESC, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
         let h = criar(|g, s| no_hosp!(self.hosp, CreateDescriptorHeap, d, g, s))?;

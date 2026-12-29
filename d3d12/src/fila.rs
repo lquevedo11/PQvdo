@@ -61,7 +61,7 @@ impl ID3D12CommandQueue_Impl for Fila_Impl {
         }
         // SAFETY: `n` ponteiros do programa, todos de listas nossas; a lista
         // gráfica é a única que existe, no mesmo ponteiro.
-        let cruas: Vec<*mut c_void> = unsafe { std::slice::from_raw_parts(listas.cast::<Option<ID3D12GraphicsCommandList>>(), n as usize) }
+        let cruas: Vec<*mut c_void> = unsafe { std::slice::from_raw_parts(listas.cast::<Option<ID3D12GraphicsCommandList8>>(), n as usize) }
             .iter()
             .map(|l| cru!(l, Lista))
             .collect();

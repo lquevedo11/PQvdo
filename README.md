@@ -116,9 +116,13 @@ Limites: não há como saber pelo Windows que dois aparelhos são o mesmo, só q
 |---|---|
 | `ID3D12Device1` | os três métodos, repassados ao sistema com os objetos dele. Num sistema que não a tem (Windows 10 antes da 1607) a criação do dispositivo falha com `E_NOINTERFACE`, em vez de anunciar o que não funcionaria |
 | `ID3D12PipelineLibrary` | inteira. Os bytes que o programa dá a `CreatePipelineLibrary` têm de durar o que durar a biblioteca, como no sistema: ele não copia, e a Fruki também não. Se o driver não tem, o erro dele (`DXGI_ERROR_UNSUPPORTED`) chega ao programa |
-| `ID3D12Device2` em diante, `ID3D12PipelineLibrary1` | recusadas com `E_NOINTERFACE` |
+| `ID3D12Device2` a `ID3D12Device10`, `ID3D12GraphicsCommandList1` a `8` | oferecidas só se o sistema tem `ID3D12Device10` e a lista 8; senão, todas recusadas. O que falta dentro delas está abaixo |
+| `ID3D12Device11` em diante, lista `9` em diante, `ID3D12PipelineLibrary1`, `ID3D12Resource1`, `ID3D12Heap1`, `ID3D12Fence1` | recusadas com `E_NOINTERFACE` |
 | `IDXGIFactory` a `IDXGIFactory6`, `IDXGISwapChain` a `IDXGISwapChain3` | inteiras, repassadas ao sistema com a fila dele; as telas voltam com a nossa casca. As versões seguintes: `E_NOINTERFACE` |
 
+- **Dentro do `ID3D12Device10`, não existe:** objeto de estado e traçado de raios, metacomando, sessão protegida, sessão de cache de shader, rastreador de vida, bloco de memória já existente, sampler feedback. Criar responde `E_NOTIMPL` com a saída nula, e `CheckFeatureSupport` diz que não há, mesmo que o driver tenha.
+- **Comando de lista não devolve código.** Gravar um que não existe marca a lista, e o `Close` dela responde `E_NOTIMPL`. `Reset` limpa.
+- **Pipeline em fluxo** (`CreatePipelineState`) com um pedaço que a Fruki não conhece é recusado com `E_NOTIMPL`: sem o tamanho dele, um objeto nosso poderia chegar ao driver.
 - **Um dispositivo por placa.** Criar de novo com o primeiro ainda vivo devolve o mesmo objeto, com a política com que ele nasceu.
 - **Nulos numa lista** de cercas ou de objetos são recusados com `E_INVALIDARG` antes do driver, que pode não aguentar. Isto passou a valer também em `MakeResident` e `Evict`.
 - **`SetResidencyPriority` não tem resposta que se leia.** Provado é que o driver recebe os objetos e valores certos, não que ele faça algo com isso. A política de memória da Fruki também não olha para essa prioridade.
@@ -149,7 +153,7 @@ Limites: não há como saber pelo Windows que dois aparelhos são o mesmo, só q
 
 ## O que o runtime recusa
 
-Interfaces além das de cima e de `ID3D12GraphicsCommandList` (`E_NOINTERFACE`), objetos divididos entre processos (`E_NOTIMPL`); no carregador, TLS, importação adiada e .NET. O que falta de importação vem numa lista só.
+Interfaces além das de cima (`E_NOINTERFACE`), objetos divididos entre processos (`E_NOTIMPL`); no carregador, TLS, importação adiada e .NET. O que falta de importação vem numa lista só.
 
 ## O que funciona e o que falta
 
@@ -185,6 +189,7 @@ O que impede carregar um jogo: [INTERFACES.md](INTERFACES.md). Roteiro da primei
     fruki.exe ensaio <pasta>      usa o menu com teclas e confere a tela
     fruki.exe transbordo          reserva, cria, lê e libera uma textura na memória do PC
     fruki.exe interfaces [pasta]  o ID3D12Device1 no sistema e na Fruki, com os mesmos códigos e bytes
+    fruki.exe device10            o ID3D12Device10 e a lista 8 no sistema e na Fruki, e o que ela recusa
     fruki.exe medir <pasta>       a mesma carga com e sem o controlador de memória, com os tempos e o ruído
     fruki.exe teto <pasta>        ofertas entregues no prazo sob um teto de memória inventado
     fruki.exe janela              a cena com o menu: F9 e F10

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use fruki_core::fruki_memory::FrukiHostMemory;
 use fruki_contrato::{Conta, Protegida, Relogio};
-use windows::Win32::Foundation::{E_UNEXPECTED, HANDLE, S_FALSE};
+use windows::Win32::Foundation::{E_NOTIMPL, E_UNEXPECTED, HANDLE, S_FALSE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
@@ -320,4 +320,52 @@ macro_rules! com_retorno {
         unsafe { *obj.as_raw().cast::<*const $vt>() = &tabelas.1 };
         obj
     }};
+}
+
+/// Num sistema que não tem as interfaces `$iids`, faz o objeto recém-criado
+/// recusá-las também: a estrutura gerada responderia por todas as que declara.
+/// Vale para a interface e para a identidade, que são por onde o programa chega.
+macro_rules! sem_interfaces {
+    ($obj:expr, $vt:ty, $iids:expr) => {{
+        let obj = $obj;
+        let eu: ::windows::core::IUnknown = obj.cast()?;
+        sem_interfaces!(@tabela obj, $vt, $iids);
+        sem_interfaces!(@tabela eu, ::windows::core::IInspectable_Vtbl, $iids);
+        obj
+    }};
+    (@tabela $o:ident, $vt:ty, $iids:expr) => {{
+        type Consulta = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> ::windows::core::HRESULT;
+        static TABELA: ::std::sync::OnceLock<(Consulta, $vt)> = ::std::sync::OnceLock::new();
+        unsafe extern "system" fn consulta(eu: *mut c_void, riid: *const GUID, s: *mut *mut c_void) -> ::windows::core::HRESULT {
+            // SAFETY: argumentos do programa, conforme o contrato de `QueryInterface`.
+            unsafe {
+                if !riid.is_null() && !s.is_null() && $iids.contains(&*riid) {
+                    *s = ::std::ptr::null_mut();
+                    return ::windows::Win32::Foundation::E_NOINTERFACE;
+                }
+                (TABELA.get().expect("tabela pronta antes do objeto").0)(eu, riid, s)
+            }
+        }
+        // SAFETY: a primeira palavra de uma interface é a tabela dela, e o
+        // objeto ainda é só nosso; toda tabela começa pela de `IUnknown`.
+        unsafe {
+            let lugar = $o.as_raw().cast::<*const $vt>();
+            *lugar = &TABELA.get_or_init(|| {
+                let mut t: $vt = ::std::ptr::read(*lugar);
+                let base = (&raw mut t).cast::<::windows::core::IUnknown_Vtbl>();
+                let gerada = (*base).QueryInterface;
+                (*base).QueryInterface = consulta;
+                (gerada, t)
+            }).1;
+        }
+    }};
+}
+
+/// Recusa criar o que não temos como embrulhar, sem deixar lixo na saída.
+pub(crate) fn recusar(s: *mut *mut c_void) -> Result<()> {
+    if !s.is_null() {
+        // SAFETY: lugar de um ponteiro, do programa.
+        unsafe { *s = std::ptr::null_mut() };
+    }
+    Err(E_NOTIMPL.into())
 }

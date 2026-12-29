@@ -5,6 +5,8 @@ mod cache;
 #[cfg(windows)]
 mod conferir;
 #[cfg(windows)]
+mod device10;
+#[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
 mod ensaio;
@@ -31,7 +33,7 @@ fn main() -> std::process::ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let qual = args.iter().position(|a| a == "--placa").map(|i| args.drain(i..args.len().min(i + 2)).nth(1).unwrap_or_default());
     #[cfg(windows)]
-    if matches!(args.first().map(String::as_str), Some("conferir" | "janela" | "ensaio" | "transbordo" | "interfaces" | "dxgi" | "programa" | "medir" | "teto"))
+    if matches!(args.first().map(String::as_str), Some("conferir" | "janela" | "ensaio" | "transbordo" | "interfaces" | "device10" | "dxgi" | "programa" | "medir" | "teto"))
         && let Err(e) = placa::escolher(qual.as_deref())
     {
         return conferir::sair(Err(e));
@@ -54,6 +56,8 @@ fn main() -> std::process::ExitCode {
         #[cfg(windows)]
         ["interfaces", pasta] => interfaces::rodar(Some(pasta.as_ref())),
         #[cfg(windows)]
+        ["device10"] => device10::rodar(),
+        #[cfg(windows)]
         ["dxgi"] => dxgi::rodar(),
         #[cfg(windows)]
         ["programa", exe] => programa::rodar(exe.as_ref()),
@@ -73,6 +77,7 @@ fn main() -> std::process::ExitCode {
                  fruki ensaio <pasta>     usa o menu sozinho, confere o efeito e guarda as telas\n  \
                  fruki transbordo         prova a reserva de memória do PC com uma textura pequena\n  \
                  fruki interfaces [pasta] exercita o ID3D12Device1 no sistema e na Fruki; com pasta, prova o cache\n  \
+                 fruki device10           exercita o ID3D12Device10 e a lista de comandos 8 no sistema e na Fruki\n  \
                  fruki dxgi               abre janelas e apresenta pelo DXGI, no sistema e na Fruki, e compara\n  \
                  fruki programa <exe>     abre um programa D3D12 de PC simples pela Fruki; diz o que falta se não der\n  \
                  fruki medir <pasta>      a mesma carga com e sem o controlador de memória, com os tempos e o ruído\n  \

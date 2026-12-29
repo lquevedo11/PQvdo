@@ -10,11 +10,13 @@
 #[macro_use]
 mod comum;
 mod apresenta;
+mod device10;
 mod dispositivo;
 mod dxgi;
 mod envios;
 mod fila;
 mod lista;
+mod lista8;
 mod recurso;
 
 /// Os testes que trocam métodos do dispositivo do sistema, que é um só por

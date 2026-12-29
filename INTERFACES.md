@@ -1,6 +1,6 @@
 # O que falta para um jogo, e que fonte legítima existe
 
-A Fruki só usa interface com documentação pública. Esta lista diz o que falta para carregar um jogo de console e onde a documentação para. Nada aqui foi testado com jogo. Em 29/12/2026 a página de acesso da Microsoft foi relida e diz o mesmo; o documento da AMD não respondeu daqui e não foi reaberto.
+A Fruki só usa interface com documentação pública. Esta lista diz o que falta para carregar um jogo de console e onde a documentação para. Nada aqui foi testado com jogo. Em 29/12/2026 a página de acesso da Microsoft foi relida, e a linha do `d3d12_x` abaixo corrigida: ela dizia que todo exemplo de console é fechado, e há públicos; o documento da AMD não respondeu daqui e não foi reaberto.
 
 O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-Graphics-Samples](https://github.com/microsoft/DirectX-Graphics-Samples) (MIT, commit `6cbc15a`), compilados à parte e só para teste; não estão aqui. Por software:
 
@@ -9,15 +9,25 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 | HelloWindow, HelloTriangle, HelloTexture, HelloBundles, HelloFrameBuffering, D3D12DynamicIndexing | a tela inteira igual à do sistema, ponto a ponto |
 | HelloConstBuffers, D3D12PredicationQueries | desenham; têm movimento, e a comparação foi só a olho |
 | D3D12ExecuteIndirect | abre e fecha, mas aqui não desenha **nem no sistema**: não prova o desenho |
-| D3D12Multithreading | **não abre**: pede `ID3D12Device10` |
+| D3D12Multithreading | igual à do sistema, ponto a ponto, em três momentos do movimento, com o relógio do exemplo parado por fora |
+
+### D3D12Multithreading
+
+É o que usa `ID3D12Device10`, `ID3D12GraphicsCommandList8`, `CreateCommittedResource3` e as barreiras novas, com três fios gravando. A prova é `prova/multithreading/aceitar.sh`:
+
+- Exemplo no commit `6cbc15a09be3cfda26a02791e9f9321ba5e62b4e`, com a fonte intacta. Compilado contra os cabeçalhos do Agility SDK **1.618.3**; ele exporta `D3D12SDKVersion = 618` e `D3D12SDKPath = ".\\D3D12\\"`.
+- **O mesmo EXE e as mesmas DLLs nos dois lados**, com o SHA-256 de cada um na saída. O `D3D12Core.dll` do Agility **não rodou**: por software, `d3d12.dll`, `d3d12core.dll` (vkd3d-proton) e `dxgi.dll` (DXVK) são de teste, não estão aqui e não são entregues. No Windows, não ponha a pasta `D3D12` ao lado: o exemplo sozinho a usaria, e pela Fruki não, porque quem a pede ao Windows é o EXE do processo.
+- As luzes andam com o relógio. `relogio.c`, nosso, entra só na ligação e responde por ele: passo fixo e, depois de N consultas, parado. Compara-se com o tempo parado em 3, 90 e 270 consultas (1, 30 e 90 quadros), e o teste exige que a imagem mude de um momento para o outro.
+- Fica **de fora**: os quadros entre esses momentos, o ritmo, e tudo o que é de placa e driver físicos.
 
 ## Tem fonte pública, falta escrever
 
 | Peça | Fonte | Situação |
 |---|---|---|
-| `ID3D12Device2` em diante, listas `1` em diante, malhas, traçado de raios, `ExecuteIndirect` completo | documentação do Direct3D 12 e as especificações em [DirectX-Specs](https://github.com/microsoft/DirectX-Specs) | recusado com `E_NOINTERFACE` |
+| Traçado de raios (objetos de estado), sampler feedback, metacomandos, sessão protegida, sessão de cache de shader, `ID3D12Device11` em diante, listas `9` em diante | documentação do Direct3D 12 e as especificações em [DirectX-Specs](https://github.com/microsoft/DirectX-Specs) | recusado: interface com `E_NOINTERFACE`, método com `E_NOTIMPL`, e a consulta de recursos diz que não tem |
+| Malhas (`DispatchMesh`) e taxa de sombreamento | idem | repassadas ao sistema; **nenhum programa de prova as desenhou** |
 | Shaders DXIL | [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler) | o sistema já aceita; a Fruki só repassa |
-| TLS, importação adiada e `GetProcAddress` do módulo | especificação "PE Format"; como o Windows liga o TLS de um módulo que não foi ele que carregou não é documentado. Entrar como `d3d12.dll` e `dxgi.dll` ao lado do programa deixa isso com o Windows | recusado com o nome do que faltou; a outra entrada ainda não existe |
+| TLS, importação adiada e `GetProcAddress` do módulo | especificação "PE Format"; como o Windows liga o TLS de um módulo que não foi ele que carregou não é documentado. | recusado com o nome do que faltou. Pôr DLLs nossas ao lado do programa está fora do projeto |
 | Camada de depuração (`D3D12GetDebugInterface`, `DXGIGetDebugInterface1`), `IDXGIFactory7`, `IDXGISwapChain4` | documentação do Direct3D 12 e do DXGI | recusado com o nome |
 | Partes do GDK para PC (entrada, armazenamento, usuário) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |
 | Reflex e Frame Generation | os SDKs públicos da NVIDIA, com a licença deles | nada escrito; Frame Gen ainda precisa de profundidade e vetores de movimento, que só o jogo tem |
@@ -26,12 +36,23 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 
 | Peça | O que se sabe | Efeito |
 |---|---|---|
-| **Direct3D 12 do Xbox (`d3d12_x`)**: tabelas, estruturas, funções próprias | a Microsoft entrega o GDK com as extensões do Xbox [só a parceiros licenciados](https://github.com/microsoft/GDK), e os exemplos dele [ficam sob NDA](https://learn.microsoft.com/en-us/gaming/gdk/docs/gdk-dev/development-downloads/access-resources) | **bloqueia**: sem as tabelas não há como responder ao programa |
+| **Direct3D 12 do Xbox (`d3d12_x`)**: tabelas, estruturas, funções próprias | a Microsoft entrega o GDK com as extensões do Xbox [só a parceiros licenciados](https://github.com/microsoft/GDK), e a documentação dessas APIs gráficas [fica sob NDA](https://learn.microsoft.com/en-us/gaming/gdk/docs/gdk-dev/development-downloads/access-resources). Há [exemplos públicos](https://github.com/microsoft/Xbox-GDK-Samples) (MIT) que rodam no console: mostram a fonte que chama a API, mas incluem `d3d12_xs.h` e `gxdk.h`, que não vêm no repositório (commit `b1e77b6`) | **bloqueia**: sem as tabelas não há como responder ao programa |
 | **Shaders já compilados para o console** | o conjunto de instruções RDNA 2 [é público](https://www.amd.com/system/files/TechDocs/rdna2-shader-instruction-set-architecture.pdf); o invólucro, os metadados e a ligação com os recursos não são | **bloqueia**: dá para ler a instrução, não para saber a que recurso ela se refere |
 | Bibliotecas de sistema do console | nomes aparecem na tabela de importação de um módulo; o comportamento não é documentado | bloqueia o carregamento |
 | Pacote e proteção do jogo | - | **fora do projeto**: a Fruki não abre, não contorna e não procura caminho |
 
 Observar o jogo do dono por fora (o que aparece na tela, tempos, memória, FPS) é autorizado e serve para **comparar qualidade**. Não dá as tabelas nem o invólucro dos shaders.
+
+## O bloqueio que permanece
+
+O `ID3D12Device10` não muda nada aqui: é API de PC. Um jogo compilado para o console para em quatro pontos, nesta ordem:
+
+1. o pacote é protegido, e abri-lo está fora do projeto;
+2. o módulo importa bibliotecas do console (`d3d12_xs` e as do sistema dele), sem comportamento documentado;
+3. as chamadas gráficas seguem o `d3d12_xs.h`, que não é público: sem ele não se sabe em que tabelas e estruturas diferem das do `d3d12.h`, e responder com as de PC seria chute;
+4. os shaders podem vir já compilados para a placa do console, e o Direct3D do PC só aceita DXIL e DXBC.
+
+Os quatro têm a mesma saída legítima, a de baixo. Num jogo **de PC** nenhum existe; ali o que falta é o carregador (TLS, importação adiada, `GetProcAddress`), e quem carrega um programa protegido tem de ser o Windows, não a Fruki.
 
 ## O que destrava
 

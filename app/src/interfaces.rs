@@ -394,7 +394,7 @@ fn correr(quem: &'static str, criar: Criar, pula: bool) -> R<Corrida> {
 fn recusas(criar: Criar) -> R<()> {
     let d = novo(criar)?;
     let nega = |o: &str, r: HRESULT, quer: HRESULT| certo(r == quer, &format!("{o}: {:#010x} no lugar de {:#010x}", r.0, quer.0));
-    nega("ID3D12Device2", codigo(&d.cast::<ID3D12Device2>()), E_NOINTERFACE)?;
+    nega("ID3D12Device11", codigo(&d.cast::<ID3D12Device11>()), E_NOINTERFACE)?;
     // SAFETY: argumentos ruins de propósito, que não podem passar daqui.
     unsafe {
         let mut s = std::ptr::null_mut();
