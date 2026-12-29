@@ -9,3 +9,5 @@ pub mod fruki_telemetry;
 pub mod fruki_content;
 
 pub mod fruki_settings;
+
+pub mod fruki_spill;

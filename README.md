@@ -14,3 +14,8 @@
 
 ## Verificações
 `cargo test --release --locked`: 29 testes passaram, incluindo validade de orçamento, watermark, reserva essencial, fences múltiplas e confirmação de release, pressão/recuperação, fila sem duplicação e reenvio, prioridades e telemetria independente. `cargo check --release --locked --target x86_64-pc-windows-gnu`: passou. Não houve teste em jogo ou na GPU neste componente. O backend precisa confirmar contadores e sincronização nos pontos reais. Nenhuma versão Polar foi alterada. Não é pacote jogável.
+
+## Admissão de transbordo para RAM — revisão
+`fruki_spill::FrukiSpill` limita exclusivamente a decisão opcional do runtime de criar recursos na memória não local. Recebe uma amostra atual e medida de RAM física, commit do sistema e orçamento/uso DXGI não local. A menor folga, descontadas margens e reservas não observadas, é o teto. Sem medida válida ou sob pressão, não autoriza transbordo. O backend deve serializar consulta/reserva/commit, invalidar se a consulta falhar, chamar `commit` só após criar, `cancel` se falhar e `confirm_release` só após fences e destruição reais. O watermark só avança se os três contadores de fato refletirem a alocação; se incerto, manter o anterior. Uma liberação já contabilizada não concede crédito até nova amostra. O custo de verificar folga não varre os recursos por pedido. O backend não deve alterar resolução nem introduzir falha artificial de recursos essenciais para usar esta política; adiar apenas streaming de propriedade da Fruki, quando possível. Este é código puro, ainda não integrado ao runtime.
+
+Verificação: 33 testes release aprovados (4 novos de transbordo) e check Windows x64 aprovado.
