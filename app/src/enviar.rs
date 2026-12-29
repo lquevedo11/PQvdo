@@ -8,11 +8,9 @@ use std::time::{Duration, Instant};
 
 use fruki_contrato::{Admissao, Conta, Epocas, FrukiClass, FrukiHostState, Onde, Pedido, Politica};
 use fruki_core::fruki_stream::FrukiQueueError;
-use fruki_d3d12::{Envios, ErroEnvio, envolver, vivos};
-use windows::Win32::Foundation::HANDLE;
+use fruki_d3d12::{Envios, ErroEnvio, envolver, executar, vivos};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::Interface;
 
 use crate::placa;
 
@@ -28,11 +26,13 @@ struct Recusa {
     estado: Mutex<FrukiHostState>,
     faltam: AtomicU32,
     ouvidas: AtomicU32,
+    /// O orçamento da placa que a admissão ouve no lugar do real.
+    orcamento: Mutex<Option<u64>>,
 }
 
 impl Recusa {
     fn nova(estado: FrukiHostState, faltam: u32) -> Arc<Self> {
-        Arc::new(Self { livro: Admissao::nova(0, 0), estado: Mutex::new(estado), faltam: AtomicU32::new(faltam), ouvidas: AtomicU32::new(0) })
+        Arc::new(Self { livro: Admissao::nova(0, 0), estado: Mutex::new(estado), faltam: AtomicU32::new(faltam), ouvidas: AtomicU32::new(0), orcamento: Mutex::new(None) })
     }
 }
 
@@ -42,7 +42,8 @@ impl Politica for Recusa {
             self.ouvidas.fetch_add(1, Relaxed);
             return None;
         }
-        self.livro.colocar(p, medir)
+        let ouve = *self.orcamento.lock().unwrap_or_else(PoisonError::into_inner);
+        self.livro.colocar(p, &|| ouve.map_or_else(medir, |orcamento| Conta { orcamento, usado: 0, ..medir() }))
     }
     fn pc(&self, _: &dyn Fn() -> Conta) -> FrukiHostState {
         *self.estado.lock().unwrap_or_else(PoisonError::into_inner)
@@ -154,10 +155,7 @@ pub fn ler(disp: &ID3D12Device, r: &ID3D12Resource) -> windows::core::Result<Vec
             ManuallyDrop::drop(&mut de.pResource);
         }
         lista.Close()?;
-        let cerca: ID3D12Fence = disp.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        fila.ExecuteCommandLists(&[Some(lista.cast()?)]);
-        fila.Signal(&cerca, 1)?;
-        cerca.SetEventOnCompletion(1, HANDLE::default())?;
+        let (volta, ..) = executar(disp, &fila, &lista, (volta, r.clone(), aloc))?;
         let mut m = std::ptr::null_mut();
         volta.Map(0, None, Some(&mut m))?;
         let todos = std::slice::from_raw_parts(m.cast::<u8>(), total as usize);
@@ -350,5 +348,56 @@ fn sob_pressao() -> Result<(), String> {
         certo(vivos() == 0 && livro.livro.vivos() == 0, "sob pressão: sobrou recurso vivo")?;
     }
     println!("envios sob pressão: urgentes entram com a fila lotada, 5 recusados e {RECUSAS} adiados voltam, 13 de 13 idênticos, 3 estados da RAM");
+    sem_medida()
+}
+
+/// O orçamento da placa some no meio: o adiantado espera ele voltar, o visível
+/// espera um pouco e vai sem crédito, e o essencial não espera.
+fn sem_medida() -> Result<(), String> {
+    use FrukiClass::{Essential, Prefetch, Visible};
+    let erro = |e: windows::core::Error| format!("envios sem medida: {e}");
+    let feitio = desc(D3D12_RESOURCE_DIMENSION_BUFFER, 50_000, 1, 1, 1, DXGI_FORMAT_UNKNOWN);
+    let livro = Recusa::nova(FrukiHostState::Healthy, 0);
+    let ouvir = |n| *livro.orcamento.lock().unwrap_or_else(PoisonError::into_inner) = Some(n);
+    let disp = envolver(placa::dispositivo()?, Box::new(livro.clone())).map_err(erro)?;
+    let mut e = Envios::novo(&disp, BUFFER, POR_VEZ, 8).map_err(erro)?;
+    let mut prontos = HashMap::new();
+    let mut ate = |e: &mut Envios, chave: u64| -> Result<Vec<u64>, String> {
+        let comeco = Instant::now();
+        while !prontos.contains_key(&chave) {
+            certo(comeco.elapsed() < Duration::from_secs(20), "sem medida: não terminou em 20 s")?;
+            for x in e.quadro().map_err(erro)?.entregas {
+                prontos.insert(x.chave, x.recurso.map_err(erro)?);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(prontos.keys().copied().collect())
+    };
+    let pedir = |e: &mut Envios, c, classe| e.pedir(c, classe, feitio, dados(c, 50_000)).map_err(|(x, _)| format!("envios sem medida: pedido {c}: {x:?}"));
+    ouvir(1 << 40);
+    pedir(&mut e, 0, Visible)?;
+    ate(&mut e, 0)?;
+    certo(livro.livro.vivos() == 1, "sem medida: o livro não anotou o primeiro")?;
+    // A última medida boa envelhece, e a próxima já vem sem orçamento.
+    std::thread::sleep(Duration::from_millis(300));
+    ouvir(0);
+    for (c, classe) in [(1, Prefetch), (2, Visible), (3, Essential)] {
+        pedir(&mut e, c, classe)?;
+    }
+    let perda = Instant::now();
+    certo(!ate(&mut e, 3)?.contains(&2), "sem medida: o visível não esperou")?;
+    let vieram = ate(&mut e, 2)?;
+    let esperou = perda.elapsed();
+    certo(esperou >= Duration::from_millis(250), &format!("sem medida: o visível esperou só {} ms", esperou.as_millis()))?;
+    certo(!vieram.contains(&1) && livro.livro.vivos() == 1, "sem medida: o adiantado andou, ou alguém ganhou crédito")?;
+    ouvir(1 << 40);
+    ate(&mut e, 1)?;
+    certo(livro.livro.vivos() == 2, "sem medida: o adiantado voltou sem crédito")?;
+    for (c, r) in &prontos {
+        certo(ler(&disp, r).map_err(erro)? == dados(*c, 50_000), &format!("sem medida: o recurso {c} chegou diferente"))?;
+    }
+    drop((e, prontos, disp));
+    certo(vivos() == 0 && livro.livro.vivos() == 0, "sem medida: sobrou recurso vivo")?;
+    println!("envios sem medida da placa: essencial na hora, visível depois de {} ms e sem crédito, adiantado só com a medida de volta, 4 de 4 idênticos", esperou.as_millis());
     Ok(())
 }

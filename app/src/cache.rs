@@ -32,7 +32,7 @@ impl Chave {
         Some(Self { placa: format!("{:04x}-{:04x}-{:08x}-{:02x}", d.VendorId, d.DeviceId, d.SubSysId, d.Revision), driver })
     }
     fn linha(&self) -> String {
-        format!("fruki-pso 1 {} placa {} driver {:016x}\n", env!("CARGO_PKG_VERSION"), self.placa, self.driver)
+        format!("fruki-pso 2 {} placa {} driver {:016x}\n", env!("CARGO_PKG_VERSION"), self.placa, self.driver)
     }
     /// Um arquivo por placa: driver novo escreve por cima do velho.
     pub fn arquivo(&self, pasta: &Path) -> PathBuf {
@@ -45,6 +45,31 @@ fn soma(d: &[u8]) -> u64 {
     d.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3))
 }
 
+/// O nome no cache leva a soma do que o pipeline é de fato: shader ou descrição
+/// que mude vira outro nome, em vez de brigar com o velho. O sistema ainda
+/// compara tudo ao ler, então uma soma igual por azar não troca um pelo outro.
+fn marcado(nome: &str, partes: &[&[u8]]) -> HSTRING {
+    let v: Vec<u8> = partes.iter().flat_map(|p| (p.len() as u64).to_le_bytes().into_iter().chain(p.iter().copied())).collect();
+    format!("{nome}-{:016x}", soma(&v)).into()
+}
+
+/// `raiz` são os bytes da assinatura: a descrição só tem o objeto pronto.
+pub fn nome_c(nome: &str, raiz: &[u8], d: &D3D12_COMPUTE_PIPELINE_STATE_DESC) -> HSTRING {
+    marcado(nome, &[raiz, codigo(&d.CS), format!("{:?}", (d.NodeMask, d.Flags)).as_bytes()])
+}
+
+pub fn nome_g(nome: &str, raiz: &[u8], d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> HSTRING {
+    let estado = (d.BlendState, d.SampleMask, d.RasterizerState, d.DepthStencilState, d.IBStripCutValue, d.PrimitiveTopologyType);
+    let saida = (d.NumRenderTargets, d.RTVFormats, d.DSVFormat, d.SampleDesc, d.NodeMask, d.Flags);
+    let [vs, ps, ds, hs, gs] = [&d.VS, &d.PS, &d.DS, &d.HS, &d.GS].map(codigo);
+    marcado(nome, &[raiz, vs, ps, ds, hs, gs, format!("{estado:?}{saida:?}").as_bytes()])
+}
+
+fn codigo(b: &D3D12_SHADER_BYTECODE) -> &[u8] {
+    // SAFETY: a descrição está viva, e o D3D12 lê estes mesmos bytes.
+    if b.BytecodeLength == 0 { &[] } else { unsafe { std::slice::from_raw_parts(b.pShaderBytecode.cast(), b.BytecodeLength) } }
+}
+
 pub fn montar(c: &Chave, dados: &[u8]) -> Vec<u8> {
     [c.linha().as_bytes(), &soma(dados).to_le_bytes(), dados].concat()
 }
@@ -53,6 +78,11 @@ fn abrir<'a>(c: &Chave, arquivo: &'a [u8]) -> std::result::Result<&'a [u8], &'st
     let resto = arquivo.strip_prefix(c.linha().as_bytes()).ok_or("de outra placa, driver ou versão")?;
     let (s, dados) = resto.split_first_chunk().ok_or("cortado")?;
     if soma(dados) == u64::from_le_bytes(*s) { Ok(dados) } else { Err("estragado") }
+}
+
+/// Se `n` bytes do driver, com o cabeçalho de [`montar`], ainda passam em [`ler`].
+fn cabe(c: &Chave, n: usize) -> bool {
+    (n as u64).checked_add(c.linha().len() as u64 + 8).is_some_and(|t| t <= MAXIMO)
 }
 
 fn ler(caminho: &Path) -> std::io::Result<Vec<u8>> {
@@ -104,41 +134,50 @@ impl Cache {
 
     /// O pipeline guardado com este nome ou, na falta, o que `criar` fizer.
     ///
-    /// shortcut: um nome já usado para outra descrição não é trocado, e aquele
-    /// pipeline é criado toda vez; pôr a soma do shader no nome se um dia ele
-    /// mudar sem mudar a versão.
+    /// shortcut: o que ficou de um shader antigo só sai quando muda o driver ou a
+    /// versão; varrer se algum dia chegar perto do `MAXIMO`.
     fn pegar(
-        &mut self, nome: &str, ler: impl FnOnce(&ID3D12PipelineLibrary, &HSTRING) -> Result<ID3D12PipelineState>, criar: impl FnOnce() -> Result<ID3D12PipelineState>,
+        &mut self, nome: &HSTRING, ler: impl FnOnce(&ID3D12PipelineLibrary, &HSTRING) -> Result<ID3D12PipelineState>, criar: impl FnOnce() -> Result<ID3D12PipelineState>,
     ) -> Result<ID3D12PipelineState> {
         let Some(bib) = &self.bib else { return criar() };
-        let nome = HSTRING::from(nome);
         // Falta, outra descrição ou driver que mudou de ideia: dá no mesmo.
-        if let Ok(p) = ler(bib, &nome) {
+        if let Ok(p) = ler(bib, nome) {
             self.lidos += 1;
             return Ok(p);
         }
         let p = criar()?;
         // SAFETY: objetos vivos do mesmo dispositivo. Não caber não é erro.
-        self.novos += u32::from(unsafe { bib.StorePipeline(&nome, &p) }.is_ok());
+        self.novos += u32::from(unsafe { bib.StorePipeline(nome, &p) }.is_ok());
         Ok(p)
     }
 
-    pub fn grafico(&mut self, disp: &ID3D12Device1, nome: &str, d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Result<ID3D12PipelineState> {
+    pub fn grafico(&mut self, disp: &ID3D12Device1, nome: &str, raiz: &[u8], d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Result<ID3D12PipelineState> {
         // SAFETY: descrição viva durante as chamadas.
-        unsafe { self.pegar(nome, |b, n| b.LoadGraphicsPipeline(n, d), || disp.CreateGraphicsPipelineState(d)) }
+        unsafe {
+            // Nada nosso usa estes dois, e `nome_g` não os lê: fora do cache.
+            if d.InputLayout.NumElements != 0 || d.StreamOutput.NumEntries != 0 {
+                return disp.CreateGraphicsPipelineState(d);
+            }
+            self.pegar(&nome_g(nome, raiz, d), |b, n| b.LoadGraphicsPipeline(n, d), || disp.CreateGraphicsPipelineState(d))
+        }
     }
 
-    pub fn computacao(&mut self, disp: &ID3D12Device1, nome: &str, d: &D3D12_COMPUTE_PIPELINE_STATE_DESC) -> Result<ID3D12PipelineState> {
+    pub fn computacao(&mut self, disp: &ID3D12Device1, nome: &str, raiz: &[u8], d: &D3D12_COMPUTE_PIPELINE_STATE_DESC) -> Result<ID3D12PipelineState> {
         // SAFETY: descrição viva durante as chamadas.
-        unsafe { self.pegar(nome, |b, n| b.LoadComputePipeline(n, d), || disp.CreateComputePipelineState(d)) }
+        unsafe { self.pegar(&nome_c(nome, raiz, d), |b, n| b.LoadComputePipeline(n, d), || disp.CreateComputePipelineState(d)) }
     }
 
-    /// Escreve se houver novidade. Diz quantos bytes o driver deu.
+    /// Escreve se houver novidade. Diz quantos bytes o driver deu. O que `ler`
+    /// recusaria não chega a ser alocado, e o arquivo de antes fica.
     pub fn guardar(&self) -> std::result::Result<usize, String> {
         let Some(bib) = self.bib.as_ref().filter(|_| self.novos > 0) else { return Ok(0) };
         // SAFETY: consulta, e depois um lugar do tamanho que ela disse.
         let dados = unsafe {
-            let mut d = vec![0; bib.GetSerializedSize()];
+            let n = bib.GetSerializedSize();
+            if !cabe(&self.chave, n) {
+                return Err(format!("o driver deu {n} bytes, e o cache vai até {MAXIMO}"));
+            }
+            let mut d = vec![0; n];
             bib.Serialize(&mut d).map_err(|e| e.to_string())?;
             d
         };
@@ -150,14 +189,16 @@ impl Cache {
 #[cfg(test)]
 mod provas {
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::sync::{Mutex, OnceLock};
 
     use fruki_contrato::NaPlaca;
     use fruki_d3d12::{envolver, vivos};
     use windows::Win32::Foundation::{D3D12_ERROR_ADAPTER_NOT_FOUND, D3D12_ERROR_DRIVER_VERSION_MISMATCH, E_INVALIDARG};
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
-    use windows::core::{GUID, HRESULT, IUnknown, PCWSTR, w};
+    use windows::core::{GUID, HRESULT, IUnknown, PCWSTR};
 
     use super::*;
     use crate::interfaces::{CS, desc_c, desc_g};
@@ -178,11 +219,68 @@ mod provas {
         }
     }
 
+    #[test]
+    fn so_escreve_o_que_consegue_ler() {
+        let c = Chave { placa: "teste-limite".into(), driver: 7 };
+        let cheio = MAXIMO as usize - montar(&c, b"").len();
+        assert!(cabe(&c, cheio) && !cabe(&c, cheio + 1) && !cabe(&c, usize::MAX));
+        let arquivo = std::env::temp_dir().join(format!("fruki-limite-{}", std::process::id()));
+        for (n, certo) in [(cheio, true), (cheio + 1, false)] {
+            fs::write(&arquivo, montar(&c, &vec![7; n])).unwrap();
+            assert_eq!(ler(&arquivo).is_ok(), certo, "{n}");
+        }
+        fs::remove_file(&arquivo).unwrap();
+    }
+
+    #[test]
+    fn o_nome_muda_com_shader_assinatura_e_estado() {
+        let (c, g) = (D3D12_COMPUTE_PIPELINE_STATE_DESC::default, D3D12_GRAPHICS_PIPELINE_STATE_DESC::default);
+        let com = |b: &'static [u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() };
+        let mut nomes = vec![nome_c("a", b"r", &c()), nome_c("b", b"r", &c()), nome_c("a", b"s", &c())];
+        nomes.push(nome_c("a", b"r", &D3D12_COMPUTE_PIPELINE_STATE_DESC { CS: com(b"x"), ..c() }));
+        nomes.push(nome_c("a", b"r", &D3D12_COMPUTE_PIPELINE_STATE_DESC { CS: com(b"y"), ..c() }));
+        nomes.push(nome_c("a", b"r", &D3D12_COMPUTE_PIPELINE_STATE_DESC { NodeMask: 1, ..c() }));
+        type G = D3D12_GRAPHICS_PIPELINE_STATE_DESC;
+        let muda: [&dyn Fn(&mut G); 18] = [
+            &|_| (),
+            &|d| d.VS = com(b"x"),
+            &|d| d.PS = com(b"x"),
+            &|d| d.DS = com(b"x"),
+            &|d| d.HS = com(b"x"),
+            &|d| d.GS = com(b"x"),
+            &|d| d.BlendState.RenderTarget[7].RenderTargetWriteMask = 1,
+            &|d| d.SampleMask = 1,
+            &|d| d.RasterizerState.DepthBias = 1,
+            &|d| d.DepthStencilState.StencilReadMask = 1,
+            &|d| d.IBStripCutValue.0 = 1,
+            &|d| d.PrimitiveTopologyType.0 = 1,
+            &|d| d.RTVFormats[7].0 = 1,
+            &|d| d.DSVFormat.0 = 1,
+            &|d| d.SampleDesc.Quality = 1,
+            &|d| d.NumRenderTargets = 1,
+            &|d| d.NodeMask = 1,
+            &|d| d.Flags.0 = 1,
+        ];
+        for m in muda {
+            let mut d = g();
+            m(&mut d);
+            nomes.push(nome_g("g", b"r", &d));
+            assert_eq!(nomes.last(), Some(&nome_g("g", b"r", &d)), "não se repete");
+        }
+        nomes.push(nome_g("g", b"s", &g()));
+        let n = nomes.len();
+        nomes.sort();
+        nomes.dedup();
+        assert_eq!(nomes.len(), n);
+    }
+
     type Criar = unsafe extern "system" fn(*mut c_void, *const c_void, usize, *const GUID, *mut *mut c_void) -> HRESULT;
     /// O método do sistema, e o que o espião responde com bytes, sem eles e ao
     /// ler um pipeline. Zero deixa passar.
     static CERTO: OnceLock<Criar> = OnceLock::new();
     static RESPOSTAS: Mutex<[HRESULT; 3]> = Mutex::new([HRESULT(0); 3]);
+    /// O tamanho que a biblioteca diz ter. Zero deixa o dela.
+    static TAMANHO: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "system" fn criar(d: *mut c_void, b: *const c_void, n: usize, i: *const GUID, s: *mut *mut c_void) -> HRESULT {
         let [com, sem, ler] = *RESPOSTAS.lock().unwrap();
@@ -194,15 +292,23 @@ mod provas {
         // vaza de propósito, porque vive tanto quanto a biblioteca.
         unsafe {
             let r = CERTO.get().unwrap()(d, b, n, i, s);
-            if r.is_ok() && ler.is_err() {
+            if r.is_ok() && (ler.is_err() || TAMANHO.load(Relaxed) > 0) {
                 let lugar = (*s).cast::<*const ID3D12PipelineLibrary_Vtbl>();
                 let mut t = lugar.read().read();
-                t.LoadComputePipeline = nega_c;
-                t.LoadGraphicsPipeline = nega_g;
+                if ler.is_err() {
+                    t.LoadComputePipeline = nega_c;
+                    t.LoadGraphicsPipeline = nega_g;
+                }
+                if TAMANHO.load(Relaxed) > 0 {
+                    t.GetSerializedSize = tamanho;
+                }
                 *lugar = Box::leak(Box::new(t));
             }
             r
         }
+    }
+    unsafe extern "system" fn tamanho(_: *mut c_void) -> usize {
+        TAMANHO.load(Relaxed)
     }
     unsafe extern "system" fn nega_c(_: *mut c_void, _: PCWSTR, _: *const D3D12_COMPUTE_PIPELINE_STATE_DESC, _: *const GUID, _: *mut *mut c_void) -> HRESULT {
         RESPOSTAS.lock().unwrap()[2]
@@ -228,8 +334,8 @@ mod provas {
             let vez = |com: HRESULT, sem: HRESULT, ler: HRESULT| {
                 *RESPOSTAS.lock().unwrap() = [com, sem, ler];
                 let mut c = Cache::abrir(&d, chave.clone(), &pasta);
-                c.computacao(&d, "encher", &desc_c(&raiz)).unwrap();
-                c.grafico(&d, "pintar", &desc_g(&raiz)).unwrap();
+                c.computacao(&d, "encher", CS, &desc_c(&raiz)).unwrap();
+                c.grafico(&d, "pintar", CS, &desc_g(&raiz)).unwrap();
                 let escrito = c.guardar().unwrap() > 0;
                 (c.origem.clone(), c.lidos, c.novos, escrito)
             };
@@ -261,6 +367,28 @@ mod provas {
             assert_eq!(vez(nada, nada, sim), sem);
             assert!(!arquivo.exists());
 
+            // Um driver que diz um tamanho absurdo: nada é alocado nem escrito.
+            assert_eq!(vez(sim, sim, sim), (Origem::Novo, 0, 2, true));
+            let antes = fs::read(&arquivo).unwrap();
+            TAMANHO.store(usize::MAX, Relaxed);
+            let mut c = Cache::abrir(&d, chave.clone(), &pasta);
+            // O mesmo nome com outra descrição é outro pipeline.
+            let mut outra = desc_g(&raiz);
+            outra.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+            c.grafico(&d, "pintar", CS, &outra).unwrap();
+            assert_eq!((c.lidos, c.novos), (0, 1));
+            assert!(c.guardar().is_err() && fs::read(&arquivo).unwrap() == antes);
+            drop(c);
+            TAMANHO.store(0, Relaxed);
+            for contas in [(0, 1), (1, 0)] {
+                let mut c = Cache::abrir(&d, chave.clone(), &pasta);
+                c.grafico(&d, "pintar", CS, &outra).unwrap();
+                assert_eq!((c.lidos, c.novos), contas);
+                c.guardar().unwrap();
+            }
+            assert_eq!(vez(sim, sim, sim), (Origem::Lido, 2, 0, false), "a outra tomou o lugar desta");
+            fs::remove_file(&arquivo).unwrap();
+
             // Os bytes contam como um objeto vivo, solto só com a última referência.
             *RESPOSTAS.lock().unwrap() = [sim; 3];
             for (d, nossos) in [(&d, 2), (&hosp, 1)] {
@@ -269,7 +397,7 @@ mod provas {
                 let b = biblioteca(d, bons.clone()).unwrap();
                 assert_eq!(vivos(), antes + nossos);
                 let outra: IUnknown = b.cast().unwrap();
-                let p: ID3D12PipelineState = b.LoadComputePipeline(w!("encher"), &desc_c(&raiz)).unwrap_or_else(|_| d.CreateComputePipelineState(&desc_c(&raiz)).unwrap());
+                let p: ID3D12PipelineState = b.LoadComputePipeline(&nome_c("encher", CS, &desc_c(&raiz)), &desc_c(&raiz)).unwrap_or_else(|_| d.CreateComputePipelineState(&desc_c(&raiz)).unwrap());
                 drop(b);
                 assert_eq!(vivos(), antes + nossos + usize::from(nossos == 2), "soltou os bytes com a biblioteca viva");
                 drop((outra, p));

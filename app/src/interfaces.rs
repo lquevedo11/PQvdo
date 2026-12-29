@@ -8,16 +8,16 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use fruki_carregador::Nome;
-use fruki_d3d12::{nomes, vivos};
+use fruki_d3d12::{executar, nomes, vivos};
 use windows::Win32::Foundation::{CloseHandle, E_INVALIDARG, E_NOINTERFACE, HANDLE, S_FALSE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, w};
+use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, h, w};
 
-use crate::cache::{Cache, Chave, Origem, montar};
+use crate::cache::{self, Cache, Chave, Origem, montar};
 use crate::enviar::{desc, ler};
 use crate::{conferir, placa};
 
@@ -174,7 +174,7 @@ fn usar(d: &ID3D12Device1, raiz: &ID3D12RootSignature, c: &ID3D12PipelineState, 
         ]);
         l.Close()?;
         let cerca: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        fila.ExecuteCommandLists(&[Some(l.cast()?)]);
+        let (buffer, imagem, ..) = executar(d, &fila, &l, (buffer, imagem, h, aloc, raiz.clone(), c.clone(), g.clone()))?;
         fila.Signal(&cerca, 1)?;
         // Sem evento: só volta quando a placa acabar.
         d.SetEventOnMultipleFenceCompletion(&Some(cerca), &1, 1, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, HANDLE::default())?;
@@ -436,8 +436,8 @@ fn com_cache(criar: Criar, pasta: &Path, certa: &[Vec<u8>; 2]) -> R<()> {
     let vez = |o: &str, quer: &dyn Fn(&Origem) -> bool, contas: (u32, u32)| -> R<Vec<u8>> {
         let mut c = Cache::abrir(&d, chave.clone(), pasta);
         let t = Instant::now();
-        let a = c.computacao(&d, "encher", &desc_c(&raiz)).map_err(no("cache"))?;
-        let b = c.grafico(&d, "pintar", &desc_g(&raiz)).map_err(no("cache"))?;
+        let a = c.computacao(&d, "encher", CS, &desc_c(&raiz)).map_err(no("cache"))?;
+        let b = c.grafico(&d, "pintar", CS, &desc_g(&raiz)).map_err(no("cache"))?;
         let us = t.elapsed().as_micros();
         let origem = c.origem.clone();
         println!("cache, {o}: {origem:?}; {} lidos, {} criados, {us} us", c.lidos, c.novos);
@@ -466,7 +466,7 @@ fn com_cache(criar: Criar, pasta: &Path, certa: &[Vec<u8>; 2]) -> R<()> {
     vez("inteiro, mas não do driver", &recusado("o sistema recusou"), (0, 2))?;
     // Bibliotecas boas, da mesma placa, mas de outro cache: uma com os nomes
     // trocados entre si, outra com um nome que não é nosso.
-    let outra = |nomes: [PCWSTR; 2]| -> windows::core::Result<Vec<u8>> {
+    let outra = |nomes: [&HSTRING; 2]| -> windows::core::Result<Vec<u8>> {
         // SAFETY: objetos deste dispositivo, e um lugar do tamanho pedido.
         unsafe {
             let b = fruki_d3d12::biblioteca(&d, Vec::new())?;
@@ -477,9 +477,10 @@ fn com_cache(criar: Criar, pasta: &Path, certa: &[Vec<u8>; 2]) -> R<()> {
             Ok(montar(&chave, &v))
         }
     };
-    por(&outra([w!("encher"), w!("pintar")]).map_err(no("cache"))?)?;
+    let (nc, ng) = (cache::nome_c("encher", CS, &desc_c(&raiz)), cache::nome_g("pintar", CS, &desc_g(&raiz)));
+    por(&outra([&nc, &ng]).map_err(no("cache"))?)?;
     vez("de outro cache, nomes trocados", &|o| *o == Origem::Lido, (0, 0))?;
-    por(&outra([w!("nada"), w!("nenhum")]).map_err(no("cache"))?)?;
+    por(&outra([h!("nada"), h!("nenhum")]).map_err(no("cache"))?)?;
     vez("de outro cache, outros nomes", &|o| *o == Origem::Lido, (0, 2))?;
     vez("de volta", &|o| *o == Origem::Lido, (2, 0))?;
     drop((raiz, d));

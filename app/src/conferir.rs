@@ -182,14 +182,21 @@ pub fn limite(t: Duration) {
 }
 
 pub fn sair(r: Result<(), String>) -> ExitCode {
+    let presas = fruki_d3d12::retidas();
+    if presas > 0 {
+        println!("memória retida de propósito {presas} vezes, sem prova de que a placa a largou; o fim do programa a devolve");
+    }
     match r {
+        Ok(()) if presas > 0 => sair_mal("a placa não confirmou que acabou"),
         Ok(()) => {
             println!("CERTO");
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            println!("ERRO: {e}");
-            ExitCode::FAILURE
-        }
+        Err(e) => sair_mal(&e),
     }
+}
+
+fn sair_mal(e: &str) -> ExitCode {
+    println!("ERRO: {e}");
+    ExitCode::FAILURE
 }

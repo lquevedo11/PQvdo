@@ -32,6 +32,7 @@ Runtime próprio para programas Direct3D 12. **Protótipo: não roda jogo nenhum
 | cabe na placa | placa | placa |
 | placa cheia, PC medido, saudável e com folga | PC, reservado | PC, reservado (adiantado: espera) |
 | placa cheia, PC sem medida, sob pressão ou sem folga | placa, e o Windows se vira como sem a Fruki | espera |
+| orçamento da placa sumiu depois de já ter vindo | placa, sem crédito no livro | adiantado: espera; visível: espera até 250 ms e vai para a placa sem crédito; essencial: vai já |
 
 - A folga é a menor entre RAM livre, commit livre e orçamento não local do DXGI. Falha em qualquer consulta invalida as três.
 - **O watermark nunca anda.** A RAM e o commit são do sistema todo e o uso não local é do processo todo: nenhum contador diz que uma queda foi de um recurso certo. Então a reserva conta até o recurso ser liberado, mesmo depois de já aparecer na medida. O que está no PC conta em dobro, o transbordo para mais ou menos na metade da folga real. Só um sinal por recurso permitiria avançar.
@@ -49,7 +50,8 @@ O runtime **não** sabe que recurso cada lista usa (tabelas de descritores não 
 - `complete` só depois de a placa **terminar** a cópia, e não no envio como o núcleo permite: até lá a chave não repete e ninguém recebe um recurso pela metade.
 - Sem lugar, ou sem memória, o pedido volta com `retry` e nada se perde. Recusado pelo D3D12, é entregue como erro e os outros seguem.
 - Com a fila cheia o `pedir` recusa e **devolve os dados**, para pedir de novo. O núcleo guarda um lugar para o essencial e um para o visível (com três ou mais), então os adiantados parados por pressão no PC não barram o que se vê.
-- Se o sinal da cerca falhar depois de a cópia já ter ido, `quadro` devolve o erro, nada se perde e o sinal é tentado de novo na chamada seguinte. Ao soltar, os `Envios` e o apresentador só devolvem memória com a cerca no valor ou a perda do dispositivo confirmada; sem nenhuma das duas, **a memória fica presa até o fim do programa**, de propósito.
+- Se o sinal da cerca falhar depois de a cópia já ter ido, `quadro` devolve o erro, nada se perde e o sinal é tentado de novo na chamada seguinte. Ao soltar, os `Envios`, o apresentador e `executar` só devolvem memória com a cerca no valor ou com a perda que `GetDeviceRemovedReason` confirma; a cerca em `u64::MAX` sozinha não basta.
+- Sem nenhuma das duas provas **a memória fica presa até o fim do programa**, de propósito, e continua contada como viva. `fruki_d3d12::retidas()` diz quantas vezes, e o `fruki.exe` mostra e acaba em `ERRO`. O normal é zero.
 - O recurso chega em `COMMON`, sem precisar de barreira.
 
 Quem chama hoje é só o `conferir`. Um programa carregado faz as próprias cópias, e a Fruki não tem como saber a prioridade delas.
@@ -86,9 +88,10 @@ Limites: não há como saber pelo Windows que dois aparelhos são o mesmo, só q
 
 `app/src/cache.rs`, **desligado sem uma pasta**, e hoje só o `fruki.exe interfaces <pasta>` o liga. Guarda apenas pipelines da própria Fruki, criados por ele com shader nosso: o runtime não passa por ali, e nada de um programa carregado vai para o disco.
 
-- A chave é a placa, a versão do driver e a da Fruki. Sem versão do driver não há cache. O Direct3D ainda recusa por conta própria o que for de outro driver, placa ou versão dele.
+- A chave do arquivo é a placa, a versão do driver e a da Fruki. Sem versão do driver não há cache. A de cada pipeline é o nome com a soma dos shaders, da assinatura e de todo o estado da descrição: mudou um deles, é outro pipeline. O que usa disposição de vértices ou saída de fluxo, que a soma não cobre, fica fora do cache; nada nosso usa. O Direct3D ainda recusa por conta própria o que for de outro driver, placa ou versão dele.
 - Arquivo de outra chave, cortado, estragado ou recusado pelo sistema nunca é erro: começa vazio e é trocado inteiro. A soma pega estrago, não má-fé.
 - Os bytes do nosso cache ficam presos à biblioteca do sistema (`fruki_d3d12::biblioteca`), e só somem quando ela sumir, mesmo que ele a segure além da nossa última referência.
+- O arquivo vai até 64 MB, com o cabeçalho, na escrita e na leitura. O que passaria disso é recusado antes de ser alocado, e o arquivo anterior fica.
 - Sem biblioteca no sistema, ou com cada leitura recusada, os pipelines são criados toda vez e nada mais muda.
 - O ganho de tempo **não foi medido** numa placa física.
 
@@ -98,11 +101,17 @@ Interfaces além das de cima e de `ID3D12GraphicsCommandList` (`E_NOINTERFACE`),
 
 ## O que funciona e o que falta
 
-Por software quer dizer: provado no D3D12 emulado, sem placa física.
+Por software quer dizer: provado no D3D12 emulado, sem placa física. A única placa física até agora:
+
+| Placa | Programa | `conferir` | `ensaio` | `transbordo` |
+|---|---|---|---|---|
+| Intel Iris Xe (`8086:9a49`, divide a memória do PC), driver 32.0.101.7085, Windows 11 | o da `fruki-bancada-rtx4050`, commit `803daf7` | `CERTO`, 0 | `CERTO`, 0. VSync: 61 e 66 FPS ligado, 400 desligado | `NÃO PROVADO`, 3, como tem de ser: não há para onde transbordar |
+
+Só a cena sintética, com teclas e controle simulados: 400 FPS ali não dizem nada de jogo. **O que veio depois do `803daf7` ainda não rodou em placa física nenhuma**, e nenhuma placa com memória própria foi testada.
 
 | Opção | Estado | Onde aparece |
 |---|---|---|
-| VSync | **operacional**, por software: vale o intervalo que o `Present` recebeu | menu |
+| VSync | **operacional**, por software e na Iris Xe: vale o intervalo que o `Present` recebeu | menu |
 | API gráfica | **operacional**, só DirectX 12. Vulkan não existe | menu |
 | Atalhos do controle, guardados no PC | **operacional** com controle simulado; nenhum físico testado | menu |
 | Transbordo para a memória do PC com reserva | regras provadas em teste; **nunca aconteceu numa placa com memória própria**: é o que o `fruki.exe transbordo` vai dizer | - |

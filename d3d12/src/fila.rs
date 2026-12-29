@@ -73,7 +73,7 @@ impl ID3D12CommandQueue_Impl for Fila_Impl {
         no_hosp!(self.hosp, ExecuteCommandLists, n, cruas.as_ptr());
         let r = &mut relogios[self.tipo];
         let valor = r.enviar(self.lugar);
-        // Se falhar, o dispositivo se perdeu, e a cerca diz o valor máximo.
+        // Se falhar, o relógio só atrasa, e o sinal do próximo envio o alcança.
         let _ = no_hosp!(self.hosp, Signal, self.cerca.as_raw(), valor);
         // SAFETY: consulta.
         r.chegou(self.lugar, unsafe { self.cerca.GetCompletedValue() });

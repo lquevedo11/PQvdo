@@ -37,6 +37,8 @@ struct Quadro {
     envio: Option<(ID3D12Resource, u64)>,
     /// Para onde a tela é copiada quando pedem uma foto dela.
     foto: Option<ID3D12Resource>,
+    /// A do programa, que a pode soltar com a nossa cópia ainda na placa.
+    imagem: Option<ID3D12Resource>,
 }
 
 struct NaPlaca {
@@ -205,7 +207,8 @@ impl Apresentador {
             };
             let pintar = disp.CreateGraphicsPipelineState(&p)?;
             let alocador = || disp.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
-            let quadros = [Quadro { alocador: alocador()?, valor: 0, envio: None, foto: None }, Quadro { alocador: alocador()?, valor: 0, envio: None, foto: None }];
+            let quadro = |alocador| Quadro { alocador, valor: 0, envio: None, foto: None, imagem: None };
+            let quadros = [quadro(alocador()?), quadro(alocador()?)];
             let lista: ID3D12GraphicsCommandList = disp.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &quadros[0].alocador, None)?;
             lista.Close()?;
             let alvos = descritores(&disp, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TELAS, D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?;
@@ -231,8 +234,8 @@ impl Apresentador {
         // SAFETY: a placa já largou o alocador, o envio e o descritor desta vez;
         // `imagem` é deste runtime, pelo contrato.
         unsafe {
-            let imagem = &<ID3D12Resource as AsImpl<Recurso>>::as_impl(imagem).hosp;
-            let d = imagem.GetDesc();
+            let hosp = &<ID3D12Resource as AsImpl<Recurso>>::as_impl(imagem).hosp;
+            let d = hosp.GetDesc();
             if (d.Width, d.Height, d.Format) != (self.desc.Width, self.desc.Height, self.desc.Format) {
                 return Err(E_INVALIDARG.into());
             }
@@ -241,7 +244,7 @@ impl Apresentador {
             self.quadros[vez].alocador.Reset()?;
             self.lista.Reset(&self.quadros[vez].alocador, None)?;
             self.lista.ResourceBarrier(&[vira(&tela, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            self.lista.CopyResource(&tela, imagem);
+            self.lista.CopyResource(&tela, hosp);
             let mut estado = D3D12_RESOURCE_STATE_COPY_DEST;
             if let Some(p) = painel.filter(|p| p.largura != 0 && p.altura != 0) {
                 self.subir(vez, p)?;
@@ -262,6 +265,7 @@ impl Apresentador {
             self.lista.ResourceBarrier(&[vira(&tela, estado, D3D12_RESOURCE_STATE_PRESENT)]);
             self.lista.Close()?;
             let lista = self.lista.cast()?;
+            self.quadros[vez].imagem = Some(imagem.clone());
             self.quadros[vez].valor = self.marco.enviado + 1;
             self.marco.enviar(lista)?;
             let intervalo = u32::from(vsync);
@@ -387,14 +391,9 @@ fn ler(volta: &ID3D12Resource, disp: &ID3D12Device, d: &D3D12_RESOURCE_DESC) -> 
 
 impl Drop for Apresentador {
     fn drop(&mut self) {
-        // Como em `Envios`: sem prova de que a placa acabou, nada é devolvido.
-        if !self.marco.largou(&self.disp) {
-            for q in &mut self.quadros {
-                std::mem::forget((q.alocador.clone(), q.envio.take(), q.foto.take()));
-            }
-            std::mem::forget((self.marco.fila.clone(), self.marco.cerca.clone(), self.corrente.clone(), self.lista.clone(), self.painel.take()));
-            std::mem::forget((self.alvos.clone(), self.visiveis.clone(), self.raiz.clone(), self.pintar.clone()));
-        }
+        let quadros = self.quadros.each_mut().map(|q| (q.alocador.clone(), q.envio.take(), q.foto.take(), q.imagem.take()));
+        let fixos = (self.corrente.clone(), self.alvos.clone(), self.visiveis.clone(), self.raiz.clone(), self.pintar.clone());
+        self.marco.soltar((quadros, fixos, self.lista.clone(), self.painel.take()));
     }
 }
 
@@ -441,8 +440,11 @@ mod provas {
             }
             FALHAM.store(1, SeqCst);
             assert!(a.apresentar(&imagem, None, false, false).is_err());
-            let enviado = a.marco.enviado;
+            let (enviado, antes) = (a.marco.enviado, crate::vivos());
+            drop(imagem);
+            assert_eq!(crate::vivos(), antes, "soltou a imagem com a cópia na placa");
             drop(a);
+            assert!(crate::vivos() < antes, "ficou com a imagem");
             assert!(cerca.GetCompletedValue() >= enviado, "soltou sem a placa acabar");
             drop(troca);
             DestroyWindow(janela).unwrap();

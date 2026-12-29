@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use fruki_core::fruki_memory::FrukiHostMemory;
 use fruki_contrato::{Conta, Protegida, Relogio};
-use windows::Win32::Foundation::{HANDLE, S_FALSE};
+use windows::Win32::Foundation::{E_UNEXPECTED, HANDLE, S_FALSE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::core::{Error, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, Result, interface};
@@ -50,6 +50,7 @@ impl Nucleo {
 /// O sinal pode falhar depois de a lista já ter ido: a placa trabalha e a cerca
 /// não vai contar. Por isso o que falta sinalizar é lembrado e tentado de novo.
 pub(crate) struct Marco {
+    disp: ID3D12Device,
     pub fila: ID3D12CommandQueue,
     pub cerca: ID3D12Fence,
     /// O valor da última lista enviada.
@@ -60,7 +61,7 @@ pub(crate) struct Marco {
 impl Marco {
     pub fn novo(disp: &ID3D12Device, fila: ID3D12CommandQueue) -> Result<Self> {
         // SAFETY: cerca nova num dispositivo vivo.
-        Ok(Self { fila, cerca: unsafe { disp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?, enviado: 0, sinalizado: 0 })
+        Ok(Self { disp: disp.clone(), fila, cerca: unsafe { disp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?, enviado: 0, sinalizado: 0 })
     }
     /// Com erro a lista foi assim mesmo, e vale `enviado`.
     pub fn enviar(&mut self, lista: ID3D12CommandList) -> Result<()> {
@@ -78,25 +79,60 @@ impl Marco {
         }
         Ok(())
     }
-    /// Até onde a placa terminou. `u64::MAX` é dispositivo perdido.
-    pub fn ate(&self) -> u64 {
-        // SAFETY: consulta.
-        unsafe { self.cerca.GetCompletedValue() }
+    /// Até onde a placa terminou.
+    pub fn ate(&self) -> Result<u64> {
+        // SAFETY: consultas.
+        unsafe {
+            let v = self.cerca.GetCompletedValue();
+            if v != u64::MAX {
+                return Ok(v);
+            }
+            // Dispositivo perdido: a cerca pula para o fim sem nada ter terminado.
+            self.disp.GetDeviceRemovedReason()?;
+        }
+        Err(DXGI_ERROR_DEVICE_REMOVED.into())
     }
     pub fn esperar(&mut self, valor: u64) -> Result<()> {
-        if self.ate() >= valor {
+        if self.ate()? >= valor {
             return Ok(());
         }
         self.sinalizar()?;
         // SAFETY: sem evento, a chamada só volta com a cerca no valor.
-        unsafe { self.cerca.SetEventOnCompletion(valor, HANDLE::default()) }
+        unsafe { self.cerca.SetEventOnCompletion(valor, HANDLE::default()) }?;
+        // Perder o dispositivo também acorda quem espera.
+        if self.ate()? >= valor { Ok(()) } else { Err(E_UNEXPECTED.into()) }
     }
-    /// Espera a placa largar tudo. `false`: não há como saber, e nada do que ela
-    /// possa estar usando pode ser solto. Dispositivo perdido larga tudo.
-    pub fn largou(&mut self, disp: &ID3D12Device) -> bool {
-        let _ = self.esperar(self.enviado);
+    /// Solta `uso`, que é tudo o que as listas enviadas tocam, depois de a placa
+    /// acabar ou de o sistema confirmar que o dispositivo se perdeu. Sem nenhuma
+    /// das duas provas fica preso para sempre, e [`retidas`] conta.
+    pub fn soltar<T>(&mut self, uso: T) {
         // SAFETY: consulta.
-        self.ate() >= self.enviado || unsafe { disp.GetDeviceRemovedReason() }.is_err()
+        if self.esperar(self.enviado).is_err() && unsafe { self.disp.GetDeviceRemovedReason() }.is_ok() {
+            RETIDAS.fetch_add(1, Relaxed);
+            std::mem::forget((uso, self.fila.clone(), self.cerca.clone()));
+        }
+    }
+}
+
+static RETIDAS: AtomicUsize = AtomicUsize::new(0);
+
+/// Quantas vezes a Fruki preferiu prender memória a soltá-la sem prova de que a
+/// placa a largou. O normal é zero; cada uma dura até o fim do programa.
+pub fn retidas() -> usize {
+    RETIDAS.load(Relaxed)
+}
+
+/// Envia `lista` e só volta com a placa parada. Num erro sem prova disso, `uso`,
+/// que é tudo o que ela toca, fica preso: veja [`retidas`].
+pub fn executar<T>(disp: &ID3D12Device, fila: &ID3D12CommandQueue, lista: &ID3D12GraphicsCommandList, uso: T) -> Result<T> {
+    let cru = lista.cast()?;
+    let mut m = Marco::novo(disp, fila.clone())?;
+    match m.enviar(cru).and_then(|()| m.esperar(m.enviado)) {
+        Ok(()) => Ok(uso),
+        Err(e) => {
+            m.soltar((uso, lista.clone()));
+            Err(e)
+        }
     }
 }
 
