@@ -12,7 +12,7 @@ use crate::recurso::{Bloco, Cerca, Recurso};
 #[implement(ID3D12CommandQueue, IFruki)]
 pub(crate) struct Fila {
     pub hosp: ID3D12CommandQueue,
-    disp: ID3D12Device,
+    pub disp: ID3D12Device,
     pub nucleo: Arc<Nucleo>,
     /// Qual relógio do núcleo, e o lugar desta fila nele.
     tipo: usize,

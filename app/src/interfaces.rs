@@ -27,40 +27,40 @@ static PS: &[u8] = include_bytes!("../../gerado/interfaces_ps.dxil");
 const LADO: u32 = 64;
 const N: u32 = 4096;
 
-type Criar = extern "system" fn(*mut c_void, D3D_FEATURE_LEVEL, *const GUID, *mut *mut c_void) -> HRESULT;
-type R<T> = Result<T, String>;
+pub type Criar = extern "system" fn(*mut c_void, D3D_FEATURE_LEVEL, *const GUID, *mut *mut c_void) -> HRESULT;
+pub type R<T> = Result<T, String>;
 
 /// O nome de cada passo e o código que ele deu.
-struct Placar(&'static str, Vec<(String, i32)>);
+pub struct Placar(pub &'static str, pub Vec<(String, i32)>);
 
 impl Placar {
-    fn nota(&mut self, nome: &str, r: HRESULT) {
+    pub fn nota(&mut self, nome: &str, r: HRESULT) {
         // Na hora: se um driver travar, a última linha diz depois de onde.
         println!("{}: {nome}: {:#010x}", self.0, r.0);
         self.1.push((nome.to_owned(), r.0));
     }
-    fn quer(&mut self, nome: &str, r: HRESULT, certo: HRESULT) -> R<()> {
+    pub fn quer(&mut self, nome: &str, r: HRESULT, certo: HRESULT) -> R<()> {
         self.nota(nome, r);
         if r == certo { Ok(()) } else { Err(format!("{nome}: {:#010x} no lugar de {:#010x}", r.0, certo.0)) }
     }
     /// Tem de recusar; o código exato fica no placar.
-    fn nega(&mut self, nome: &str, r: HRESULT) -> R<()> {
+    pub fn nega(&mut self, nome: &str, r: HRESULT) -> R<()> {
         self.nota(nome, r);
         if r.is_err() { Ok(()) } else { Err(format!("{nome}: aceitou")) }
     }
 }
 
-const OK: HRESULT = HRESULT(0);
+pub const OK: HRESULT = HRESULT(0);
 
-fn certo(c: bool, o: &str) -> R<()> {
+pub fn certo(c: bool, o: &str) -> R<()> {
     if c { Ok(()) } else { Err(o.to_owned()) }
 }
 
-fn no(o: &'static str) -> impl Fn(windows::core::Error) -> String {
+pub fn no(o: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("{o}: {e}")
 }
 
-fn codigo<T>(r: &windows::core::Result<T>) -> HRESULT {
+pub fn codigo<T>(r: &windows::core::Result<T>) -> HRESULT {
     r.as_ref().map_or_else(|e| e.code(), |_| OK)
 }
 

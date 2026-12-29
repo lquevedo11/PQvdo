@@ -33,6 +33,7 @@ Com as ferramentas da tabela, o mesmo commit dá o mesmo `fruki.exe`, byte a byt
 | `fruki.exe conferir saida` | última linha `CERTO`, código 0 |
 | `fruki.exe transbordo` | `CERTO`, código 0, numa placa com memória própria. Numa que divide a do PC: `NÃO PROVADO`, código 3 |
 | `fruki.exe interfaces pso` | `CERTO`, código 0. Num driver sem biblioteca de pipelines: `NÃO PROVADO`, código 3 |
+| `fruki.exe dxgi` | `CERTO`, código 0 (abre janelas pequenas por alguns segundos) |
 | `fruki.exe medir medidas` | `CERTO`, código 0: o instrumento e a igualdade. Os tempos não têm certo nem errado. `NÃO MEDIDO`, código 3: pouca memória livre ou cargas diferentes |
 | `fruki.exe teto tetos` | `CERTO`, código 0: os quatro lados fizeram o mesmo trabalho sob o teto. `NÃO MEDIDO`, código 3: não fizeram, uma oferta nunca chegou, ou a pressão não foi a combinada |
 | `fruki.exe ensaio telas` | última linha `CERTO`, código 0 (abre uma janela por alguns segundos) |

@@ -11,6 +11,7 @@
 mod comum;
 mod apresenta;
 mod dispositivo;
+mod dxgi;
 mod envios;
 mod fila;
 mod lista;

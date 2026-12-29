@@ -117,10 +117,24 @@ Limites: não há como saber pelo Windows que dois aparelhos são o mesmo, só q
 | `ID3D12Device1` | os três métodos, repassados ao sistema com os objetos dele. Num sistema que não a tem (Windows 10 antes da 1607) a criação do dispositivo falha com `E_NOINTERFACE`, em vez de anunciar o que não funcionaria |
 | `ID3D12PipelineLibrary` | inteira. Os bytes que o programa dá a `CreatePipelineLibrary` têm de durar o que durar a biblioteca, como no sistema: ele não copia, e a Fruki também não. Se o driver não tem, o erro dele (`DXGI_ERROR_UNSUPPORTED`) chega ao programa |
 | `ID3D12Device2` em diante, `ID3D12PipelineLibrary1` | recusadas com `E_NOINTERFACE` |
+| `IDXGIFactory` a `IDXGIFactory6`, `IDXGISwapChain` a `IDXGISwapChain3` | inteiras, repassadas ao sistema com a fila dele; as telas voltam com a nossa casca. As versões seguintes: `E_NOINTERFACE` |
 
 - **Um dispositivo por placa.** Criar de novo com o primeiro ainda vivo devolve o mesmo objeto, com a política com que ele nasceu.
 - **Nulos numa lista** de cercas ou de objetos são recusados com `E_INVALIDARG` antes do driver, que pode não aguentar. Isto passou a valer também em `MakeResident` e `Evict`.
 - **`SetResidencyPriority` não tem resposta que se leia.** Provado é que o driver recebe os objetos e valores certos, não que ele faça algo com isso. A política de memória da Fruki também não olha para essa prioridade.
+
+### Apresentação e programas de PC
+
+`fruki.exe dxgi` abre janelas e percorre a apresentação no sistema e na Fruki com a mesma função: criar pelas duas formas, 15 quadros lidos de volta, mudar de tamanho, recusas e quem é dono de quem. Os códigos têm de ser os mesmos.
+
+`fruki.exe programa <exe>` abre um programa D3D12 de PC pela Fruki. É um diagnóstico, **não um jeito de jogar**:
+
+- Roda código nativo com os direitos de quem chamou: só um programa em que se confia.
+- Só serve o que o nosso carregador aceita, sem TLS nem importação adiada. Quase todo programa grande tem as duas.
+- Para o Windows o programa ainda é o `fruki.exe`: `GetModuleFileName(NULL)` e os recursos do módulo são os dele. Quem procura arquivos ao lado de si só os acha se o `fruki.exe` estiver na mesma pasta.
+- O que ele pede por `GetProcAddress` vem do sistema, sem passar pela Fruki. O menu ainda não aparece por cima.
+- As placas (`IDXGIAdapter`) são as do sistema, e a fábrica que se pede a uma delas também. Uma cadeia criada por essa fábrica não reconhece a nossa fila.
+- Falta alguma função: sai a lista, com os nomes, e nada roda.
 
 ### Cache de pipelines
 
@@ -157,6 +171,7 @@ Só a cena sintética, com teclas e controle simulados: 400 FPS ali não dizem n
 | Painel rápido, painel completo e gaveta | **operacional**, por software | F9, F10, Espaço |
 | Leitura de Xbox (XInput) e DualSense (Raw Input) | escrita, **nunca ligada a um aparelho** | - |
 | Envios com prioridade | **operacional**, por software; sem jogo que os use | - |
+| Programa D3D12 de PC simples, sem mudar nada nele | **operacional**, por software, com exemplos oficiais da Microsoft: lista em [INTERFACES.md](INTERFACES.md) | - |
 | Frame Gen, NVIDIA Reflex | pendente: nada escrito | fora do menu |
 | Distância, veículos, pedestres | pendente: dependem de um jogo carregado | fora do menu |
 | Resolução, texturas, perfil de memória | pendente | fora do menu |

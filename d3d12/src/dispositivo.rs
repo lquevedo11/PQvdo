@@ -12,7 +12,7 @@ use windows::core::{AsImpl, BOOL, ComObjectInterface, Error, GUID, HRESULT, IUnk
 use crate::comum::{IFruki, IFruki_Impl, Nucleo, Vivo, como_objeto, criar, entregar, hospedeiro_de};
 use crate::lista::Lista;
 use crate::recurso::{Alocador, Assinatura, Biblioteca, Bloco, Cerca, Consultas, Indireta, Pipeline, Recurso, bloco, descritores, embrulhar, proprio};
-use crate::fila;
+use crate::{dxgi, fila};
 
 #[implement(ID3D12Device1, IFruki)]
 pub(crate) struct Dispositivo {
@@ -365,12 +365,16 @@ pub fn ordinal(n: u16) -> Option<&'static str> {
     }
 }
 
-/// O endereço de uma função que `d3d12.dll` exporta, na versão da Fruki.
+/// O endereço de uma função que `d3d12.dll` ou `dxgi.dll` exporta, na versão da Fruki.
 pub fn nomes(nome: &str) -> Option<u64> {
     let f = match nome {
         "D3D12CreateDevice" => criar_dispositivo as *const c_void,
         "D3D12SerializeRootSignature" => serializar as *const c_void,
         "D3D12SerializeVersionedRootSignature" => serializar_versao as *const c_void,
+        "CreateDXGIFactory" => dxgi::criar_fabrica as *const c_void,
+        "CreateDXGIFactory1" => dxgi::criar_fabrica1 as *const c_void,
+        "CreateDXGIFactory2" => dxgi::criar_fabrica2 as *const c_void,
+        "DXGIDeclareAdapterRemovalSupport" => dxgi::placa_pode_sumir as *const c_void,
         _ => return None,
     };
     Some(f as u64)
