@@ -35,9 +35,14 @@ pub struct Modulo {
 
 impl Modulo {
     pub fn carregar(arquivo: &[u8], dono: impl FnMut(&str, Nome) -> Option<u64>) -> Result<Self, Erro> {
-        let im = Imagem::ler(arquivo)?;
         // SAFETY: uma reserva nova, sem endereço pedido.
-        let base = unsafe { VirtualAlloc(None, im.tamanho as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        Self::com(arquivo, dono, |n| unsafe { VirtualAlloc(None, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) })
+    }
+
+    /// `reservar` dá `n` bytes de `VirtualAlloc`, zerados, ou nulo.
+    fn com(arquivo: &[u8], dono: impl FnMut(&str, Nome) -> Option<u64>, reservar: impl FnOnce(usize) -> *mut c_void) -> Result<Self, Erro> {
+        let im = Imagem::ler(arquivo)?;
+        let base = reservar(im.tamanho as usize);
         if base.is_null() {
             return Err(sistema(windows::core::Error::from_thread()));
         }
@@ -90,5 +95,27 @@ impl Drop for Modulo {
             }
             let _ = VirtualFree(self.base, 0, MEM_RELEASE);
         }
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use crate::pe::testes::{AD_DIR, arquivo_adiadas};
+
+    #[test]
+    fn importacao_adiada_e_recusada_antes_de_haver_memoria() {
+        let mut b = arquivo_adiadas();
+        let r = Modulo::com(&b, |_, _| panic!("procurou uma função"), |_| panic!("reservou memória"));
+        assert!(matches!(r.map(drop), Err(Erro::ImportacoesAdiadas(n)) if n == ["fixture.dll!Dia", "fixture.dll!#7"]));
+        // O mesmo arquivo sem o diretório chega à reserva: é ele que o segura.
+        b[AD_DIR..AD_DIR + 8].fill(0);
+        let mut pedido = 0;
+        let r = Modulo::com(&b, |_, _| None, |n| {
+            pedido = n;
+            std::ptr::null_mut()
+        });
+        assert!(matches!(r.map(drop), Err(Erro::Sistema(_))));
+        assert_eq!(pedido, 0x3000);
     }
 }

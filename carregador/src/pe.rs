@@ -371,7 +371,7 @@ impl Imagem {
 }
 
 #[cfg(test)]
-mod testes {
+pub(crate) mod testes {
     use super::*;
 
     /// O módulo de prova, feito por `prova/fazer.sh`.
@@ -502,17 +502,15 @@ mod testes {
         }
     }
 
-    /// Cada linha troca palavras no módulo de prova. Com erro, só a checagem que
-    /// a linha nomeia o recusa; com `Ok`, é o vizinho que ainda vale.
     // Fixture PE inteiramente sintética, sem código executável funcional.
-    // Nunca é passada a Modulo: a única entrada exercitada é Imagem::ler.
+    // Nunca é executada: o teste de `mapa.rs` confere que nem chega a ter memória.
     const AD_OP: usize = 88;
-    const AD_DIR: usize = AD_OP + 112 + 13 * 8;
+    pub const AD_DIR: usize = AD_OP + 112 + 13 * 8;
     const AD_DESC: usize = 0x400;
     const AD_INT: usize = 0x500;
     const AD_DLL: usize = 0x480;
     const AD_SIMBOLO: usize = 0x600;
-    fn arquivo_adiadas() -> Vec<u8> {
+    pub fn arquivo_adiadas() -> Vec<u8> {
         let mut b = vec![0; 0x1000];
         trocar(&mut b, &[(0, 0x5a4d), (0x3c, 64), (64, 0x4550), (68, 0x8664 | 2 << 16), (84, 240)]);
         trocar(&mut b, &[(AD_OP, 0x20b), (AD_OP+16, 0x1000), (AD_OP+56, 0x3000), (AD_OP+60, 0x200), (AD_OP+108, 16)]);
@@ -600,7 +598,7 @@ mod testes {
     }
 
     /// Cada linha troca palavras no módulo de prova. Com erro, só a checagem que
-    /// a linha nomeia a recusa; com `Ok`, é o vizinho que ainda vale.
+    /// a linha nomeia o recusa; com `Ok`, é o vizinho que ainda vale.
     #[test]
     fn cada_checagem_recusa_o_seu_e_deixa_o_vizinho() {
         let im = Imagem::ler(MODULO).unwrap();

@@ -38,6 +38,8 @@ O caminho de erro de `Imagem::ler` examina o diretório 13 de PE32+ se existir. 
 
 A análise não comprova que o PE seja executável: não executa o delay-load helper, não altera IAT, não grava o handle, não carrega DLLs, não interpreta unload/bound imports e não supera TLS, proteção ou contratos de console. Mantém a recusa antes de qualquer mapeamento pelo carregador. Foi exercitada com cabeçalhos/descritores inventados exclusivamente para teste, sem carregar módulos de jogo. O aplicativo `programa` apenas transmite o erro do carregador.
 
+Que a recusa vem antes de haver memória está em teste (`carregador/src/mapa.rs`): com a tabela, a reserva não é pedida; sem ela, o mesmo arquivo chega lá. À parte, um EXE nosso compilado com `/DELAYLOAD` deu a mesma lista do `llvm-readobj` e não rodou; o mesmo fonte sem a opção rodou.
+
 ## Não tem fonte pública
 
 | Peça | O que se sabe | Efeito |

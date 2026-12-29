@@ -156,7 +156,7 @@ Pedir a mesma tela duas vezes dá o mesmo objeto COM enquanto alguém o segura, 
 
 ## O que o runtime recusa
 
-Interfaces além das de cima (`E_NOINTERFACE`), objetos divididos entre processos (`E_NOTIMPL`); no carregador, TLS, importação adiada e .NET. O que falta de importação vem numa lista só.
+Interfaces além das de cima (`E_NOINTERFACE`), objetos divididos entre processos (`E_NOTIMPL`); no carregador, TLS, importação adiada e .NET. O que falta de importação vem numa lista só, e o que um módulo adia também, só para informar.
 
 ## O que funciona e o que falta
 
