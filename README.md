@@ -71,6 +71,23 @@ Quem chama hoje é só o `conferir`. Um programa carregado faz as próprias cóp
 - Usa poucas dezenas de MB. Com menos de 1 GB livre na RAM ou no orçamento da placa não começa.
 - Sem janela nem VSync: os FPS são de quadros prontos, não exibidos. **Não dizem nada de jogo**, e por software só provam que o instrumento funciona.
 
+### Teto inventado
+
+`fruki.exe teto <pasta>` mede o que o `medir` não alcança: a admissão sob pressão, sem encher memória nenhuma. O teto de 5 MB só existe na conta que a política ouve. Uma cena nossa pede, a cada 5 ms e em rajadas, recursos essenciais, visíveis e adiantados, e cada um fica 12 quadros. São três lados, com os mesmos pedidos nos mesmos instantes:
+
+- **sem teto**, a referência;
+- **teto cego**, em que o que não cabe espera, seja o que for. É a base da comparação;
+- **admissão**, a `Admissao` de verdade ouvindo o mesmo teto, com 512 KB guardados para o essencial.
+
+Sai o tempo do pedido à entrega por classe (p50, p95 e p99) com o ruído ao lado, e adiamentos, recusas, bytes, cópias, pico e quanto passou do teto. `entregas.csv` traz cada entrega de cada corrida.
+
+- **Só compara trabalho igual.** Cada recurso é lido de volta e conferido, e chaves, quadro do pedido, bytes, cópias e imagem final têm de ser os mesmos nas 12 corridas. Se os quadros atrasarem, o teto não apertar ou o PC ficar sem folga, dá `NÃO MEDIDO`, código 3.
+- **O essencial nunca espera**, em lado nenhum: os `Envios` não deixam. Este teste não pode mostrar essencial mais rápido, só se ele cabe no teto.
+- **Passar do teto aqui não custa nada.** Numa placa cheia custaria, e este teste não diz quanto. Um lado que espera menos porque passou do teto não ganhou.
+- **Ninguém transborda para o PC**, em placa nenhuma, para o trabalho ser o mesmo. Disso trata o `transbordo`.
+- O tempo de CPU dos lados não é comparado: só a admissão mede a memória.
+- `adiantado na frente de visível` conta os adiantados que entraram enquanto um visível maior esperava lugar.
+
 ### Controle
 
 `fruki_entrada::Entrada` recebe a leitura crua e devolve o que é do menu e o que é do jogo. O programa carregado só tem o `XInputGetState` da Fruki, que mostra o segundo.
@@ -146,6 +163,7 @@ O que impede carregar um jogo: [INTERFACES.md](INTERFACES.md). Roteiro da primei
     fruki.exe transbordo          reserva, cria, lê e libera uma textura na memória do PC
     fruki.exe interfaces [pasta]  o ID3D12Device1 no sistema e na Fruki, com os mesmos códigos e bytes
     fruki.exe medir <pasta>       a mesma carga com e sem o controlador de memória, com os tempos e o ruído
+    fruki.exe teto <pasta>        streaming com um teto de memória inventado, por classe
     fruki.exe janela              a cena com o menu: F9 e F10
 
 Como construir, com que versões, e o que tem de dar certo: [CONSTRUIR.md](CONSTRUIR.md).

@@ -30,9 +30,9 @@ use crate::{conferir, placa};
 const LADO: u32 = 1024;
 const DESENHOS: u32 = 8;
 /// As texturas que cada quadro copia para a metade esquerda da imagem.
-const TELHAS: usize = 8;
-const TELHA: u32 = 256;
-const BYTES: usize = (TELHA * TELHA * 4) as usize;
+pub const TELHAS: usize = 8;
+pub const TELHA: u32 = 256;
+pub const BYTES: usize = (TELHA * TELHA * 4) as usize;
 const ESSENCIAL: usize = 64 << 10;
 /// Conteúdos diferentes, feitos antes de medir.
 const CONTEUDOS: u64 = 16;
@@ -52,12 +52,12 @@ const PISO: f64 = 5.0;
 const RAM_LIVRE: u64 = 1 << 30;
 const PLACA_LIVRE: u64 = 1 << 30;
 
-enum Falha {
+pub enum Falha {
     Erro(String),
     /// Nada quebrou, mas os dois lados não fizeram o mesmo trabalho.
     NaoMede(String),
 }
-type R<T> = Result<T, Falha>;
+pub type R<T> = Result<T, Falha>;
 
 impl From<String> for Falha {
     fn from(e: String) -> Self {
@@ -70,7 +70,7 @@ impl From<windows::core::Error> for Falha {
     }
 }
 
-fn certo(c: bool, o: &str) -> R<()> {
+pub fn certo(c: bool, o: &str) -> R<()> {
     if c { Ok(()) } else { Err(Falha::Erro(o.to_owned())) }
 }
 
@@ -115,23 +115,23 @@ struct Vez {
     telhas: Vec<ID3D12Resource>,
 }
 
-struct Cena {
-    marco: Marco,
+pub struct Cena {
+    pub marco: Marco,
     lista: ID3D12GraphicsCommandList,
     raiz: ID3D12RootSignature,
     encher: ID3D12PipelineState,
     pintar: ID3D12PipelineState,
     cores: ID3D12Resource,
-    alvo: ID3D12Resource,
+    pub alvo: ID3D12Resource,
     descritores: ID3D12DescriptorHeap,
     /// O que guarda os carimbos, onde se leem, e quantos por segundo.
     relogio: Option<(ID3D12QueryHeap, ID3D12Resource, f64)>,
     vezes: [Vez; ADIANTE],
-    telhas: [Option<(u64, ID3D12Resource)>; TELHAS],
+    pub telhas: [Option<(u64, ID3D12Resource)>; TELHAS],
 }
 
 impl Cena {
-    fn nova(d: &ID3D12Device) -> windows::core::Result<Self> {
+    pub fn nova(d: &ID3D12Device) -> windows::core::Result<Self> {
         // SAFETY: descrições nossas, num dispositivo vivo.
         unsafe {
             let recurso = |tipo, mut x: D3D12_RESOURCE_DESC, f, e| {
@@ -181,13 +181,13 @@ impl Cena {
         }
     }
 
-    fn vez(&self) -> usize {
+    pub fn vez(&self) -> usize {
         (self.marco.enviado % ADIANTE as u64) as usize
     }
 
     /// Espera a placa largar a próxima vez. Devolve o quadro que a usou e quanto
     /// ele levou na placa.
-    fn esperar(&mut self) -> windows::core::Result<Option<(usize, f64)>> {
+    pub fn esperar(&mut self) -> windows::core::Result<Option<(usize, f64)>> {
         let i = self.vez();
         self.marco.esperar(self.vezes[i].valor)?;
         self.vezes[i].telhas.clear();
@@ -204,7 +204,13 @@ impl Cena {
     }
 
     /// Grava e envia um quadro. A vez já tem de estar livre.
-    fn desenhar(&mut self, quadro: Option<usize>, semente: u32) -> windows::core::Result<()> {
+    pub fn desenhar(&mut self, quadro: Option<usize>, semente: u32) -> windows::core::Result<()> {
+        self.desenhar_com(quadro, semente, |_, _| {})
+    }
+
+    /// O mesmo, com mais cópias no fim. O que elas usam vai para a lista ao lado,
+    /// que segura até a placa acabar.
+    pub fn desenhar_com(&mut self, quadro: Option<usize>, semente: u32, mais: impl FnOnce(&ID3D12GraphicsCommandList, &mut Vec<ID3D12Resource>)) -> windows::core::Result<()> {
         let i = self.vez();
         // SAFETY: a placa já largou esta vez; tudo o que a lista usa fica na cena
         // ou na vez até a cerca passar.
@@ -241,6 +247,7 @@ impl Cena {
                 self.vezes[i].telhas.push(t.clone());
             }
             l.ResourceBarrier(&[vira(&self.alvo, destino, comum)]);
+            mais(l, &mut self.vezes[i].telhas);
             if let Some((h, volta, _)) = &self.relogio {
                 l.EndQuery(h, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i as u32 + 1);
                 l.ResolveQueryData(h, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i as u32, 2, volta, 16 * i as u64);
@@ -262,12 +269,22 @@ impl Drop for Cena {
     }
 }
 
-fn inteira(r: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
+pub fn inteira(r: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: emprestado: `r` vive mais que a chamada, e `ManuallyDrop` não solta.
         pResource: unsafe { std::mem::transmute_copy::<ID3D12Resource, ManuallyDrop<Option<ID3D12Resource>>>(r) },
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    }
+}
+
+/// Uma textura de [`TELHA`] dentro de um buffer, a partir de `em`.
+pub fn do_buffer(r: &ID3D12Resource, em: u64) -> D3D12_TEXTURE_COPY_LOCATION {
+    let pe = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: TELHA, Height: TELHA, Depth: 1, RowPitch: TELHA * 4 };
+    D3D12_TEXTURE_COPY_LOCATION {
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: em, Footprint: pe } },
+        ..inteira(r)
     }
 }
 
@@ -344,7 +361,7 @@ impl Subida<'_> {
     }
 }
 
-fn us(d: Duration) -> f64 {
+pub fn us(d: Duration) -> f64 {
     d.as_secs_f64() * 1e6
 }
 
@@ -453,7 +470,7 @@ fn correr(com: bool, conteudos: &[Vec<u8>]) -> R<Corrida> {
 }
 
 /// O valor abaixo do qual ficam `p` por cento.
-fn pct(v: &[f64], p: usize) -> f64 {
+pub fn pct(v: &[f64], p: usize) -> f64 {
     let mut v = v.to_vec();
     v.sort_unstable_by(f64::total_cmp);
     v.get((v.len() * p).div_ceil(100).saturating_sub(1)).copied().unwrap_or(f64::NAN)
@@ -461,13 +478,13 @@ fn pct(v: &[f64], p: usize) -> f64 {
 
 /// Quanto o segundo lado difere do primeiro, e quanto corridas do mesmo lado já
 /// diferem entre si, os dois em por cento.
-fn comparar(sem: &[f64], com: &[f64]) -> (f64, f64) {
+pub fn comparar(sem: &[f64], com: &[f64]) -> (f64, f64) {
     let (a, b) = (pct(sem, 50), pct(com, 50));
     let faixa = |v: &[f64], m: f64| (pct(v, 100) - pct(v, 0)) / m * 100.0;
     ((b - a) / a * 100.0, faixa(sem, a).max(faixa(com, b)))
 }
 
-fn passa(dif: f64, ruido: f64) -> bool {
+pub fn passa(dif: f64, ruido: f64) -> bool {
     dif.abs() > ruido.max(PISO)
 }
 
@@ -540,8 +557,8 @@ fn cache(pasta: &Path) -> R<()> {
     Ok(())
 }
 
-fn tudo(pasta: &Path) -> R<()> {
-    std::fs::create_dir_all(pasta).map_err(|e| e.to_string())?;
+/// Diz a placa e a folga, e recusa medir sem ela.
+pub fn com_folga() -> R<()> {
     let d = envolver(placa::dispositivo()?, Box::new(Sem))?;
     let (conta, luid) = medir(&d).ok_or_else(|| "a placa não se deixa consultar".to_owned())?;
     drop(d);
@@ -551,6 +568,12 @@ fn tudo(pasta: &Path) -> R<()> {
     if conta.pc.is_some_and(|p| p.physical_free < RAM_LIVRE) || conta.orcamento > 0 && livre < PLACA_LIVRE {
         return Err(Falha::NaoMede("pouca memória livre; fechar programas e repetir".to_owned()));
     }
+    Ok(())
+}
+
+fn tudo(pasta: &Path) -> R<()> {
+    std::fs::create_dir_all(pasta).map_err(|e| e.to_string())?;
+    com_folga()?;
     cache(pasta)?;
 
     println!(
@@ -615,9 +638,13 @@ fn tudo(pasta: &Path) -> R<()> {
 
 pub fn rodar(pasta: &Path) -> ExitCode {
     conferir::limite(Duration::from_secs(300));
-    match tudo(pasta) {
+    sair(tudo(pasta), "medir")
+}
+
+pub fn sair(r: R<()>, quem: &str) -> ExitCode {
+    match r {
         Ok(()) => conferir::sair(Ok(())),
-        Err(Falha::Erro(e)) => conferir::sair(Err(format!("medir: {e}"))),
+        Err(Falha::Erro(e)) => conferir::sair(Err(format!("{quem}: {e}"))),
         Err(Falha::NaoMede(e)) => {
             println!("NÃO MEDIDO: {e}");
             ExitCode::from(3)

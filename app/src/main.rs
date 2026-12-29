@@ -19,13 +19,15 @@ mod painel;
 #[cfg(windows)]
 mod placa;
 #[cfg(windows)]
+mod teto;
+#[cfg(windows)]
 mod transbordo;
 
 fn main() -> std::process::ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let qual = args.iter().position(|a| a == "--placa").map(|i| args.drain(i..args.len().min(i + 2)).nth(1).unwrap_or_default());
     #[cfg(windows)]
-    if matches!(args.first().map(String::as_str), Some("conferir" | "janela" | "ensaio" | "transbordo" | "interfaces" | "medir"))
+    if matches!(args.first().map(String::as_str), Some("conferir" | "janela" | "ensaio" | "transbordo" | "interfaces" | "medir" | "teto"))
         && let Err(e) = placa::escolher(qual.as_deref())
     {
         return conferir::sair(Err(e));
@@ -49,6 +51,8 @@ fn main() -> std::process::ExitCode {
         ["interfaces", pasta] => interfaces::rodar(Some(pasta.as_ref())),
         #[cfg(windows)]
         ["medir", pasta] => medir::rodar(pasta.as_ref()),
+        #[cfg(windows)]
+        ["teto", pasta] => teto::rodar(pasta.as_ref()),
         ["--version"] => {
             println!("Fruki {}", env!("CARGO_PKG_VERSION"));
             std::process::ExitCode::SUCCESS
@@ -62,6 +66,7 @@ fn main() -> std::process::ExitCode {
                  fruki transbordo         prova a reserva de memória do PC com uma textura pequena\n  \
                  fruki interfaces [pasta] exercita o ID3D12Device1 no sistema e na Fruki; com pasta, prova o cache\n  \
                  fruki medir <pasta>      a mesma carga com e sem o controlador de memória, com os tempos e o ruído\n  \
+                 fruki teto <pasta>       streaming com um teto de memória inventado, por classe\n  \
                  fruki --version\n\n\
                  --placa <parte do nome>  escolhe a placa; sem isto, a de maior desempenho",
                 env!("CARGO_PKG_VERSION")
