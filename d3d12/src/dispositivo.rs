@@ -436,6 +436,7 @@ pub fn ordinal(n: u16) -> Option<&'static str> {
 pub fn nomes(nome: &str) -> Option<u64> {
     let f = match nome {
         "D3D12CreateDevice" => criar_dispositivo as *const c_void,
+        "D3D12GetDebugInterface" => crate::depuracao::obter as *const c_void,
         "D3D12SerializeRootSignature" => serializar as *const c_void,
         "D3D12SerializeVersionedRootSignature" => serializar_versao as *const c_void,
         "CreateDXGIFactory" => dxgi::criar_fabrica as *const c_void,

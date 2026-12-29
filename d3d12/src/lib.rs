@@ -1,7 +1,8 @@
 //! O runtime D3D12 da Fruki: objetos COM próprios, com a disposição pública do
 //! `d3d12.h`, por cima do D3D12 do sistema.
 //!
-//! O programa só recebe objetos nossos; nenhum objeto do sistema escapa. O que
+//! Dispositivos e filhos gráficos são nossos. Só os controladores públicos
+//! de configuração diagnóstica, quando pedidos, são do sistema. O que
 //! ainda não existe é recusado com `E_NOINTERFACE` ou `E_NOTIMPL`, nunca
 //! fingido. Escrito a partir da documentação pública do Direct3D 12.
 #![cfg(windows)]
@@ -10,6 +11,7 @@
 #[macro_use]
 mod comum;
 mod apresenta;
+mod depuracao;
 mod device10;
 mod dispositivo;
 mod dxgi;

@@ -28,9 +28,16 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 | Malhas (`DispatchMesh`) e taxa de sombreamento | idem | repassadas ao sistema; **nenhum programa de prova as desenhou** |
 | Shaders DXIL | [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler) | o sistema já aceita; a Fruki só repassa |
 | TLS, importação adiada e `GetProcAddress` do módulo | [PE Format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#delay-load-import-tables-image-only); como o Windows liga o TLS de um módulo que não foi ele que carregou não é documentado. | TLS e importação adiada continuam recusados. O diagnóstico de importação adiada RVA-based agora lista os símbolos presentes no diretório PE de forma estática, sem mapear o módulo nem resolver símbolos. `GetProcAddress` do módulo continua faltando. Pôr DLLs nossas ao lado do programa está fora do projeto |
-| Camada de depuração (`D3D12GetDebugInterface`, `DXGIGetDebugInterface1`) | documentação do Direct3D 12 e do DXGI | recusado com o nome |
+| Camada de depuração (`D3D12GetDebugInterface`) | [documentação pública](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-d3d12getdebuginterface) | controladores de configuração de Debug e DRED do sistema; detalhes abaixo |
+| `DXGIGetDebugInterface1` | documentação pública do DXGI | recusado com o nome |
 | Partes do GDK para PC (entrada, armazenamento, usuário) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |
 | Reflex e Frame Generation | os SDKs públicos da NVIDIA, com a licença deles | nada escrito; Frame Gen ainda precisa de profundidade e vetores de movimento, que só o jogo tem |
+
+### Controladores de diagnóstico de PC
+
+A Fruki oferece `D3D12GetDebugInterface` por nome e ordinal 102, apenas para os IIDs de `ID3D12Debug` até 6 e `ID3D12DeviceRemovedExtendedDataSettings` até 2. Os controladores independentes do dispositivo são os do sistema, com referência COM e HRESULT preservados. A ausência das SDK Layers ou de uma versão devolve o erro real do sistema, sem instalar nada, sem criar objeto fictício. Outros IIDs, incluindo configuração de SDK e fábrica de dispositivo, são recusados. Não há chamada automática a métodos de ativação ou alteração de configurações. O programa que optar pelo diagnóstico deve configurar os controladores **antes de criar o dispositivo**, e pode incorrer no custo documentado do debug/DRED, conforme [Microsoft: Use DRED to diagnose GPU faults](https://learn.microsoft.com/en-us/windows/win32/direct3d12/use-dred).
+
+Isso não expõe ainda `ID3D12InfoQueue` ou `ID3D12DeviceRemovedExtendedData` no dispositivo da Fruki; não recolhe breadcrumbs, não induz falhas, não prova diagnóstico de remoção nem ativa DRED por padrão. `GetDeviceRemovedReason` continua a devolver o resultado do sistema. Os testes novos comparam o HRESULT e a referência do controlador (sem ativação) e usam controladores sintéticos para simular sucesso, ausência de SDK Layers, IID indisponível e saída malformada.
 
 ### Diagnóstico de importação adiada de PC
 
