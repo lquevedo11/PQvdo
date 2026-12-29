@@ -286,7 +286,7 @@ impl Envios {
         let t = &self.trabalhos[&u.key];
         let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let (nada, comum) = (D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
-        let r = proprio(&self.nucleo, self.disp.clone(), &p, nada, &t.desc, u.class, |p, g, s| {
+        let r = proprio(&self.nucleo, self.disp.clone(), &p, nada, &t.desc, (u.class, u.class != FrukiClass::Essential), |p, g, s| {
             no_hosp!(self.nucleo.hosp, CreateCommittedResource, p, nada, &t.desc, comum, std::ptr::null(), g, s)
         })?;
         let Some(r) = r else { return Ok(None) };

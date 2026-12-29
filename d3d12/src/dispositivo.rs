@@ -180,7 +180,7 @@ impl ID3D12Device_Impl for Dispositivo_Impl {
     ) -> Result<()> {
         // SAFETY: descrições do programa, conforme o contrato.
         let (p, d) = unsafe { (&*p, &*d) };
-        let r = proprio(&self.nucleo, self.eu(), p, f, d, FrukiClass::Visible, |p, g, s| no_hosp!(self.hosp, CreateCommittedResource, p, f, d, e, c, g, s))?;
+        let r = proprio(&self.nucleo, self.eu(), p, f, d, (FrukiClass::Visible, false), |p, g, s| no_hosp!(self.hosp, CreateCommittedResource, p, f, d, e, c, g, s))?;
         entregar(r.ok_or(E_OUTOFMEMORY)?, riid, s)
     }
     fn CreateHeap(&self, d: *const D3D12_HEAP_DESC, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {

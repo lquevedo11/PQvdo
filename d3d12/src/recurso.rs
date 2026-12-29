@@ -111,24 +111,24 @@ fn uso(d: &D3D12_RESOURCE_DESC) -> Uso {
 }
 
 /// Um recurso com memória própria. `criar_em` cria com as propriedades dadas.
-/// `None` só para `Prefetch`, quando a política prefere esperar.
+/// `None` só para o que é adiável, quando a política prefere esperar.
 pub(crate) fn proprio(
     nucleo: &Arc<Nucleo>,
     disp: ID3D12Device,
     p: &D3D12_HEAP_PROPERTIES,
     f: D3D12_HEAP_FLAGS,
     d: &D3D12_RESOURCE_DESC,
-    classe: FrukiClass,
+    (classe, adiavel): (FrukiClass, bool),
     criar_em: impl Fn(&D3D12_HEAP_PROPERTIES, *const GUID, *mut *mut c_void) -> HRESULT,
 ) -> Result<Option<ID3D12Resource>> {
     // SAFETY: consulta com uma descrição do programa.
     let bytes = unsafe { nucleo.hosp.GetResourceAllocationInfo(0, std::slice::from_ref(d)) }.SizeInBytes;
-    let pedido = Pedido { id: novo_id(), bytes, uso: uso(d), classe };
+    let pedido = Pedido { id: novo_id(), bytes, uso: uso(d), classe, adiavel };
     // Tamanho impossível: o sistema recusa logo abaixo, e a política nem vê.
     let pode = bytes != u64::MAX && deslocavel(p, f, d);
     let quer = match pode.then(|| nucleo.politica.colocar(&pedido, &|| nucleo.conta())) {
         Some(Some(onde)) => onde,
-        Some(None) if classe == FrukiClass::Prefetch => return Ok(None),
+        Some(None) if adiavel => return Ok(None),
         _ => Onde::Placa,
     };
     let no_pc = (quer == Onde::Pc).then(|| {
@@ -174,7 +174,7 @@ pub(crate) fn bloco(nucleo: &Arc<Nucleo>, disp: ID3D12Device, hosp: ID3D12Heap) 
     // SAFETY: consulta.
     let d = unsafe { hosp.GetDesc() };
     let onde = if matches!(d.Properties.Type, D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK) { Onde::Pc } else { Onde::Placa };
-    let registro = Registro::novo(nucleo, Pedido { id: novo_id(), bytes: d.SizeInBytes, uso: Uso::Bloco, classe: FrukiClass::Visible }, onde);
+    let registro = Registro::novo(nucleo, Pedido { id: novo_id(), bytes: d.SizeInBytes, uso: Uso::Bloco, classe: FrukiClass::Visible, adiavel: false }, onde);
     com_retorno!(
         Bloco { _registro: registro, hosp, disp, _vivo: Vivo::novo() }.into(),
         ID3D12Heap,

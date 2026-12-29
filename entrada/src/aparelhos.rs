@@ -14,7 +14,7 @@ use windows::core::Result;
 
 use fruki_core::fruki_menu::FrukiButton as B;
 
-use crate::{Controle, Fonte, dualsense, escolher};
+use crate::{Controle, Fonte, Rota, dualsense};
 
 const SONY: u32 = 0x054c;
 /// DualSense e DualSense Edge.
@@ -27,6 +27,7 @@ const USO_GAMEPAD: u16 = 0x05;
 const PROCURAR_A_CADA: Duration = Duration::from_secs(2);
 
 struct Sony {
+    numero: u32,
     aparelho: HANDLE,
     /// O descritor, como o Windows o entrega; `u64` pelo alinhamento.
     descritor: Vec<u64>,
@@ -36,8 +37,10 @@ struct Sony {
 pub struct Aparelhos {
     ligados: [bool; 4],
     procurar: Option<Instant>,
-    atual: Option<Fonte>,
-    sony: Option<Sony>,
+    rota: Rota,
+    comeco: Instant,
+    sonys: Vec<Sony>,
+    proximo: u32,
 }
 
 fn do_xinput(g: &XINPUT_GAMEPAD) -> Controle {
@@ -59,7 +62,7 @@ impl Aparelhos {
         let pedido = RAWINPUTDEVICE { usUsagePage: PAGINA_GERAL, usUsage: USO_GAMEPAD, dwFlags: RIDEV_DEVNOTIFY, hwndTarget: janela };
         // SAFETY: pedido nosso, para uma janela nossa.
         unsafe { RegisterRawInputDevices(&[pedido], size_of::<RAWINPUTDEVICE>() as u32) }?;
-        Ok(Self { ligados: [false; 4], procurar: None, atual: None, sony: None })
+        Ok(Self { ligados: [false; 4], procurar: None, rota: Rota::default(), comeco: Instant::now(), sonys: Vec::new(), proximo: 0 })
     }
 
     /// Repassa as mensagens da janela. As que não são de controle são ignoradas.
@@ -68,7 +71,7 @@ impl Aparelhos {
             WM_INPUT => self.relatorio(HRAWINPUT(l.0 as *mut c_void)),
             WM_INPUT_DEVICE_CHANGE if w.0 == GIDC_REMOVAL as usize => {
                 let foi = HANDLE(l.0 as *mut c_void);
-                self.sony.take_if(|s| s.aparelho == foi);
+                self.sonys.retain(|s| s.aparelho != foi);
             }
             _ => {}
         }
@@ -92,10 +95,16 @@ impl Aparelhos {
             return;
         }
         let aparelho = cru.header.hDevice;
-        if self.sony.as_ref().is_none_or(|s| s.aparelho != aparelho) {
-            let Some(descritor) = descritor_sony(aparelho) else { return };
-            self.sony = Some(Sony { aparelho, descritor, agora: Controle::default() });
-        }
+        let qual = match self.sonys.iter().position(|s| s.aparelho == aparelho) {
+            Some(i) => i,
+            None => {
+                let Some(descritor) = descritor_sony(aparelho) else { return };
+                self.sonys.push(Sony { numero: self.proximo, aparelho, descritor, agora: Controle::default() });
+                self.proximo += 1;
+                self.sonys.len() - 1
+            }
+        };
+        let s = &mut self.sonys[qual];
         // SAFETY: `dwType` diz que é HID.
         let hid = unsafe { &cru.data.hid };
         let (cada, quantos) = (hid.dwSizeHid as usize, hid.dwCount as usize);
@@ -107,9 +116,7 @@ impl Aparelhos {
             let a = comeco.checked_add(cada.checked_mul(i)?)?;
             bytes.get(a..a.checked_add(cada)?)
         });
-        if let (Some(rel), Some(s)) = (ultimo, &mut self.sony)
-            && let Some(c) = ler_sony(&s.descritor, rel)
-        {
+        if let Some(c) = ultimo.and_then(|rel| ler_sony(&s.descritor, rel)) {
             s.agora = c;
         }
     }
@@ -120,18 +127,20 @@ impl Aparelhos {
         if procurar {
             self.procurar = Some(Instant::now());
         }
-        let xinput = std::array::from_fn(|i| {
+        let mut todos = Vec::new();
+        for i in 0..4 {
             if !self.ligados[i] && !procurar {
-                return None;
+                continue;
             }
             let mut e = XINPUT_STATE::default();
             // SAFETY: consulta que preenche a nossa estrutura.
             self.ligados[i] = unsafe { XInputGetState(i as u32, &mut e) } == ERROR_SUCCESS.0;
-            self.ligados[i].then(|| do_xinput(&e.Gamepad))
-        });
-        let r = escolher(self.atual, xinput, self.sony.as_ref().map(|s| s.agora));
-        self.atual = r.map(|(f, _)| f);
-        r
+            if self.ligados[i] {
+                todos.push((Fonte::XInput(i as u32), do_xinput(&e.Gamepad)));
+            }
+        }
+        todos.extend(self.sonys.iter().map(|s| (Fonte::DualSense(s.numero), s.agora)));
+        self.rota.escolher(&todos, self.comeco.elapsed().as_millis() as u64)
     }
 }
 

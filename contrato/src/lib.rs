@@ -6,6 +6,7 @@
 
 mod admissao;
 mod anel;
+mod transbordo;
 
 pub use admissao::Admissao;
 pub use anel::Anel;
@@ -18,7 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 /// Muda quando um campo ou método muda de sentido ou some.
 ///
 /// 2: `Pedido::classe`, `colocar` pode adiar, e `pc`.
-pub const VERSAO: u32 = 2;
+/// 3: `Pedido::adiavel` no lugar da classe para poder adiar, e `Conta::orcamento_pc`.
+pub const VERSAO: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Onde {
@@ -49,6 +51,9 @@ pub struct Pedido {
     /// O que o programa cria é sempre `Visible`: ele não diz mais que isso. As
     /// outras classes vêm de quem pede por [`FrukiClass`], como os envios.
     pub classe: FrukiClass,
+    /// Quem pede é a própria Fruki e sabe esperar. O que o programa cria nunca
+    /// é adiável: negar seria inventar uma falha.
+    pub adiavel: bool,
 }
 
 /// A memória como o sistema a conta agora, em bytes.
@@ -57,6 +62,9 @@ pub struct Conta {
     /// Zero quando o sistema não informa.
     pub orcamento: u64,
     pub usado: u64,
+    /// O que o sistema deixa este processo usar na memória do PC pela placa.
+    /// Zero quando não informa.
+    pub orcamento_pc: u64,
     pub usado_pc: u64,
     /// A placa usa a própria memória do PC: mudar de lugar não ganha nada.
     pub unificada: bool,
@@ -93,8 +101,12 @@ pub trait Politica: Send + Sync {
     /// `medir` pergunta ao sistema na hora. Fica com quem decide porque a
     /// medida e o que já foi confirmado têm de ser lidos sob a mesma trava.
     ///
-    /// `None` é "agora não", e só vale para `Prefetch`: nada foi reservado, e
-    /// quem pediu tenta de novo depois. Para o resto conta como a placa.
+    /// `None` é "agora não", e só vale para um pedido `adiavel`: nada foi
+    /// reservado, e quem pediu tenta de novo depois. Para o resto conta como a
+    /// placa.
+    ///
+    /// [`Onde::Pc`] é uma reserva: quem responde isso já descontou a memória do
+    /// PC, e espera `criado` ou `desfeito`.
     fn colocar(&self, pedido: &Pedido, medir: &dyn Fn() -> Conta) -> Option<Onde>;
     /// Como está a memória do PC. Sem saber, ninguém adianta trabalho.
     fn pc(&self, _medir: &dyn Fn() -> Conta) -> FrukiHostState {
@@ -242,7 +254,7 @@ mod testes {
             }
         }
         let p = Protegida::nova(Box::new(Ruim));
-        let pedido = |bytes| Pedido { id: 1, bytes, uso: Uso::Buffer, classe: FrukiClass::Visible };
+        let pedido = |bytes| Pedido { id: 1, bytes, uso: Uso::Buffer, classe: FrukiClass::Visible, adiavel: false };
         assert_eq!(p.colocar(&pedido(1), &Conta::default), Some(Onde::Pc));
         assert_eq!(p.colocar(&pedido(10), &Conta::default), Some(Onde::Placa));
         assert!(p.desligada());

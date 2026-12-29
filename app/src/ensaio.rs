@@ -1,13 +1,13 @@
 //! Usa o menu pela janela, com teclas de verdade, e confere o que mudou na tela.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
-use fruki_core::fruki_menu::{FrukiBinding, FrukiButton as B, FrukiHotkey, FrukiPanel};
+use fruki_core::fruki_menu::{FrukiButton as B, FrukiHotkey, FrukiPanel};
 use fruki_core::fruki_settings::{FrukiSettingId, FrukiSettingStatus, FrukiValue};
+use fruki_entrada::{Controle, Perfil};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use fruki_entrada::Controle;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::XboxController::{XINPUT_GAMEPAD, XINPUT_STATE};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
@@ -30,8 +30,8 @@ enum Passo {
     Viu(bool),
     /// Trocando este atalho, ou nenhum.
     Trocando(Option<FrukiHotkey>),
-    /// O atalho do painel rápido.
-    Atalho(&'static [B]),
+    /// O atalho do painel rápido, e se o arquivo já diz o mesmo que o programa.
+    Atalho(Option<B>, bool),
 }
 use Passo::*;
 
@@ -45,23 +45,38 @@ const ROTEIRO: &[Passo] = &[
     Tecla(VK_RIGHT), Medir(true, 30),
     Tecla(VK_ESCAPE), Aberto(FrukiPanel::Advanced, false),
     Tecla(VK_ESCAPE), Aberto(FrukiPanel::Closed, false), Tela("fechado"),
-    // Daqui em diante só o controle. Fechado, o jogo vê.
+    // Daqui em diante o controle, um DualSense. Fechado, o jogo vê.
     Aperta(&[]), Viu(false), Aperta(&[B::South]), Viu(true), Aperta(&[]), Viu(false),
-    // O par abre o painel, uma vez só, e o jogo não vê nada.
-    Aperta(PAR), Viu(false), Aberto(FrukiPanel::Advanced, false), Aperta(&[]), Viu(false),
+    // O painel rápido só mostra: o jogo continua, e nem B nem Esc são dele.
+    Tecla(VK_F9), Aperta(&[B::East]), Viu(true), Aberto(FrukiPanel::Quick, false), Tecla(VK_ESCAPE), Aberto(FrukiPanel::Quick, false),
+    Aperta(&[]), Tecla(VK_F9), Aberto(FrukiPanel::Closed, false),
+    // O touchpad abre o completo, uma vez só, e o jogo não vê nada.
+    Aperta(&[B::Touchpad]), Viu(false), Aberto(FrukiPanel::Advanced, false), Aperta(&[]), Viu(false),
     // Desce até o atalho do painel rápido, abre a gaveta e troca.
     Aperta(&[B::DpadDown]), Aperta(&[]), Aperta(&[B::DpadDown]), Aperta(&[]), Aperta(&[B::North]), Viu(false), Aberto(FrukiPanel::Advanced, true),
     Aperta(&[]), Aperta(&[B::South]), Viu(false), Trocando(Some(FrukiHotkey::F9)), Tela("trocando"),
-    Aperta(&[]), Aperta(&[B::Lb]), Aperta(NOVO), Viu(false), Aperta(&[]), Viu(false), Trocando(None), Atalho(NOVO), Tela("trocado"),
+    // Um par é recusado, e nada muda.
+    Aperta(&[]), Aperta(&[B::Lb]), Aperta(&[B::Lb, B::West]), Viu(false), Aperta(&[]), Viu(false), Trocando(None), Atalho(None, false), Tela("recusado"),
+    Aperta(&[B::South]), Aperta(&[]), Aperta(&[B::View]), Viu(false), Aperta(&[]), Viu(false), Trocando(None), Atalho(Some(B::View), true), Tela("trocado"),
     // Volta: a gaveta, depois o painel, e o botão ainda apertado não vaza.
     Aperta(&[B::East]), Aperta(&[]), Aperta(&[B::East]), Viu(false), Aberto(FrukiPanel::Closed, false), Aperta(&[]), Viu(false),
-    // O atalho novo vale. Uma troca largada no meio pelo F10 o guarda.
-    Aperta(NOVO), Viu(false), Aberto(FrukiPanel::Quick, false), Aperta(&[]), Aperta(NOVO), Viu(false), Aberto(FrukiPanel::Closed, false),
+    // O atalho novo vale, no meio do jogo, e só ele fica fora do jogo.
+    Aperta(&[B::View]), Viu(false), Aberto(FrukiPanel::Quick, false), Aperta(&[B::View, B::South]), Viu(true), Aberto(FrukiPanel::Quick, false),
+    Aperta(&[]), Aperta(&[B::View]), Viu(false), Aberto(FrukiPanel::Closed, false),
+    // Uma troca largada no meio pelo F10 o guarda.
     Aperta(&[]), Tecla(VK_F10), Tecla(VK_UP), Tecla(VK_UP), Tecla(VK_RETURN), Aberto(FrukiPanel::Advanced, false), Trocando(Some(FrukiHotkey::F9)),
-    Aperta(&[B::West]), Viu(false), Tecla(VK_F10), Viu(false), Aberto(FrukiPanel::Closed, false), Trocando(None), Atalho(NOVO), Aperta(&[]), Viu(false),
+    Aperta(&[B::West]), Viu(false), Tecla(VK_F10), Viu(false), Aberto(FrukiPanel::Closed, false), Trocando(None), Atalho(Some(B::View), true),
+    Aperta(&[]), Viu(false),
 ];
-const PAR: &[B] = &[B::LeftStick, B::RightStick];
-const NOVO: &[B] = &[B::Lb, B::West];
+
+/// O perfil do ensaio, sempre de fábrica no começo.
+pub fn perfil(pasta: &Path) -> Result<PathBuf, String> {
+    let p = pasta.join("controle.txt");
+    match std::fs::remove_file(&p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("perfil do ensaio: {e}")),
+        _ => Ok(p),
+    }
+}
 
 fn mascara(b: &[B]) -> u32 {
     b.iter().fold(0, |m, b| m | b.mask())
@@ -172,9 +187,11 @@ impl Ensaio {
                 certo(t.entrada.trocando() == *qual, format!("trocando {:?}", t.entrada.trocando()))?;
                 Ok(true)
             }
-            Atalho(b) => {
+            Atalho(b, guardado) => {
                 let a = t.entrada.atalho(FrukiHotkey::F9);
-                certo(a == FrukiBinding::new(mascara(b)).ok(), format!("o atalho é {a:?}"))?;
+                certo(a == *b, format!("o atalho é {a:?}"))?;
+                let no_arquivo = Perfil::ler(&self.pasta.join("controle.txt")).map_err(|e| e.to_string())?;
+                certo(no_arquivo == guardado.then_some(*t.entrada.perfil()), format!("no arquivo está {no_arquivo:?}"))?;
                 Ok(true)
             }
             Passo::Tela(nome) => {

@@ -6,6 +6,7 @@ use fruki_core::fruki_memory::{
     FrukiBudget, FrukiClass, FrukiFences, FrukiHostGuard, FrukiHostState, FrukiMemory, FrukiMemoryError, FrukiRequest, FrukiResourceId,
 };
 
+use crate::transbordo::Transbordo;
 use crate::{Conta, Onde, Pedido, Politica};
 
 /// Entre duas medidas. O livro da `fruki-core` já desconta o que nasce no meio.
@@ -15,21 +16,27 @@ const PC_A_CADA_MS: u64 = 250;
 /// O alinhamento padrão de um recurso do D3D12.
 const ALINHAMENTO: u64 = 64 << 10;
 
-/// Liga o livro de memória da `fruki-core` às chamadas do runtime: o que não
-/// cabe no orçamento da placa nasce na memória do PC, com a mesma imagem.
+/// Liga os livros de memória da `fruki-core` às chamadas do runtime: o que não
+/// cabe no orçamento da placa nasce na memória do PC, com a mesma imagem, se lá
+/// houver folga medida e reservada.
+///
+/// Sem folga em lugar nenhum, o que é do programa vai para a placa assim mesmo,
+/// e o Windows se vira como sem a Fruki; só o que é nosso espera.
 ///
 /// O que o programa cria à força (alvos, blocos) entra no livro quando cabe;
 /// quando não cabe existe do mesmo jeito, e aparece na próxima medida.
 pub struct Admissao {
     dentro: Mutex<Dentro>,
-    comeco: Instant,
     essencial: u64,
     externa: u64,
 }
 
-#[derive(Default)]
 struct Dentro {
+    /// Aqui dentro para só se ler a hora com a trava na mão: lida antes, quem
+    /// esperou por ela chega com uma hora mais velha que a última medida.
+    comeco: Instant,
     livro: FrukiMemory,
+    transbordo: Transbordo,
     pc: FrukiHostGuard,
     unificada: bool,
     epoca: u64,
@@ -39,6 +46,10 @@ struct Dentro {
 }
 
 impl Dentro {
+    fn agora(&self) -> u64 {
+        self.comeco.elapsed().as_millis() as u64
+    }
+
     fn medir(&mut self, agora: u64, essencial: u64, externa: u64, medir: &dyn Fn() -> Conta) {
         // Antes da medida: o que for confirmado depois não pode contar como visto.
         let accounted_through = self.livro.committed_sequence();
@@ -47,6 +58,7 @@ impl Dentro {
         self.medido_em = Some(agora);
         self.unificada = c.unificada;
         self.pc.observe(agora, c.pc);
+        self.transbordo.medir(agora, &c);
         // Orçamento zero é recusado aqui, e a última medida boa continua valendo.
         let _ = self.livro.update_budget(FrukiBudget {
             epoch: self.epoca,
@@ -70,27 +82,34 @@ impl Admissao {
     /// `essencial` fica guardado para o que não pode sair da placa; `externa`,
     /// para quem usa a placa por fora do runtime.
     pub fn nova(essencial: u64, externa: u64) -> Self {
-        Self { dentro: Mutex::default(), comeco: Instant::now(), essencial, externa }
+        let dentro = Dentro {
+            comeco: Instant::now(),
+            livro: FrukiMemory::default(),
+            transbordo: Transbordo::default(),
+            pc: FrukiHostGuard::default(),
+            unificada: false,
+            epoca: 0,
+            medido_em: None,
+            ids: HashMap::new(),
+        };
+        Self { dentro: Mutex::new(dentro), essencial, externa }
     }
 
-    /// Quantos recursos o livro conta agora.
+    /// Quantos recursos os livros contam agora, na placa e no PC.
     pub fn vivos(&self) -> usize {
-        self.dentro().livro.live_count()
+        let d = self.dentro();
+        d.livro.live_count() + d.transbordo.vivos()
     }
 
     fn dentro(&self) -> std::sync::MutexGuard<'_, Dentro> {
         self.dentro.lock().unwrap_or_else(PoisonError::into_inner)
     }
-
-    fn agora(&self) -> u64 {
-        self.comeco.elapsed().as_millis() as u64
-    }
 }
 
 impl Politica for Admissao {
     fn colocar(&self, p: &Pedido, medir: &dyn Fn() -> Conta) -> Option<Onde> {
-        let agora = self.agora();
         let d = &mut *self.dentro();
+        let agora = d.agora();
         let velha = d.medido_em.is_none_or(|em| agora - em >= MEDIR_A_CADA_MS);
         if velha {
             d.medir(agora, self.essencial, self.externa, medir);
@@ -101,17 +120,24 @@ impl Politica for Admissao {
             d.medir(agora, self.essencial, self.externa, medir);
             r = d.reservar(p, p.classe, agora);
         }
-        if r.is_err() && p.classe == FrukiClass::Prefetch {
-            // Adiantar trabalho não vale tirar o lugar de ninguém: espera.
-            return None;
+        let Err(erro) = r else { return Some(Onde::Placa) };
+        let cheia = erro == FrukiMemoryError::BudgetExceeded;
+        // Adiantar trabalho não vale tirar o lugar de ninguém, em lado nenhum.
+        let adiantado = p.classe == FrukiClass::Prefetch;
+        if cheia && !d.unificada && !adiantado {
+            let pc = d.pc.state(agora);
+            if d.transbordo.reservar(p.id, p.bytes, ALINHAMENTO, agora, pc).is_ok() {
+                return Some(Onde::Pc);
+            }
         }
-        let falta_no_pc = matches!(d.pc.state(agora), FrukiHostState::Constrained | FrukiHostState::Recovering);
-        Some(if r == Err(FrukiMemoryError::BudgetExceeded) && !d.unificada && !falta_no_pc { Onde::Pc } else { Onde::Placa })
+        // Sem orçamento informado não há o que esperar: um pedido visível
+        // adiado ali não chegaria nunca.
+        if p.adiavel && (adiantado || cheia && p.classe != FrukiClass::Essential) { None } else { Some(Onde::Placa) }
     }
 
     fn pc(&self, medir: &dyn Fn() -> Conta) -> FrukiHostState {
-        let agora = self.agora();
         let d = &mut *self.dentro();
+        let agora = d.agora();
         if d.medido_em.is_none_or(|em| agora - em >= PC_A_CADA_MS) {
             d.medir(agora, self.essencial, self.externa, medir);
         }
@@ -119,11 +145,15 @@ impl Politica for Admissao {
     }
 
     fn criado(&self, p: &Pedido, onde: Onde) {
+        let d = &mut *self.dentro();
         if onde == Onde::Pc {
+            d.transbordo.criado(p.id, p.bytes);
             return;
         }
-        let d = &mut *self.dentro();
-        if !d.ids.contains_key(&p.id) && d.reservar(p, FrukiClass::Essential, self.agora()).is_err() {
+        // O sistema pode ter recusado o PC que reservamos.
+        d.transbordo.desfeito(p.id);
+        let agora = d.agora();
+        if !d.ids.contains_key(&p.id) && d.reservar(p, FrukiClass::Essential, agora).is_err() {
             return;
         }
         let certo = d.livro.commit(d.ids[&p.id]);
@@ -132,6 +162,7 @@ impl Politica for Admissao {
 
     fn desfeito(&self, id: u64) {
         let d = &mut *self.dentro();
+        d.transbordo.desfeito(id);
         if let Some(id) = d.ids.remove(&id) {
             let certo = d.livro.cancel(id);
             debug_assert!(certo.is_ok(), "{certo:?}");
@@ -140,6 +171,7 @@ impl Politica for Admissao {
 
     fn liberado(&self, id: u64) {
         let d = &mut *self.dentro();
+        d.transbordo.liberado(id);
         let Some(id) = d.ids.remove(&id) else { return };
         // A memória já voltou, e o D3D12 só deixa o programa soltar o que a
         // placa terminou de usar: as três etapas do livro valem de uma vez.
@@ -162,10 +194,10 @@ mod testes {
 
     fn conta(usado_mib: u64) -> Conta {
         let pc = FrukiHostMemory { physical_total: 16384 * MIB, physical_free: 8192 * MIB, commit_limit: 32768 * MIB, commit_free: 16384 * MIB };
-        Conta { orcamento: 5120 * MIB, usado: usado_mib * MIB, pc: Some(pc), ..Default::default() }
+        Conta { orcamento: 5120 * MIB, usado: usado_mib * MIB, orcamento_pc: 16384 * MIB, pc: Some(pc), ..Default::default() }
     }
     fn textura(id: u64, mib: u64) -> Pedido {
-        Pedido { id, bytes: mib * MIB, uso: Uso::Textura, classe: FrukiClass::Visible }
+        Pedido { id, bytes: mib * MIB, uso: Uso::Textura, classe: FrukiClass::Visible, adiavel: false }
     }
 
     #[test]
@@ -184,7 +216,7 @@ mod testes {
         }
         // 5120 menos a margem (320), o essencial (256) e o usado (1024).
         assert_eq!(na_placa, (1..=35).collect::<Vec<_>>());
-        assert_eq!(a.vivos(), 35);
+        assert_eq!(a.vivos(), 100, "35 na placa e 65 no PC");
         for id in 1..=100 {
             a.liberado(id);
         }
@@ -207,16 +239,33 @@ mod testes {
     #[test]
     fn sem_vantagem_ou_sem_numero_fica_na_placa() {
         let cheio = conta(5000);
-        let pobre = FrukiHostMemory { physical_free: 100 * MIB, ..cheio.pc.unwrap() };
-        for c in [Conta { unificada: true, ..cheio }, Conta { pc: Some(pobre), ..cheio }, Conta { orcamento: 0, ..cheio }] {
-            assert_eq!(Admissao::nova(0, 0).colocar(&textura(1, 100), &|| c), Some(Onde::Placa), "{c:?}");
+        let host = cheio.pc.unwrap();
+        for c in [
+            Conta { unificada: true, ..cheio },
+            Conta { orcamento: 0, ..cheio },
+            // Sem um dos números do PC, ou com qualquer um deles apertado.
+            Conta { pc: None, ..cheio },
+            Conta { orcamento_pc: 0, ..cheio },
+            Conta { usado_pc: 16300 * MIB, ..cheio },
+            Conta { pc: Some(FrukiHostMemory { physical_free: 100 * MIB, ..host }), ..cheio },
+            Conta { pc: Some(FrukiHostMemory { commit_free: 100 * MIB, ..host }), ..cheio },
+        ] {
+            let a = Admissao::nova(0, 0);
+            // O programa segue com a placa; só o que é nosso espera.
+            assert_eq!(a.colocar(&textura(1, 100), &|| c), Some(Onde::Placa), "{c:?}");
+            let nosso = Pedido { adiavel: true, ..textura(2, 100) };
+            let espera = c.orcamento != 0;
+            assert_eq!(a.colocar(&nosso, &|| c), (!espera).then_some(Onde::Placa), "{c:?}");
+            let essencial = Pedido { classe: FrukiClass::Essential, ..nosso };
+            assert_eq!(a.colocar(&essencial, &|| c), Some(Onde::Placa), "{c:?}");
+            assert_eq!(a.vivos(), 0);
         }
     }
 
     #[test]
     fn o_que_nasce_a_forca_entra_na_conta_quando_cabe() {
         let a = Admissao::nova(0, 0);
-        let alvo = |id, mib| Pedido { id, bytes: mib * MIB, uso: Uso::Alvo, classe: FrukiClass::Visible };
+        let alvo = |id, mib| Pedido { id, bytes: mib * MIB, uso: Uso::Alvo, classe: FrukiClass::Visible, adiavel: false };
         // Antes de qualquer medida não há livro, e nada quebra.
         a.criado(&alvo(1, 10), Onde::Placa);
         a.liberado(1);
@@ -232,11 +281,12 @@ mod testes {
         let a = Admissao::nova(0, 0);
         let usado = Cell::new(5000);
         let medir = || conta(usado.get());
-        let antes = |id, mib| Pedido { classe: FrukiClass::Prefetch, ..textura(id, mib) };
+        let antes = |id, mib| Pedido { classe: FrukiClass::Prefetch, adiavel: true, ..textura(id, mib) };
         assert_eq!(a.colocar(&antes(1, 100), &medir), None);
         assert_eq!(a.vivos(), 0);
         // O mesmo tamanho, visível, tem para onde ir.
         assert_eq!(a.colocar(&textura(2, 100), &medir), Some(Onde::Pc));
+        a.desfeito(2);
         usado.set(1000);
         assert_eq!(a.colocar(&antes(3, 100), &medir), Some(Onde::Placa));
         a.criado(&antes(3, 100), Onde::Placa);
@@ -249,5 +299,94 @@ mod testes {
         assert_eq!(Admissao::nova(0, 0).pc(&|| conta(0)), FrukiHostState::Healthy);
         assert_eq!(Admissao::nova(0, 0).pc(&|| falta(conta(0))), FrukiHostState::Constrained);
         assert_eq!(Admissao::nova(0, 0).pc(&|| Conta { pc: None, ..conta(0) }), FrukiHostState::Unknown);
+    }
+
+    /// Uma conta com a placa cheia e tantos MB já tirados do PC.
+    fn no_pc(mib: u64) -> Conta {
+        let c = conta(5000);
+        let h = c.pc.unwrap();
+        let pc = FrukiHostMemory { physical_free: h.physical_free - mib * MIB, commit_free: h.commit_free - mib * MIB, ..h };
+        Conta { usado_pc: mib * MIB, pc: Some(pc), ..c }
+    }
+
+    #[test]
+    fn o_transbordo_reserva_e_para_na_folga_do_pc() {
+        // 8192 livres menos 768 de margem: cabem 74 de 100, com a medida parada.
+        let a = Admissao::nova(0, 0);
+        let onde: Vec<_> = (1..=100).map(|id| a.colocar(&textura(id, 100), &|| no_pc(0)).unwrap()).collect();
+        assert_eq!(onde.iter().filter(|o| **o == Onde::Pc).count(), 74);
+        assert!(onde[..74].iter().all(|o| *o == Onde::Pc));
+        // O sistema recusou um lá: a reserva volta, e outro cabe.
+        a.criado(&textura(1, 100), Onde::Placa);
+        assert_eq!(a.colocar(&textura(200, 100), &|| no_pc(0)), Some(Onde::Pc));
+        assert_eq!(a.colocar(&textura(201, 100), &|| no_pc(0)), Some(Onde::Placa));
+        a.desfeito(200);
+        assert_eq!(a.colocar(&textura(202, 100), &|| no_pc(0)), Some(Onde::Pc));
+    }
+
+    #[test]
+    fn so_deixa_de_contar_quando_os_tres_contadores_mostram() {
+        let mut t = Transbordo::default();
+        let mut agora = 0;
+        let mut medir = |t: &mut Transbordo, c: Conta| {
+            agora += 250;
+            t.medir(agora, &c);
+            (agora, t.por_aparecer() / MIB)
+        };
+        let (em, _) = medir(&mut t, no_pc(0));
+        t.reservar(1, 100 * MIB, ALINHAMENTO, em, FrukiHostState::Healthy).unwrap();
+        // Reservado e ainda sem recurso: conta, apareça o que aparecer.
+        assert_eq!(medir(&mut t, no_pc(100)).1, 100);
+        t.criado(1, 100 * MIB);
+        // Um buffer de envio, sem reserva, também mexe nos contadores.
+        t.criado(9, 50 * MIB);
+        // Um contador de cada vez parado, ou o programa do lado soltando memória.
+        let certo = no_pc(150);
+        let (host, cedo) = (certo.pc.unwrap(), no_pc(0).pc.unwrap());
+        for c in [
+            Conta { usado_pc: 0, ..certo },
+            Conta { pc: Some(FrukiHostMemory { physical_free: cedo.physical_free, ..host }), ..certo },
+            Conta { pc: Some(FrukiHostMemory { commit_free: cedo.commit_free, ..host }), ..certo },
+            no_pc(149),
+        ] {
+            assert_eq!(medir(&mut t, c).1, 100, "{c:?}");
+        }
+        assert_eq!(medir(&mut t, certo).1, 0);
+        // Uma medida perdida não dá crédito nem esquece o que já se sabia.
+        medir(&mut t, Conta { pc: None, ..certo });
+        assert_eq!(t.reservar(2, MIB, ALINHAMENTO, 1750, FrukiHostState::Healthy), Err(fruki_core::fruki_spill::FrukiSpillError::Unknown));
+        let (em, falta) = medir(&mut t, certo);
+        assert_eq!(falta, 0);
+        assert!(t.reservar(2, MIB, ALINHAMENTO, em, FrukiHostState::Unknown).is_err());
+        t.liberado(1);
+        assert_eq!(t.vivos(), 0);
+    }
+
+    #[test]
+    fn muitas_threads_ao_mesmo_tempo() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        // A medida demora, para todos se amontoarem na trava.
+        let a = Admissao::nova(0, 0);
+        let medidas = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for n in 0..16 {
+                let (a, medidas) = (&a, &medidas);
+                s.spawn(move || {
+                    for i in 0..60 {
+                        let p = textura(n * 1000 + i, 1);
+                        let onde = a.colocar(&p, &|| {
+                            medidas.fetch_add(1, Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            no_pc(0)
+                        });
+                        assert_eq!(onde, Some(Onde::Pc), "uma medida fora de ordem deixa o PC sem resposta");
+                        a.criado(&p, Onde::Pc);
+                        a.liberado(p.id);
+                    }
+                });
+            }
+        });
+        assert_eq!(a.vivos(), 0);
+        assert!(medidas.load(Relaxed) >= 1);
     }
 }

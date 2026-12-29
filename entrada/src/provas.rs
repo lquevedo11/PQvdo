@@ -1,17 +1,19 @@
 //! Um jogo de mentira do outro lado: anota tudo o que veria do controle, e o
 //! que não era para ele não pode aparecer.
 
-use fruki_core::fruki_menu::{FrukiBindError, FrukiBinding, FrukiButton as B, FrukiHotkey::*, FrukiMenu, FrukiPanel};
+use fruki_core::fruki_menu::{FrukiButton as B, FrukiHotkey::*, FrukiMenu, FrukiPanel};
 
 use super::*;
 
 const X: Fonte = Fonte::XInput(0);
+const D: Fonte = Fonte::DualSense(0);
 
 fn com(botoes: &[B]) -> Controle {
     Controle { botoes: botoes.iter().fold(0, |m, b| m | b.mask()), ..Default::default() }
 }
 
-/// O programa inteiro em miniatura: menu, entrada e o jogo que só anota.
+/// O programa inteiro em miniatura: menu, entrada e o jogo que só anota. Com um
+/// DualSense, que tem o touchpad como atalho de fábrica.
 struct Mesa {
     e: Entrada,
     menu: FrukiMenu,
@@ -24,11 +26,13 @@ struct Mesa {
 
 impl Mesa {
     fn nova() -> Self {
-        Self { e: Entrada::default(), menu: FrukiMenu::default(), agora: 0, jogo: vec![], viradas: 0, trocas: vec![] }
+        let mut m = Self { e: Entrada::default(), menu: FrukiMenu::default(), agora: 0, jogo: vec![], viradas: 0, trocas: vec![] };
+        m.solta();
+        m
     }
     fn cru(&mut self, lido: Option<(Fonte, Controle)>, foco: bool) -> Quadro {
         self.agora += 16;
-        let q = self.e.quadro(lido, foco, self.menu.panel() != FrukiPanel::Closed, self.agora);
+        let q = self.e.quadro(lido, foco, self.menu.panel() == FrukiPanel::Advanced, self.agora);
         if let Some(a) = q.atalho {
             self.viradas += 1;
             self.menu.key_down(a, false);
@@ -42,47 +46,87 @@ impl Mesa {
     }
     /// Segura isto por `n` leituras.
     fn segura(&mut self, c: Controle, n: usize) {
-        (0..n).for_each(|_| drop(self.cru(Some((X, c)), true)));
+        (0..n).for_each(|_| drop(self.cru(Some((D, c)), true)));
     }
     fn solta(&mut self) {
         self.segura(Controle::default(), 2);
     }
-    /// O F10 do teclado, como a janela o trata.
-    fn f10(&mut self) {
+    /// O F9 e o F10 do teclado, como a janela os trata.
+    fn tecla(&mut self, qual: FrukiHotkey) {
         self.e.desistir();
-        self.menu.key_down(F10, false);
+        self.menu.key_down(qual, false);
     }
-    fn atalhos(&self) -> [Option<FrukiBinding>; 2] {
-        [self.e.atalho(F9), self.e.atalho(F10)]
+    fn trocar(&mut self, qual: FrukiHotkey, por: &[B]) {
+        self.e.trocar(qual, self.agora);
+        self.solta();
+        self.segura(com(por), 3);
+        self.solta();
     }
     fn nada_vazou(&self) {
         assert_eq!(self.jogo, []);
     }
 }
 
-/// Aberta pelo teclado, com o controle parado.
+/// Com o painel completo aberto pelo teclado, e o controle parado.
 fn aberta() -> Mesa {
     let mut m = Mesa::nova();
-    m.solta();
-    m.f10();
+    m.tecla(F10);
     m
 }
 
 #[test]
 fn com_o_menu_fechado_o_jogo_ve_tudo() {
     let mut m = Mesa::nova();
-    m.solta();
     let c = Controle { botoes: B::South.mask(), gatilhos: [200, 3], eixos: [30_000, -5, 7, -30_000] };
-    assert_eq!(m.cru(Some((X, c)), true).jogo, Some(c));
+    assert_eq!(m.cru(Some((D, c)), true).jogo, Some(c));
 }
 
 #[test]
-fn aberto_o_menu_fica_com_tudo() {
+fn o_painel_completo_fica_com_tudo() {
     let mut m = aberta();
     let c = Controle { botoes: B::DpadDown.mask() | B::West.mask(), gatilhos: [255, 255], eixos: [i16::MIN, i16::MAX, 20_000, -20_000] };
     m.segura(c, 5);
     m.solta();
     m.nada_vazou();
+}
+
+#[test]
+fn o_painel_rapido_so_mostra_e_o_jogo_continua() {
+    let mut m = Mesa::nova();
+    let c = Controle { botoes: B::South.mask() | B::East.mask() | B::DpadUp.mask(), gatilhos: [0, 255], eixos: [25_000, 0, 0, 0] };
+    // Aberto no meio do jogo, com tudo apertado: nem um quadro de falha.
+    m.segura(c, 5);
+    m.tecla(F9);
+    m.segura(c, 5);
+    assert_eq!((m.menu.panel(), &m.jogo[..]), (FrukiPanel::Quick, &[c; 10][..]));
+    // E pelo controle, com o botão dele no meio de outros.
+    m.tecla(F10);
+    m.trocar(F9, &[B::View]);
+    m.tecla(F10);
+    m.solta();
+    m.jogo.clear();
+    let abre = Controle { botoes: c.botoes | B::View.mask(), ..c };
+    m.segura(c, 2);
+    m.segura(abre, 30);
+    m.segura(c, 2);
+    assert_eq!((m.menu.panel(), m.viradas, &m.jogo[..]), (FrukiPanel::Quick, 1, &[c; 34][..]));
+}
+
+#[test]
+fn do_rapido_para_o_completo_o_controle_muda_de_dono() {
+    let mut m = Mesa::nova();
+    m.tecla(F9);
+    m.segura(com(&[B::Touchpad]), 3);
+    assert_eq!(m.menu.panel(), FrukiPanel::Advanced);
+    m.segura(com(&[B::West]), 3);
+    m.nada_vazou();
+    // De volta ao rápido, o que vinha apertado não vira ação no jogo.
+    m.tecla(F9);
+    m.segura(com(&[B::West]), 3);
+    m.solta();
+    m.nada_vazou();
+    m.segura(com(&[B::West]), 1);
+    assert_eq!(m.jogo, [com(&[B::West])]);
 }
 
 #[test]
@@ -92,102 +136,95 @@ fn trocar_o_atalho_nao_vaza_nem_abre_nada() {
     m.e.trocar(F9, m.agora);
     m.segura(com(&[B::South]), 3); // o mesmo aperto que pediu a troca
     m.solta();
-    // Um depois do outro, com o par que hoje abre o painel completo no meio.
-    m.segura(com(&[B::Lb]), 2);
-    m.segura(com(&[B::Lb, B::West]), 4);
-    m.segura(com(&[B::West]), 1);
+    m.segura(com(&[B::Lb]), 3);
     m.solta();
-    let novo = FrukiBinding::new(B::Lb.mask() | B::West.mask()).unwrap();
-    assert_eq!(m.trocas, [Troca::Feita(F9, novo)]);
-    assert_eq!(m.e.atalho(F9), Some(novo));
+    assert_eq!(m.trocas, [Troca::Feita(F9, B::Lb)]);
+    assert_eq!((m.e.atalho(F9), m.e.atalho(F10)), (Some(B::Lb), Some(B::Touchpad)));
     assert_eq!((m.viradas, m.menu.panel(), m.e.trocando()), (0, FrukiPanel::Advanced, None));
     m.nada_vazou();
+    // Só o controle desta família mudou.
+    m.cru(Some((X, Controle::default())), true);
+    assert_eq!((m.e.atalho(F9), m.e.atalho(F10)), (None, None));
 }
 
 #[test]
-fn conflito_guarda_os_dois_atalhos() {
-    let mut m = aberta();
-    let antes = m.atalhos();
-    m.e.trocar(F9, m.agora);
-    m.solta();
-    m.segura(com(&[B::LeftStick, B::RightStick]), 3); // é o do painel completo
-    m.solta();
-    // E um só botão do par também: ele abriria antes do par se completar.
-    m.e.trocar(F9, m.agora);
-    m.solta();
-    m.segura(com(&[B::LeftStick]), 3);
-    m.solta();
-    assert_eq!(m.trocas, [Troca::Conflito, Troca::Conflito]);
-    assert_eq!((m.atalhos(), m.viradas, m.e.trocando()), (antes, 0, None));
-    m.nada_vazou();
-    assert_eq!(m.e.atalhos.bind(F9, antes[1]), Err(FrukiBindError::Conflicts));
+fn troca_recusada_guarda_o_que_havia() {
+    for (qual, por, fim) in [
+        (F10, &[B::Lb, B::West][..], Troca::Demais),
+        (F10, &[B::Lb, B::Rb, B::West], Troca::Demais),
+        (F10, &[B::Touchpad, B::Lb], Troca::Demais),
+        (F9, &[B::Touchpad], Troca::Conflito),
+        (F9, &[B::South], Troca::DoMenu),
+        (F10, &[B::DpadLeft], Troca::DoMenu),
+    ] {
+        let mut m = aberta();
+        m.trocar(qual, por);
+        assert_eq!((&m.trocas[..], m.e.trocando()), (&[fim][..], None), "{por:?}");
+        assert_eq!((*m.e.perfil(), m.viradas), (Perfil::default(), 0), "{por:?}");
+        m.nada_vazou();
+        // E o de antes ainda abre e fecha.
+        m.segura(com(&[B::Touchpad]), 3);
+        assert_eq!((m.viradas, m.menu.panel()), (1, FrukiPanel::Closed), "{por:?}");
+        m.nada_vazou();
+    }
 }
 
 #[test]
 fn desistir_guarda_o_atalho_de_todo_jeito() {
-    let antes = Mesa::nova().atalhos();
-    let par = com(&[B::Lb, B::Rb]);
     // Pelo teclado, no meio do aperto; pelo tempo; sem foco; sem controle.
     for jeito in 0..4 {
         let mut m = aberta();
+        let c = com(&[B::Lb]);
         m.e.trocar(F10, m.agora);
         m.solta();
-        m.segura(par, 2);
+        m.segura(c, 2);
         match jeito {
             0 => assert!(m.e.desistir()),
             1 => m.agora += DESISTIR_MS,
-            2 => drop(m.cru(Some((X, par)), false)),
+            2 => drop(m.cru(Some((D, c)), false)),
             _ => drop(m.cru(None, true)),
         }
         // Na hora, sem esperar o controle voltar: o teclado precisa do menu.
         assert!(jeito == 1 || m.e.trocando().is_none(), "jeito {jeito}");
-        m.segura(par, 3);
+        m.segura(c, 3);
         m.solta();
-        assert_eq!((m.atalhos(), m.viradas, m.e.trocando()), (antes, 0, None), "jeito {jeito}");
+        assert_eq!((*m.e.perfil(), m.viradas, m.e.trocando()), (Perfil::default(), 0, None), "jeito {jeito}");
         assert_eq!(m.trocas.len(), usize::from(jeito != 0), "jeito {jeito}");
         m.nada_vazou();
     }
 }
 
 #[test]
-fn botoes_demais_avisa_e_continua_esperando() {
+fn um_aperto_vira_o_painel_uma_vez() {
+    let mut m = Mesa::nova();
+    for (n, painel) in [(1, FrukiPanel::Advanced), (2, FrukiPanel::Closed)] {
+        m.segura(com(&[B::Touchpad]), 200);
+        assert_eq!((m.viradas, m.menu.panel()), (n, painel));
+        // Outros botões indo e vindo não fazem dele um aperto novo.
+        m.segura(com(&[B::Touchpad, B::Lb]), 20);
+        m.segura(com(&[B::Touchpad]), 20);
+        m.solta();
+        assert_eq!(m.viradas, n);
+        m.jogo.retain(|j| *j != com(&[B::Lb]));
+    }
+    m.nada_vazou();
+}
+
+#[test]
+fn um_gatilho_de_atalho_nao_treme_nem_chega_ao_jogo() {
     let mut m = aberta();
     m.e.trocar(F9, m.agora);
     m.solta();
-    m.segura(com(&[B::Lb, B::Rb, B::West]), 3);
-    assert_eq!((&m.trocas[..], m.e.trocando()), (&[Troca::Demais][..], Some(F9)));
+    m.segura(Controle { gatilhos: [255, 0], ..Default::default() }, 2);
     m.solta();
-    m.segura(com(&[B::Touchpad]), 2);
-    m.solta();
-    assert_eq!(m.e.atalho(F9).unwrap().mask(), B::Touchpad.mask());
-    m.nada_vazou();
-}
-
-#[test]
-fn um_aperto_vira_o_painel_uma_vez() {
-    let mut m = Mesa::nova();
-    m.solta();
-    let par = com(&[B::LeftStick, B::RightStick]);
-    for (n, painel) in [(1, FrukiPanel::Advanced), (2, FrukiPanel::Closed)] {
-        m.segura(par, 200);
-        assert_eq!((m.viradas, m.menu.panel()), (n, painel));
-        m.segura(com(&[B::RightStick]), 20); // solta um e aperta de novo: ainda é o mesmo
-        m.segura(par, 20);
-        m.solta();
-        assert_eq!(m.viradas, n);
-    }
-    m.nada_vazou();
-}
-
-#[test]
-fn gatilho_no_limite_nao_treme() {
-    let mut m = Mesa::nova();
-    m.e.atalhos.bind(F9, Some(FrukiBinding::new(B::Lt.mask()).unwrap())).unwrap();
-    m.solta();
-    for g in [58, 61, 59, 61, 40, 61, 31, 61] {
+    m.tecla(F10);
+    assert_eq!(m.e.atalho(F9), Some(B::Lt));
+    // Nem o começo do curso, antes de valer como botão.
+    for g in [5, 40, 58, 61, 59, 61, 40, 61, 31, 61] {
         m.segura(Controle { gatilhos: [g, 0], ..Default::default() }, 1);
     }
     assert_eq!(m.viradas, 1);
+    m.nada_vazou();
 }
 
 #[test]
@@ -212,7 +249,7 @@ fn o_que_fechou_o_menu_nao_chega_ao_jogo() {
 fn fechar_pelo_teclado_tambem_segura() {
     let mut m = aberta();
     m.segura(com(&[B::South]), 3);
-    m.f10();
+    m.tecla(F10);
     m.segura(com(&[B::South]), 10);
     assert_eq!(m.menu.panel(), FrukiPanel::Closed);
     m.solta();
@@ -222,28 +259,26 @@ fn fechar_pelo_teclado_tambem_segura() {
 #[test]
 fn segurar_atraves_de_religar_foco_ou_troca_de_fonte_nao_vaza() {
     // Só o atalho, que sozinho abriria o painel; e ele com o resto do controle.
-    let so = com(&[B::LeftStick, B::RightStick]);
-    let tudo = Controle { gatilhos: [255, 0], eixos: [0, 32_000, 0, 0], ..so };
+    let so = com(&[B::Touchpad]);
+    let tudo = Controle { botoes: so.botoes | B::South.mask(), gatilhos: [255, 0], eixos: [0, 32_000, 0, 0] };
     for (jeito, c) in (0..3).flat_map(|j| [(j, so), (j, tudo)]) {
         let mut m = Mesa::nova();
-        m.solta();
         let fonte = match jeito {
             0 => {
                 m.cru(None, true);
-                X
+                D
             }
             1 => {
-                m.cru(Some((X, c)), false);
-                X
+                m.cru(Some((D, c)), false);
+                D
             }
-            _ => Fonte::DualSense,
+            _ => Fonte::DualSense(1),
         };
-        // Volta com tudo apertado, inclusive o atalho do painel completo.
         (0..30).for_each(|_| drop(m.cru(Some((fonte, c)), true)));
         assert_eq!((m.viradas, m.menu.panel()), (0, FrukiPanel::Closed), "jeito {jeito}");
         m.nada_vazou();
         (0..2).for_each(|_| drop(m.cru(Some((fonte, Controle::default())), true)));
-        m.cru(Some((fonte, com(&[B::LeftStick, B::RightStick]))), true);
+        m.cru(Some((fonte, so)), true);
         assert_eq!(m.viradas, 1, "depois de solto o atalho volta a valer");
         m.nada_vazou();
     }
@@ -252,8 +287,7 @@ fn segurar_atraves_de_religar_foco_ou_troca_de_fonte_nao_vaza() {
 #[test]
 fn sem_foco_o_jogo_ve_o_controle_parado_e_sem_controle_nenhum() {
     let mut m = Mesa::nova();
-    m.solta();
-    assert_eq!(m.cru(Some((X, com(&[B::South]))), false).jogo, Some(Controle::default()));
+    assert_eq!(m.cru(Some((D, com(&[B::South]))), false).jogo, Some(Controle::default()));
     assert_eq!(m.cru(None, true).jogo, None);
 }
 
@@ -270,25 +304,28 @@ fn menu_aberto_na_volta_nao_navega_com_o_que_ja_vinha() {
 
 #[test]
 fn f10_recupera_sempre() {
-    // Trocando atalho, sem controle, sem foco, com botões presos: abre e fecha.
+    // Trocando atalho, sem controle, sem foco, com botões presos, sem atalho
+    // nenhum no controle: abre e fecha.
     let mut m = aberta();
-    let antes = m.atalhos();
     m.e.trocar(F10, m.agora);
     m.solta();
     m.segura(com(&[B::Lb]), 2);
-    m.f10();
-    assert_eq!((m.menu.panel(), m.e.trocando(), m.atalhos()), (FrukiPanel::Closed, None, antes));
+    m.tecla(F10);
+    assert_eq!((m.menu.panel(), m.e.trocando(), *m.e.perfil()), (FrukiPanel::Closed, None, Perfil::default()));
     m.segura(com(&[B::Lb]), 5);
     m.nada_vazou();
+    assert!(m.e.tirar(F10) && !m.e.tirar(F10));
+    m.segura(com(&[B::Touchpad]), 5);
+    assert_eq!(m.viradas, 0, "tirado, não abre mais");
     m.cru(None, false);
-    m.f10();
+    m.tecla(F10);
     assert_eq!(m.menu.panel(), FrukiPanel::Advanced);
 }
 
 #[test]
 fn segurar_a_seta_repete_e_confirmar_nao() {
     let mut m = aberta();
-    let mut acoes = |c, n| (0..n).filter_map(|_| m.cru(Some((X, c)), true).acao).collect::<Vec<_>>();
+    let mut acoes = |c, n| (0..n).filter_map(|_| m.cru(Some((D, c)), true).acao).collect::<Vec<_>>();
     let desce = acoes(Controle { eixos: [0, -30_000, 0, 0], ..Default::default() }, 63); // um segundo
     assert_eq!(desce[0], (FrukiAction::Down, false));
     assert!((4..=7).contains(&desce.len()) && desce[1..].iter().all(|a| *a == (FrukiAction::Down, true)), "{desce:?}");
@@ -297,28 +334,84 @@ fn segurar_a_seta_repete_e_confirmar_nao() {
 }
 
 #[test]
-fn steam_input_nao_faz_valer_em_dobro() {
-    let a = com(&[B::South]);
-    let nada = Controle::default();
-    let so = |i: usize, c| std::array::from_fn(|n| (n == i).then_some(c));
-    // O mesmo aperto pelos dois caminhos: só o XInput conta, mesmo atrasado.
-    assert_eq!(escolher(None, so(0, a), Some(a)), Some((X, a)));
-    assert_eq!(escolher(Some(X), so(0, nada), Some(a)), Some((X, nada)));
-    assert_eq!(escolher(None, [None; 4], Some(a)), Some((Fonte::DualSense, a)));
-    assert_eq!(escolher(Some(Fonte::DualSense), so(2, nada), Some(a)), Some((Fonte::XInput(2), nada)));
-    // Dois XInput: fica o atual até o outro ser usado com ele parado.
-    let dois = |x, y| [Some(x), Some(y), None, None];
-    assert_eq!(escolher(Some(X), dois(nada, nada), None), Some((X, nada)));
-    assert_eq!(escolher(Some(X), dois(a, a), None), Some((X, a)));
-    assert_eq!(escolher(Some(X), dois(nada, a), None), Some((Fonte::XInput(1), a)));
-    // O emulador aparecendo no meio do aperto é como religar: nada novo.
-    let mut m = Mesa::nova();
-    m.cru(escolher(None, [None; 4], Some(nada)), true);
-    m.cru(escolher(m.e.fonte(), [None; 4], Some(nada)), true);
-    for _ in 0..5 {
-        m.cru(escolher(m.e.fonte(), so(0, a), Some(a)), true);
+fn de_fabrica_so_o_que_o_jogo_nao_ve() {
+    let p = Perfil::default();
+    for f in [Familia::Xbox, Familia::DualSense] {
+        for b in [p.atalho(f, F9), p.atalho(f, F10)].into_iter().flatten() {
+            assert!(!visivel_ao_jogo(b), "{f:?} {b:?}");
+        }
     }
-    m.nada_vazou();
+    assert!(visivel_ao_jogo(B::Lt) && visivel_ao_jogo(B::View) && !visivel_ao_jogo(B::Touchpad));
+}
+
+/// Um aparelho e a cópia dele, atrasada: cada aperto chega uma vez só ao jogo,
+/// e a vez nunca muda de lugar no meio.
+#[test]
+fn a_copia_de_um_emulador_nao_vale_em_dobro() {
+    let mut sorte = 11u64;
+    let mut sorteia = |n: u64| {
+        sorte = sorte.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (sorte >> 33) % n
+    };
+    for copia_na_frente in [false, true] {
+        for atraso in 0..5usize {
+            let (mut rota, mut m) = (Rota::default(), Mesa::nova());
+            // Até 80 ms de atraso, com apertos de 16 a 320 ms e pausas curtas e longas.
+            let mut passado = vec![Controle::default(); 5];
+            // Começa solto: o que já vem apertado não conta, de propósito.
+            let lido = rota.escolher(&[(X, Controle::default()), (D, Controle::default())], m.agora + 16);
+            m.cru(lido, true);
+            let (mut feitos, mut fontes) = (0, vec![]);
+            let mut antes = false;
+            let mut vistos = 0;
+            for aperto in 0..300 {
+                let c = Controle { eixos: [(sorteia(3) as i16) * 7000, 0, 0, 0], ..com(&[B::South]) };
+                let (aperta, solta) = (1 + sorteia(20), if aperto % 7 == 0 { 40 } else { 1 + sorteia(12) });
+                feitos += 1;
+                for i in 0..aperta + solta {
+                    passado.push(if i < aperta { c } else { Controle::default() });
+                    let (agora, velho) = (*passado.last().unwrap(), passado[passado.len() - 1 - atraso]);
+                    let (ds, xi) = if copia_na_frente { (velho, agora) } else { (agora, velho) };
+                    let lido = rota.escolher(&[(X, xi), (D, ds)], m.agora + 16);
+                    fontes.push(lido.unwrap().0);
+                    let ve = m.cru(lido, true).jogo.unwrap().botoes & B::South.mask() != 0;
+                    vistos += usize::from(ve && !antes);
+                    antes = ve;
+                }
+            }
+            fontes.dedup();
+            assert_eq!((fontes.len(), vistos), (1, feitos), "atraso {atraso}, cópia na frente {copia_na_frente}");
+        }
+    }
+}
+
+#[test]
+fn dois_controles_de_verdade_se_revezam() {
+    let (mut rota, nada, a) = (Rota::default(), Controle::default(), com(&[B::South]));
+    let mut t = 0;
+    let mut por = |xi, ds, n: u64| {
+        let mut r = None;
+        for _ in 0..n {
+            t += 16;
+            r = rota.escolher(&[(X, xi), (D, ds)], t);
+        }
+        r.unwrap().0
+    };
+    // Um Xbox ligado e parado não cala o DualSense.
+    assert_eq!(por(nada, nada, 20), X);
+    assert_eq!(por(nada, a, 2), X, "cedo demais para saber que não é cópia");
+    assert_eq!(por(nada, a, 10), D);
+    assert_eq!(por(a, a, 30), D, "com o atual em uso, ninguém entra");
+    // Um direcional gasto, ou empurrado de leve, não toma a vez.
+    let leve = |e| Controle { eixos: [e, 0, 0, 0], ..nada };
+    assert_eq!(por(leve(15_000), nada, 100), D);
+    assert_eq!(por(leve(5_000), leve(4_000), 100), D);
+    assert_eq!(por(leve(30_000), leve(4_000), 20), X);
+    // Desligado o atual, o outro assume na hora; sem nenhum, nada.
+    assert_eq!(rota.escolher(&[(D, nada)], t + 16).unwrap().0, D);
+    assert_eq!(rota.escolher(&[], t + 32), None);
+    // Entre dois ligados ao mesmo tempo, vale o que está sendo usado.
+    assert_eq!(Rota::default().escolher(&[(X, nada), (D, a)], 0), Some((D, a)));
 }
 
 #[test]

@@ -11,7 +11,7 @@ use fruki_core::fruki_menu::{FrukiAction, FrukiHotkey, FrukiMenu, FrukiMenuInten
 use fruki_core::fruki_settings::*;
 use fruki_core::fruki_telemetry::FrukiFrameWindow;
 use fruki_d3d12::Apresentador;
-use fruki_entrada::{Aparelhos, Entrada, Troca, publicar};
+use fruki_entrada::{Aparelhos, Entrada, Fonte, Perfil, Troca, publicar};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Resource};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -48,6 +48,9 @@ pub struct Tela {
     aparelhos: Option<Aparelhos>,
     /// Como acabou a última troca de atalho.
     aviso: Option<(FrukiHotkey, Troca)>,
+    /// Onde ficam os atalhos do controle; `None` se o Windows não diz.
+    perfil: Option<PathBuf>,
+    guardado: &'static str,
     comeco: Instant,
     /// Pedidos de efeito imediato ainda não vistos valendo.
     pedidos: Vec<FrukiSettingIntent>,
@@ -157,6 +160,8 @@ impl Tela {
                 }
                 return self.menu.key_down(if tecla == VK_F9 { FrukiHotkey::F9 } else { FrukiHotkey::F10 }, repete);
             }
+            // O painel rápido só mostra: o resto do teclado não é dele.
+            _ if !self.usa_o_controle() => return,
             VK_ESCAPE if !repete && self.entrada.desistir() => return,
             VK_UP => FrukiAction::Up,
             VK_DOWN => FrukiAction::Down,
@@ -170,12 +175,22 @@ impl Tela {
         self.agir(acao, repete);
     }
 
+    /// Só o painel completo é para mexer; o rápido fica por cima do jogo.
+    fn usa_o_controle(&self) -> bool {
+        self.menu.panel() == FrukiPanel::Advanced
+    }
+
+    fn guardar(&mut self) {
+        let certo = self.perfil.as_ref().is_some_and(|p| self.entrada.perfil().guardar(p).is_ok());
+        self.guardado = if certo { "neste PC" } else { "não deu: só até fechar" };
+    }
+
     fn agir(&mut self, acao: FrukiAction, repete: bool) {
         if self.entrada.trocando().is_some() {
             return;
         }
         let ajustes = self.ajustes.entries().count();
-        let linhas = if self.menu.panel() == FrukiPanel::Advanced { ajustes + ATALHOS.len() } else { 0 };
+        let linhas = if self.usa_o_controle() { ajustes + ATALHOS.len() } else { 0 };
         let (linha, sobe) = match self.menu.navigate(acao, repete, &[linhas]).intent {
             Some(FrukiMenuIntent::Activate { row, .. }) => (row, None),
             Some(FrukiMenuIntent::Adjust { row, increase, .. }) => (row, Some(increase)),
@@ -185,6 +200,9 @@ impl Tela {
             if sobe.is_none() && self.entrada.fonte().is_some() {
                 self.aviso = None;
                 self.entrada.trocar(qual, self.agora());
+            } else if sobe == Some(false) && self.entrada.tirar(qual) {
+                self.aviso = None;
+                self.guardar();
             }
             return;
         }
@@ -210,15 +228,18 @@ impl Tela {
         // SAFETY: consulta.
         let frente = unsafe { GetForegroundWindow() } == self.janela;
         let (lido, foco) = match (&self.ensaio, &mut self.aparelhos) {
-            (Some(e), _) => (Some((fruki_entrada::Fonte::XInput(0), e.controle())), true),
+            (Some(e), _) => (Some((Fonte::DualSense(0), e.controle())), true),
             (None, Some(a)) => (a.ler(), frente),
             (None, None) => (None, frente),
         };
         let (trocava, tinha) = (self.entrada.trocando(), self.entrada.fonte());
-        let q = self.entrada.quadro(lido, foco, self.menu.panel() != FrukiPanel::Closed, self.agora());
+        let q = self.entrada.quadro(lido, foco, self.usa_o_controle(), self.agora());
         publicar(q.jogo);
         if let Some((qual, t)) = trocava.zip(q.troca) {
             self.aviso = Some((qual, t));
+            if matches!(t, Troca::Feita(..)) {
+                self.guardar();
+            }
         }
         if let Some(a) = q.atalho {
             self.menu.key_down(a, false);
@@ -280,7 +301,15 @@ impl Tela {
         };
         let velho = self.pintado.is_none_or(|p| p.elapsed() >= REFAZER);
         if mudou || self.menu.panel() != FrukiPanel::Closed && velho {
-            let dados = Dados { menu: &self.menu, ajustes: &self.ajustes, quadros: &self.quadros, conta: ap.conta(), entrada: &self.entrada, aviso: self.aviso };
+            let dados = Dados {
+                menu: &self.menu,
+                ajustes: &self.ajustes,
+                quadros: &self.quadros,
+                conta: ap.conta(),
+                entrada: &self.entrada,
+                aviso: self.aviso,
+                guardado: self.guardado,
+            };
             self.pintor.pintar(&dados);
             self.pintado = Some(Instant::now());
         }
@@ -348,9 +377,21 @@ pub fn rodar(ensaio: Option<PathBuf>) -> std::result::Result<(), String> {
         Some(_) => None,
         None => Some(Aparelhos::novo(janela).map_err(sistema)?),
     };
+    // O ensaio tem o perfil dele: não lê nem muda o de quem joga.
+    let perfil = match &ensaio {
+        Some(pasta) => Some(crate::ensaio::perfil(pasta)?),
+        None => std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Fruki").join("controle.txt")),
+    };
+    let (atalhos, guardado) = match perfil.as_deref().map(Perfil::ler) {
+        Some(Ok(Some(p))) => (p, "neste PC"),
+        Some(Err(_)) => (Perfil::default(), "arquivo ruim: padrão"),
+        _ => (Perfil::default(), "ainda não mudou"),
+    };
     let tela = Tela {
         janela,
-        entrada: Entrada::default(),
+        entrada: Entrada::com(atalhos),
+        perfil,
+        guardado,
         aparelhos,
         aviso: None,
         comeco: Instant::now(),

@@ -6,10 +6,14 @@
 #[cfg(windows)]
 mod aparelhos;
 mod jogo;
+mod perfil;
+mod rota;
 
 #[cfg(windows)]
 pub use aparelhos::{Aparelhos, xinput_get_state};
-pub use jogo::{Pacote, publicar, xinput};
+pub use jogo::{Pacote, publicar, visivel_ao_jogo, xinput};
+pub use perfil::{Familia, Perfil};
+pub use rota::Rota;
 
 use fruki_core::fruki_menu::{FrukiAction, FrukiBindError, FrukiBinding, FrukiButton, FrukiControllerBindings, FrukiHotkey};
 
@@ -35,11 +39,21 @@ pub struct Controle {
     pub eixos: [i16; 4],
 }
 
-/// Por onde o controle foi lido. Mudar de fonte vale como desligar e ligar.
+/// Por onde o controle foi lido. O número separa dois do mesmo tipo. Mudar de
+/// fonte vale como desligar e ligar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fonte {
-    XInput(u8),
-    DualSense,
+    XInput(u32),
+    DualSense(u32),
+}
+
+impl Fonte {
+    pub fn familia(self) -> Familia {
+        match self {
+            Fonte::XInput(_) => Familia::Xbox,
+            Fonte::DualSense(_) => Familia::DualSense,
+        }
+    }
 }
 
 /// O que esperar soltar antes de deixar passar ao jogo, parte por parte: quem
@@ -82,9 +96,12 @@ impl Presos {
 /// O fim ou o tropeço de uma troca de atalho.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Troca {
-    Feita(FrukiHotkey, FrukiBinding),
-    /// Botões demais: continua esperando.
+    Feita(FrukiHotkey, FrukiButton),
+    /// Mais de um botão. Num par o jogo veria o primeiro antes de o segundo
+    /// chegar, e segurar o primeiro para ver seria atraso em todo aperto dele.
     Demais,
+    /// O menu precisa deste botão: como atalho, o controle não o usaria mais.
+    DoMenu,
     /// O outro painel já usa: o atalho antigo continua valendo.
     Conflito,
     /// Tempo esgotado, foco ou controle perdido: o antigo continua valendo.
@@ -103,6 +120,9 @@ pub struct Quadro {
 
 pub struct Entrada {
     atalhos: FrukiControllerBindings,
+    /// Um atalho por botão, para cada família: o que sobra num controle não
+    /// existe no outro.
+    perfil: Perfil,
     trocando: Option<(FrukiHotkey, u64)>,
     fonte: Option<Fonte>,
     presos: Presos,
@@ -115,27 +135,8 @@ pub struct Entrada {
 }
 
 impl Default for Entrada {
-    /// Os dois direcionais apertados abrem o painel completo; os dois botões do
-    /// meio, o rápido.
     fn default() -> Self {
-        let mut atalhos = FrukiControllerBindings::default();
-        for (qual, a, b) in [
-            (FrukiHotkey::F9, FrukiButton::View, FrukiButton::Menu),
-            (FrukiHotkey::F10, FrukiButton::LeftStick, FrukiButton::RightStick),
-        ] {
-            let par = FrukiBinding::new(a.mask() | b.mask()).expect("dois botões");
-            atalhos.bind(qual, Some(par)).expect("os padrões não se cruzam");
-        }
-        Self {
-            atalhos,
-            trocando: None,
-            fonte: None,
-            presos: Presos::default(),
-            esperar_soltar: false,
-            gatilhos: 0,
-            setas: 0,
-            repetir: None,
-        }
+        Self::com(Perfil::default())
     }
 }
 
@@ -152,10 +153,60 @@ const ACOES: [(FrukiButton, FrukiAction); 9] = [
 ];
 /// Só as setas repetem quando seguradas.
 const REPETEM: usize = 4;
+/// Estes o menu não pode perder; os das abas, sim.
+const DO_MENU: usize = 7;
+
+fn do_menu(b: FrukiButton) -> bool {
+    ACOES[..DO_MENU].iter().any(|(x, _)| *x == b)
+}
 
 impl Entrada {
-    pub fn atalho(&self, qual: FrukiHotkey) -> Option<FrukiBinding> {
-        self.atalhos.get(qual)
+    pub fn com(perfil: Perfil) -> Self {
+        Self {
+            atalhos: FrukiControllerBindings::default(),
+            perfil,
+            trocando: None,
+            fonte: None,
+            presos: Presos::default(),
+            esperar_soltar: false,
+            gatilhos: 0,
+            setas: 0,
+            repetir: None,
+        }
+    }
+
+    pub fn perfil(&self) -> &Perfil {
+        &self.perfil
+    }
+
+    /// O atalho no controle que está na mão.
+    pub fn atalho(&self, qual: FrukiHotkey) -> Option<FrukiButton> {
+        self.perfil.atalho(self.fonte?.familia(), qual)
+    }
+
+    /// Tira o atalho do controle que está na mão. `false` se não havia.
+    pub fn tirar(&mut self, qual: FrukiHotkey) -> bool {
+        let Some(f) = self.fonte else { return false };
+        let havia = self.perfil.atalho(f.familia(), qual).is_some();
+        self.perfil.por(f.familia(), qual, None);
+        self.aplicar(f.familia());
+        havia
+    }
+
+    /// Passa os atalhos da família ao modelo do núcleo.
+    fn aplicar(&mut self, f: Familia) {
+        for limpar in [true, false] {
+            for qual in [FrukiHotkey::F9, FrukiHotkey::F10] {
+                let b = self.perfil.atalho(f, qual).filter(|_| !limpar);
+                let b = b.map(|b| FrukiBinding::new(b.mask()).expect("um botão"));
+                self.atalhos.bind(qual, b).expect("o perfil não repete botão");
+            }
+        }
+    }
+
+    /// Os botões que são atalho: o jogo nunca os vê, nem um pouco.
+    fn reservados(&self) -> u32 {
+        [FrukiHotkey::F9, FrukiHotkey::F10].iter().filter_map(|&q| self.atalhos.get(q)).fold(0, |m, b| m | b.mask())
     }
 
     pub fn trocando(&self) -> Option<FrukiHotkey> {
@@ -166,7 +217,7 @@ impl Entrada {
         self.fonte
     }
 
-    /// O próximo botão, ou par, passa a ser o atalho `qual`.
+    /// O próximo botão passa a ser o atalho `qual`.
     pub fn trocar(&mut self, qual: FrukiHotkey, agora_ms: u64) {
         self.atalhos.begin_capture(qual);
         self.trocando = Some((qual, agora_ms));
@@ -181,8 +232,9 @@ impl Entrada {
         havia
     }
 
-    /// Uma leitura. `lido` é `None` sem controle; `menu` diz se há painel
-    /// aberto, já contando o teclado deste quadro.
+    /// Uma leitura. `lido` é `None` sem controle; `menu` diz se há um painel que
+    /// usa o controle, já contando o teclado deste quadro. O rápido só mostra,
+    /// e não conta.
     pub fn quadro(&mut self, lido: Option<(Fonte, Controle)>, foco: bool, menu: bool, agora_ms: u64) -> Quadro {
         let mut q = Quadro::default();
         let Some((fonte, c)) = lido.filter(|_| foco) else {
@@ -201,6 +253,7 @@ impl Entrada {
             self.fonte = Some(fonte);
             self.presos = agem;
             self.esperar_soltar = true;
+            self.aplicar(fonte.familia());
         }
 
         // Um gatilho é botão com folga entre apertar e soltar, para não tremer.
@@ -209,30 +262,24 @@ impl Entrada {
             self.gatilhos = self.gatilhos & !b.mask() | if c.gatilhos[i] > limite { b.mask() } else { 0 };
         }
         let botoes = c.botoes | self.gatilhos;
-        self.esperar_soltar &= botoes != 0;
+        // Só os atalhos interessam fora de uma troca: o resto pode estar
+        // apertado, que jogar é isso.
+        let atalho = botoes & self.reservados();
+        self.esperar_soltar &= atalho != 0;
 
         let mut nosso = menu || self.trocando.is_some();
-        if !self.esperar_soltar {
-            let e = self.atalhos.observe(botoes);
-            nosso |= e.consumed;
-            q.atalho = e.hotkey;
-            if let Some((qual, par)) = e.captured {
-                q.troca = Some(Troca::Feita(qual, par));
-                self.trocando = None;
-            } else if let Some(erro) = e.error {
-                q.troca = Some(if erro == FrukiBindError::Conflicts { Troca::Conflito } else { Troca::Demais });
-                if erro == FrukiBindError::Conflicts {
-                    self.trocando = None;
-                }
-            } else if self.trocando.is_some_and(|(_, desde)| agora_ms.saturating_sub(desde) >= DESISTIR_MS) {
-                self.desistir();
-                q.troca = Some(Troca::Desistiu);
-            }
-            // Com um atalho ou uma troca no meio, nada disto é navegação.
-            q.acao = self.navegar(&c, menu && !e.consumed, voltou, agora_ms);
-        } else {
-            q.acao = self.navegar(&c, menu, voltou, agora_ms);
+        let mut navega = menu && self.trocando.is_none();
+        if self.trocando.is_some() {
+            self.trocar_agora(botoes, fonte.familia(), agora_ms, &mut q);
+        } else if !self.esperar_soltar {
+            q.atalho = self.atalhos.observe(atalho).hotkey;
+            // O painel completo toma o controle já neste quadro.
+            nosso |= q.atalho == Some(FrukiHotkey::F10);
+            navega &= q.atalho.is_none();
         }
+        // Um botão de atalho não navega.
+        let sem_atalho = Controle { botoes: c.botoes & !self.reservados(), ..c };
+        q.acao = self.navegar(&sem_atalho, navega, voltou, agora_ms);
 
         if nosso {
             self.presos = agem;
@@ -241,7 +288,44 @@ impl Entrada {
             self.presos = self.presos.e(agem);
             q.jogo = Some(self.presos.tirar(c));
         }
+        if let Some(j) = &mut q.jogo {
+            let fora = self.reservados();
+            j.botoes &= !fora;
+            for (i, b) in [FrukiButton::Lt, FrukiButton::Rt].into_iter().enumerate() {
+                if fora & b.mask() != 0 {
+                    j.gatilhos[i] = 0;
+                }
+            }
+        }
         q
+    }
+
+    /// Um passo da troca de atalho.
+    fn trocar_agora(&mut self, botoes: u32, familia: Familia, agora_ms: u64, q: &mut Quadro) {
+        let Some((qual, desde)) = self.trocando else { return };
+        let e = self.atalhos.observe(botoes);
+        if let Some((_, b)) = e.captured {
+            // O núcleo aceita mais do que aqui se aceita; o de antes volta.
+            q.troca = Some(match perfil::um_so(b.mask()) {
+                Some(b) if do_menu(b) => Troca::DoMenu,
+                Some(b) => {
+                    self.perfil.por(familia, qual, Some(b));
+                    Troca::Feita(qual, b)
+                }
+                None => Troca::Demais,
+            });
+            self.trocando = None;
+            self.aplicar(familia);
+        } else if e.error == Some(FrukiBindError::Conflicts) {
+            q.troca = Some(Troca::Conflito);
+            self.trocando = None;
+        } else if e.error.is_some() {
+            q.troca = Some(Troca::Demais);
+            self.desistir();
+        } else if agora_ms.saturating_sub(desde) >= DESISTIR_MS {
+            self.desistir();
+            q.troca = Some(Troca::Desistiu);
+        }
     }
 
     fn navegar(&mut self, c: &Controle, vale: bool, voltou: bool, agora: u64) -> Option<(FrukiAction, bool)> {
@@ -278,18 +362,16 @@ impl Entrada {
     }
 }
 
-/// O nome de um atalho, com os nomes do controle que está na mão.
-pub fn por_extenso(par: Option<FrukiBinding>, fonte: Option<Fonte>) -> String {
+/// O nome de um botão, como está escrito no controle.
+pub fn por_extenso(b: Option<FrukiButton>, familia: Familia) -> &'static str {
     const XBOX: [&str; 17] =
         ["A", "B", "X", "Y", "cima", "baixo", "esquerda", "direita", "LB", "RB", "LT", "RT", "LS", "RS", "Menu", "View", "-"];
     const SONY: [&str; 17] = [
         "xis", "círculo", "quadrado", "triângulo", "cima", "baixo", "esquerda", "direita", "L1", "R1", "L2", "R2", "L3", "R3", "Options",
         "Create", "touchpad",
     ];
-    let nomes = if fonte == Some(Fonte::DualSense) { SONY } else { XBOX };
-    let Some(par) = par else { return "nenhum".to_owned() };
-    let usados: Vec<_> = (0..17).filter(|i| par.mask() & 1 << i != 0).map(|i| nomes[i]).collect();
-    usados.join(" + ")
+    let nomes = if familia == Familia::DualSense { SONY } else { XBOX };
+    b.map_or("nenhum", |b| nomes[b as usize])
 }
 
 #[cfg(any(windows, test))]
@@ -318,22 +400,6 @@ fn dualsense(apertados: &[u16], cruz: u32, eixos: [u8; 4], gatilhos: [u8; 2]) ->
     let largo = |v: u8| (i32::from(v) * 257 - 32768) as i16;
     let [x, y, z, rz] = eixos;
     Controle { botoes, gatilhos, eixos: [largo(x), largo(255 - y), largo(z), largo(255 - rz)] }
-}
-
-/// Qual controle usar. Um só, sempre: com o Steam Input (ou outro emulador) o
-/// mesmo DualSense aparece também como um controle XInput, e ler os dois faria
-/// cada aperto valer duas vezes. Se existe XInput, o DualSense direto não conta.
-///
-/// Entre vários XInput fica o que já estava, até outro ser usado com ele parado.
-#[cfg(any(windows, test))]
-fn escolher(atual: Option<Fonte>, xinput: [Option<Controle>; 4], ds: Option<Controle>) -> Option<(Fonte, Controle)> {
-    let age = |c: &Controle| Presos::tudo_que_age(c) != Presos::default();
-    let ligados = || (0u8..4).filter_map(|i| Some((Fonte::XInput(i), xinput[usize::from(i)]?)));
-    let mesmo = ligados().find(|(f, _)| Some(*f) == atual);
-    if let Some(m) = mesmo.filter(|(_, c)| age(c)) {
-        return Some(m);
-    }
-    ligados().find(|(_, c)| age(c)).or(mesmo).or_else(|| ligados().next()).or(ds.map(|c| (Fonte::DualSense, c)))
 }
 
 #[cfg(test)]

@@ -40,7 +40,8 @@ impl Nucleo {
             commit_limit: m.ullTotalPageFile,
             commit_free: m.ullAvailPageFile,
         });
-        Conta { orcamento, usado, usado_pc: ler(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL).1, unificada: self.unificada, pc }
+        let (orcamento_pc, usado_pc) = ler(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+        Conta { orcamento, usado, orcamento_pc, usado_pc, unificada: self.unificada, pc }
     }
 }
 

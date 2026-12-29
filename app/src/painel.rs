@@ -6,7 +6,7 @@ use fruki_core::fruki_menu::{FrukiHotkey, FrukiMenu, FrukiPanel};
 use fruki_core::fruki_settings::{FrukiApply, FrukiSettingId, FrukiSettingState, FrukiSettingStatus, FrukiSettings, FrukiValue};
 use fruki_core::fruki_telemetry::FrukiFrameWindow;
 use fruki_d3d12::Painel;
-use fruki_entrada::{Entrada, Troca, por_extenso};
+use fruki_entrada::{Entrada, Familia, Perfil, Troca, por_extenso, visivel_ao_jogo};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::core::w;
@@ -36,23 +36,29 @@ pub struct Dados<'a> {
     pub conta: Conta,
     pub entrada: &'a Entrada,
     pub aviso: Option<(FrukiHotkey, Troca)>,
+    pub guardado: &'static str,
 }
 
 impl Dados<'_> {
     fn do_atalho(&self, qual: FrukiHotkey) -> (&'static str, u32) {
         if self.entrada.trocando() == Some(qual) {
-            return match self.aviso {
-                Some((q, Troca::Demais)) if q == qual => ("no máximo dois botões", AMBAR),
-                _ => ("aperte um ou dois botões", AMBAR),
-            };
+            return ("aperte um botão", AMBAR);
         }
+        let b = self.entrada.atalho(qual);
         match self.aviso {
             _ if self.entrada.fonte().is_none() => ("sem controle", CINZA),
-            Some((q, Troca::Feita(..))) if q == qual => ("trocado", TURQUESA),
+            Some((q, Troca::Demais)) if q == qual => ("só um botão por vez", AMBAR),
+            Some((q, Troca::DoMenu)) if q == qual => ("o menu usa esse botão", AMBAR),
             Some((q, Troca::Conflito)) if q == qual => ("já é do outro painel", AMBAR),
             Some((q, Troca::Desistiu)) if q == qual => ("não mudou", CINZA),
+            _ if b.is_none() => ("sem atalho", CINZA),
+            _ if b.is_some_and(visivel_ao_jogo) => ("o jogo fica sem ele", AMBAR),
             _ => ("aplicado", TURQUESA),
         }
+    }
+
+    fn familia(&self) -> Familia {
+        self.entrada.fonte().map_or(Familia::Xbox, |f| f.familia())
     }
 }
 
@@ -267,7 +273,7 @@ impl Pintor {
         self.memoria(y, l, &d.conta);
         let mut y = y + 30;
         let ajustes = d.ajustes.entries().map(|s| (nome(s.spec.id), valor(s.spec.id, s.requested), estado(s)));
-        let atalhos = ATALHOS.map(|q| (nome_atalho(q), por_extenso(d.entrada.atalho(q), d.entrada.fonte()), d.do_atalho(q)));
+        let atalhos = ATALHOS.map(|q| (nome_atalho(q), por_extenso(d.entrada.atalho(q), d.familia()).to_owned(), d.do_atalho(q)));
         for (i, (nome, valor, (est, cor))) in ajustes.chain(atalhos).enumerate() {
             if i == d.menu.focus().1 {
                 self.cheio(10, y, l - 20, 32, GRAFITE_CLARO);
@@ -317,16 +323,21 @@ impl Pintor {
             });
         }
         let qual = *ATALHOS.get(linha - d.ajustes.entries().count())?;
-        let fonte = d.entrada.fonte();
+        let b = d.entrada.atalho(qual);
+        let no_jogo = match b {
+            None => "-",
+            Some(b) if visivel_ao_jogo(b) => "deixa de funcionar",
+            Some(_) => "não faz falta",
+        };
         Some(Ficha {
             titulo: if qual == FrukiHotkey::F9 { "Painel rápido" } else { "Este painel" },
-            texto: "O botão, ou par de botões, que abre e fecha no controle. Num par, o jogo ainda vê o primeiro botão até o segundo chegar; \
-                    um botão só não tem isso. F9 e F10 no teclado valem sempre.",
+            texto: "O botão do controle que abre e fecha. Só um: num par, o jogo veria o primeiro antes do segundo. O jogo não recebe o botão \
+                    escolhido. Esquerda tira o atalho. F9 e F10 no teclado valem sempre.",
             linhas: [
-                ("Valendo", por_extenso(d.entrada.atalho(qual), fonte)),
-                ("Padrão", por_extenso(Entrada::default().atalho(qual), fonte)),
-                ("Teclado", format!("{qual:?}")),
-                ("Guardado", "até fechar o programa".to_owned()),
+                ("Valendo", por_extenso(b, d.familia()).to_owned()),
+                ("Padrão", por_extenso(Perfil::default().atalho(d.familia(), qual), d.familia()).to_owned()),
+                ("No jogo", no_jogo.to_owned()),
+                ("Guardado", d.guardado.to_owned()),
             ],
             estado: d.do_atalho(qual),
             quando: "Muda na hora",

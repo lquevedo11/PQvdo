@@ -17,14 +17,27 @@ Runtime próprio para programas Direct3D 12. **Protótipo: não roda jogo nenhum
 `fruki_contrato::Politica`, uma por dispositivo, dada em `fruki_d3d12::usar_politica`:
 
 - `colocar(&Pedido, medir) -> Option<Onde>`: só para buffer ou textura que a placa apenas lê. `medir()` pergunta ao sistema na hora e deve ser chamada com a trava de quem decide na mão, depois de ler o `committed_sequence`.
-- `None` em `colocar` é "agora não", e só vale para `Prefetch`. O que o programa cria é sempre `Visible`.
+- `None` em `colocar` é "agora não", e só vale para um pedido `adiavel`, que só a própria Fruki faz. O que o programa cria nunca é adiado, recusado nem diminuído.
+- `Some(Onde::Pc)` já é uma reserva de memória do PC.
 - `pc(medir)`: como está a memória do PC. Sem resposta, `Prefetch` não anda.
 - depois vem sempre `criado(&Pedido, Onde)` ou `desfeito(id)`. Alvos, escrita e blocos vão direto ao `criado`.
 - `liberado(id)`: depois que a memória voltou ao sistema.
 - `enviado(&Epocas, &Epocas)`: até onde foi enviado e concluído, por tipo de fila. Várias filas do mesmo tipo dividem um relógio que nunca adianta.
 - Um pânico tira a política de cena, e tudo volta a nascer na placa.
 
-`Admissao` liga isto ao `FrukiMemory`: o que não cabe no orçamento nasce na memória do PC, com a mesma imagem. O runtime **não** sabe que recurso cada lista usa (tabelas de descritores não dizem), então `note_use` só serve a recursos da própria Fruki; nos do programa vale a regra do D3D12, de soltar só o que a placa já largou.
+`Admissao` liga isto ao `FrukiMemory` e ao `FrukiSpill`, com uma trava só, e lê a hora já com ela na mão. O que não cabe no orçamento nasce na memória do PC, com a mesma imagem, se o `FrukiSpill` reservar:
+
+| Situação | Recurso do programa | Envio da Fruki |
+|---|---|---|
+| cabe na placa | placa | placa |
+| placa cheia, PC medido, saudável e com folga | PC, reservado | PC, reservado (adiantado: espera) |
+| placa cheia, PC sem medida, sob pressão ou sem folga | placa, e o Windows se vira como sem a Fruki | espera |
+
+- A folga é a menor entre RAM livre, commit livre e orçamento não local do DXGI. Falha em qualquer consulta invalida as três.
+- O watermark só anda quando os três contadores mudaram, desde a última medida sem pendência, pelo menos tanto quanto falta aparecer, somado ao que nasceu no PC sem reserva. Na dúvida continua contando em dobro: pode recusar a mais, por exemplo se outro programa soltar memória.
+- Buffers de envio e leitura do programa vão para o PC porque ele pede; não são transbordo e não passam por reserva.
+
+O runtime **não** sabe que recurso cada lista usa (tabelas de descritores não dizem), então `note_use` só serve a recursos da própria Fruki; nos do programa vale a regra do D3D12, de soltar só o que a placa já largou.
 
 ### Envios
 
@@ -43,12 +56,15 @@ Quem chama hoje é só o `conferir`. Um programa carregado faz as próprias cóp
 
 `fruki_entrada::Entrada` recebe a leitura crua e devolve o que é do menu e o que é do jogo. O programa carregado só tem o `XInputGetState` da Fruki, que mostra o segundo.
 
-- Com painel aberto, trocando atalho, sem foco ou com um atalho apertado, o jogo vê o controle parado.
+- O painel rápido (F9) só mostra: o jogo continua recebendo tudo. O completo (F10) e a troca de atalho tomam o controle, e o jogo o vê parado, como sem foco.
 - O que estava apertado nesse momento só volta a valer depois de solto, botão por botão, inclusive ao religar o controle, voltar o foco ou mudar de fonte.
-- Trocar atalho: conflito, desistência, 10 s sem apertar, ou perder foco ou controle guardam o antigo. F10 no teclado abre e fecha sempre.
-- Uma fonte só. Se há algum controle XInput, o DualSense direto não conta: com o Steam Input o mesmo aparelho aparece nos dois.
+- Atalho é **um botão**. Pares são recusados: o jogo veria o primeiro antes do segundo, ou todo aperto do primeiro teria atraso. O botão escolhido some para o jogo, e o painel avisa. Os que o menu usa também são recusados.
+- De fábrica: no DualSense o touchpad abre o painel completo, porque nenhum jogo o vê pelo XInput. **Num controle de Xbox não há atalho de fábrica**: todo botão que o XInput mostra é do jogo. F10 no teclado, e lá se escolhe um.
+- Trocar: conflito, par, desistência, 10 s sem apertar, ou perder foco ou controle guardam o antigo. F10 no teclado abre e fecha sempre.
+- Os atalhos ficam em `%LOCALAPPDATA%\Fruki\controle.txt`, um por família de controle, só com nomes de botão. O arquivo é trocado de uma vez; estragado, vale o de fábrica e ele só é substituído na próxima troca.
+- Um aparelho de cada vez, o que está em uso. Outro só toma a vez depois de 100 ms usado com o atual parado, o que a cópia de um emulador (Steam Input) não faz. Assim um aperto nunca chega em dobro, e um Xbox parado não cala o DualSense.
 
-Limites: num par, o jogo vê o primeiro botão até o segundo chegar (um botão só não tem isso); com um Xbox e um DualSense ligados sem Steam, só o Xbox vale; um programa que carregue o XInput por conta própria escapa do filtro; sem vibração; atalhos não são guardados entre execuções; o DualSense por Bluetooth só funciona no modo simples, em que ele começa.
+Limites: não há como saber pelo Windows que dois aparelhos são o mesmo, só que se mexem juntos; uma cópia com mais de 100 ms de atraso passaria por outro aparelho; com a cópia XInput valendo, o touchpad não aparece e F10 é o caminho; um programa que carregue o XInput por conta própria escapa do filtro; sem vibração; o DualSense por Bluetooth só funciona no modo simples, em que ele começa.
 
 ## O que o runtime recusa
 
@@ -62,7 +78,8 @@ Por software quer dizer: provado no D3D12 emulado, sem placa física.
 |---|---|---|
 | VSync | **operacional**, por software: vale o intervalo que o `Present` recebeu | menu |
 | API gráfica | **operacional**, só DirectX 12. Vulkan não existe | menu |
-| Atalhos do controle | **operacional** com controle simulado; nenhum físico testado | menu |
+| Atalhos do controle, guardados no PC | **operacional** com controle simulado; nenhum físico testado | menu |
+| Transbordo para a memória do PC com reserva | regras provadas em teste; **nunca aconteceu numa placa com memória própria** | - |
 | FPS nativo e exibido, tempos, memória | **operacional**, por software | painéis |
 | Painel rápido, painel completo e gaveta | **operacional**, por software | F9, F10, Espaço |
 | Leitura de Xbox (XInput) e DualSense (Raw Input) | escrita, **nunca ligada a um aparelho** | - |
