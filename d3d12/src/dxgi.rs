@@ -3,13 +3,15 @@
 //! No Direct3D 12 a cadeia nasce de uma fila, e a do programa é nossa: o DXGI do
 //! sistema não a conhece. Aqui a fila vai trocada pela do sistema, e as imagens
 //! voltam com a nossa casca. O resto é repassado.
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::Mutex;
 
 use windows::Win32::Foundation::{E_INVALIDARG, HANDLE, HMODULE, HWND, LUID};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::core::{AsImpl, BOOL, ComObjectInterface, GUID, HRESULT, IUnknown, Interface, OutRef, Ref, Result, implement};
+use windows::core::{AsImpl, BOOL, ComObjectInterface, GUID, HRESULT, IUnknown, Interface, OutRef, Ref, Result, Weak, implement};
 
 use crate::comum::{Vivo, criar, entregar, hospedeiro_de};
 use crate::fila::Fila;
@@ -26,6 +28,7 @@ struct Cadeia {
     hosp: IDXGISwapChain3,
     disp: ID3D12Device,
     fabrica: IDXGIFactory6,
+    buffers: Mutex<HashMap<usize, Weak<ID3D12Resource>>>,
     _vivo: Vivo,
 }
 
@@ -85,7 +88,7 @@ impl Fabrica_Impl {
             None => hosp.cast(),
             Some(f) => hosp.cast().map(|hosp| {
                 let fabrica = IDXGIFactory6::clone(&ComObjectInterface::<IDXGIFactory6>::as_interface_ref(self));
-                let nossa: IDXGISwapChain3 = Cadeia { hosp, disp: f.disp.clone(), fabrica, _vivo: Vivo::novo() }.into();
+                let nossa: IDXGISwapChain3 = Cadeia { hosp, disp: f.disp.clone(), fabrica, buffers: Mutex::new(HashMap::new()), _vivo: Vivo::novo() }.into();
                 IDXGISwapChain1::clone(&nossa)
             }),
         };
@@ -235,8 +238,25 @@ impl IDXGISwapChain_Impl for Cadeia_Impl {
     fn GetBuffer(&self, i: u32, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
         let base: &IDXGISwapChain = &self.hosp;
         let h = criar::<ID3D12Resource>(|g, s| no_hosp!(*base, GetBuffer, i, g, s))?;
-        // A memória é do sistema: a política não a decide nem a conta.
-        entregar(embrulhar(self.disp.clone(), h, None, false), riid, s)
+        // A chave é a identidade COM da imagem do sistema, não o endereço de uma
+        // interface que poderia variar. Enquanto há uma referência do programa,
+        // outra consulta à mesma imagem precisa devolver a mesma identidade.
+        let chave = h.cast::<IUnknown>()?.as_raw() as usize;
+        let r = {
+            let mut vivas = self.buffers.lock().map_err(|_| windows::Win32::Foundation::E_UNEXPECTED)?;
+            if let Some(r) = vivas.get(&chave).and_then(Weak::upgrade) {
+                r
+            } else {
+                vivas.retain(|_, v| v.upgrade().is_some());
+                // A memória é do sistema: a política não a decide nem a conta.
+                let r = embrulhar(self.disp.clone(), h, None, false);
+                vivas.insert(chave, r.downgrade()?);
+                r
+            }
+        };
+        // Só há referência fraca no cache: ResizeBuffers continua dependendo
+        // exclusivamente das referências vivas do programa.
+        entregar(r, riid, s)
     }
     fn SetFullscreenState(&self, t: BOOL, o: Ref<IDXGIOutput>) -> Result<()> {
         unsafe { self.hosp.SetFullscreenState(t.as_bool(), o.as_ref()) }

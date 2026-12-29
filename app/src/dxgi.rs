@@ -159,7 +159,22 @@ fn percorrer(nome: &'static str, funcao: &dyn Fn(&str) -> R<*const c_void>) -> R
         let mut da_tela: Option<ID3D12Device> = None;
         tela.GetDevice(&mut da_tela).map_err(no("GetDevice da tela"))?;
         certo(da_tela.is_some_and(|x| igual(&x, &cena.d)), "a tela é de outro dispositivo")?;
-        drop(tela);
+        let mesma: ID3D12Resource = c.GetBuffer(0).map_err(no("GetBuffer repetido"))?;
+        certo(igual(&tela, &mesma), "GetBuffer repetido mudou a identidade COM da mesma imagem")?;
+        let outra: ID3D12Resource = c.GetBuffer(1).map_err(no("GetBuffer distinto"))?;
+        certo(!igual(&tela, &outra), "GetBuffer de índices distintos deu a mesma identidade")?;
+        // Com uma referência viva, consultas simultâneas à mesma imagem têm de
+        // partilhar a identidade. Não há ResizeBuffers durante esta prova.
+        let iguais = std::thread::scope(|s| {
+            let consultas: Vec<_> = (0..4).map(|_| {
+                let c = c.clone();
+                let tela = tela.clone();
+                s.spawn(move || c.GetBuffer::<ID3D12Resource>(0).is_ok_and(|r| igual(&r, &tela)))
+            }).collect();
+            consultas.into_iter().all(|t| t.join().unwrap_or(false))
+        });
+        certo(iguais, "GetBuffer concorrente mudou a identidade COM")?;
+        drop((tela, mesma, outra));
         p.nega("tela que não existe", codigo(&c.GetBuffer::<ID3D12Resource>(TELAS)))?;
         p.quer("SetMaximumFrameLatency", codigo(&c.SetMaximumFrameLatency(2)), OK)?;
         let vez = c.GetFrameLatencyWaitableObject();
