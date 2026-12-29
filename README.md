@@ -47,7 +47,7 @@ O runtime **não** sabe que recurso cada lista usa (tabelas de descritores não 
 `fruki_d3d12::Envios` executa o `FrukiStreamScheduler`: `pedir(chave, classe, descrição, dados)` e, a cada quadro, `quadro()`.
 
 - Cria o recurso, passando pela `Politica` com a classe do pedido, e enche-o pela fila de cópia. No máximo `por_vez` bytes por chamada.
-- `complete` só depois de a placa **terminar** a cópia, e não no envio como o núcleo permite: até lá a chave não repete e ninguém recebe um recurso pela metade.
+- `complete` só quando `quadro` entrega, depois de a placa **terminar** a cópia, e não no envio como o núcleo permite: até lá a chave não repete e ninguém recebe um recurso pela metade.
 - Sem lugar, ou sem memória, o pedido volta com `retry` e nada se perde. Recusado pelo D3D12, é entregue como erro e os outros seguem.
 - Com a fila cheia o `pedir` recusa e **devolve os dados**, para pedir de novo. O núcleo guarda um lugar para o essencial e um para o visível (com três ou mais), então os adiantados parados por pressão no PC não barram o que se vê.
 - Se o sinal da cerca falhar depois de a cópia já ter ido, `quadro` devolve o erro, nada se perde e o sinal é tentado de novo na chamada seguinte. Ao soltar, os `Envios`, o apresentador e `executar` só devolvem memória com a cerca no valor ou com a perda que `GetDeviceRemovedReason` confirma; a cerca em `u64::MAX` sozinha não basta.

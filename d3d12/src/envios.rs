@@ -67,7 +67,7 @@ struct Lote {
 /// Cria recursos e enche-os pela fila de cópia, na ordem do
 /// `FrukiStreamScheduler`, sem passar de um tanto por vez.
 ///
-/// Um pedido só termina quando a placa acaba a cópia: até lá a chave não pode
+/// Um pedido só termina quando a placa acaba a cópia e `quadro` o entrega: até lá a chave não pode
 /// repetir, e ninguém recebe um recurso pela metade.
 ///
 /// shortcut: os dados ficam em memória até a cópia sair; ler direto do arquivo
@@ -140,7 +140,7 @@ impl Envios {
 
     /// Quantos pedidos ainda não foram entregues.
     pub fn pendentes(&self) -> usize {
-        self.agenda.pending() + self.prontas.len()
+        self.agenda.pending()
     }
 
     /// Põe na fila. `dados` traz todas as partes na ordem do D3D12, linhas sem
@@ -194,7 +194,13 @@ impl Envios {
     pub fn quadro(&mut self) -> Result<Passo> {
         self.recolher()?;
         let passo = self.enviar()?;
-        Ok(Passo { entregas: std::mem::take(&mut self.prontas), ..passo })
+        let entregas = std::mem::take(&mut self.prontas);
+        // Só aqui a chave e a vaga voltam: até sair, a entrega ainda é um pedido.
+        for x in &entregas {
+            let certo = self.agenda.complete(x.chave);
+            debug_assert!(certo.is_ok(), "{certo:?}");
+        }
+        Ok(Passo { entregas, ..passo })
     }
 
     fn enviar(&mut self) -> Result<Passo> {
@@ -257,8 +263,6 @@ impl Envios {
 
     fn terminou(&mut self, chave: u64) {
         self.trabalhos.remove(&chave);
-        let certo = self.agenda.complete(chave);
-        debug_assert!(certo.is_ok(), "{certo:?}");
     }
 
     fn recolher(&mut self) -> Result<()> {
