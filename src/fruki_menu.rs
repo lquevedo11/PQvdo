@@ -22,6 +22,7 @@ pub enum FrukiAction {
     Back,
     AdjustLeft,
     AdjustRight,
+    ToggleDetails,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrukiMenuIntent {
@@ -45,10 +46,20 @@ pub struct FrukiMenu {
     panel: FrukiPanel,
     tab: usize,
     row: usize,
+    drawer_open: bool,
 }
 impl FrukiMenu {
     pub fn panel(&self) -> FrukiPanel {
         self.panel
+    }
+    /// Auxiliary panel on the outside right of the main overlay.
+    pub fn drawer_is_open(&self) -> bool {
+        self.drawer_open
+    }
+    pub fn toggle_drawer(&mut self) {
+        if self.panel == FrukiPanel::Advanced {
+            self.drawer_open = !self.drawer_open;
+        }
     }
     pub fn focus(&self) -> (usize, usize) {
         (self.tab, self.row)
@@ -65,12 +76,14 @@ impl FrukiMenu {
             self.close()
         } else {
             self.panel = new;
+            self.drawer_open = false;
             self.tab = 0;
             self.row = 0;
         }
     }
     pub fn close(&mut self) {
         self.panel = FrukiPanel::Closed;
+        self.drawer_open = false;
         self.tab = 0;
         self.row = 0;
     }
@@ -90,9 +103,19 @@ impl FrukiMenu {
             consumed: true,
             intent: None,
         };
+        if action == FrukiAction::ToggleDetails {
+            if !repeat {
+                self.toggle_drawer();
+            }
+            return out;
+        }
         if action == FrukiAction::Back {
             if !repeat {
-                self.close()
+                if self.drawer_open {
+                    self.drawer_open = false;
+                } else {
+                    self.close();
+                }
             }
             return out;
         }
@@ -145,7 +168,7 @@ impl FrukiMenu {
                     })
                 }
             }
-            FrukiAction::Back => unreachable!(),
+            FrukiAction::Back | FrukiAction::ToggleDetails => unreachable!(),
         }
         out
     }
@@ -388,5 +411,22 @@ mod tests {
         assert!(b.observe(a).consumed);
         assert!(b.observe(0).consumed);
         assert!(!b.observe(0).consumed);
+    }
+    #[test]
+    fn drawer_tracks_focus_and_back_closes_only_drawer_first() {
+        let mut m = FrukiMenu::default();
+        m.toggle_drawer();
+        assert!(!m.drawer_is_open());
+        m.key_down(FrukiHotkey::F10, false);
+        m.navigate(FrukiAction::ToggleDetails, false, &[3]);
+        assert!(m.drawer_is_open());
+        m.navigate(FrukiAction::Down, false, &[3]);
+        assert_eq!(m.focus(), (0, 1));
+        assert!(m.drawer_is_open());
+        m.navigate(FrukiAction::Back, false, &[3]);
+        assert!(!m.drawer_is_open());
+        assert_eq!(m.panel(), FrukiPanel::Advanced);
+        m.navigate(FrukiAction::Back, false, &[3]);
+        assert_eq!(m.panel(), FrukiPanel::Closed);
     }
 }

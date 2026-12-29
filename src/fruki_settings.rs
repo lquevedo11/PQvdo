@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FrukiSettingId {
+    GraphicsApi,
     VSync,
     FrameGen,
     Reflex,
@@ -13,6 +14,45 @@ pub enum FrukiSettingId {
     TextureQuality,
     MemoryProfile,
 }
+impl FrukiSettingId {
+    /// Plain Portuguese guidance, not measured performance claims; actual
+    /// availability, ranges, defaults and restart requirement come from runtime.
+    pub fn explain(self) -> &'static str {
+        match self {
+            Self::GraphicsApi => {
+                "Seleciona o backend gráfico. Só APIs implementadas e validadas podem ser escolhidas; a troca pode exigir reiniciar o jogo."
+            }
+            Self::VSync => {
+                "Sincroniza a apresentação dos quadros com a atualização da tela, ajudando a evitar cortes na imagem. Pode alterar a latência percebida."
+            }
+            Self::FrameGen => {
+                "Gera quadros intermediários para aumentar a cadência exibida. Não aumenta os FPS renderizados nativamente; pode exigir recursos de GPU e afetar a latência."
+            }
+            Self::Reflex => {
+                "Quando suportado, reduz a latência de resposta coordenando o processamento de quadros entre CPU e GPU. Não é um aumento garantido de FPS."
+            }
+            Self::DrawDistance => {
+                "Controla a distância em que o mundo e os objetos são renderizados. Valores maiores podem mostrar mais detalhes distantes e exigir mais processamento e memória."
+            }
+            Self::VehicleDensity => {
+                "Ajusta a quantidade de veículos gerados no mundo onde o jogo permite. Valores maiores podem aumentar a carga de simulação e renderização."
+            }
+            Self::PedestrianDensity => {
+                "Ajusta a quantidade de pedestres gerados onde o jogo permite. Valores maiores podem aumentar a carga de simulação e renderização."
+            }
+            Self::Resolution => {
+                "Controla a resolução renderizada da imagem. Resoluções maiores podem melhorar a nitidez e aumentar o custo gráfico e de memória."
+            }
+            Self::TextureQuality => {
+                "Controla o nível de detalhe solicitado para texturas. Qualidade maior pode elevar o consumo de VRAM; o perfil adaptativo não deve baixá-la silenciosamente."
+            }
+            Self::MemoryProfile => {
+                "Ajusta a gestão de memória e porções de trabalho em segundo plano de acordo com o hardware e limites reais. A escolha de qualidade de imagem permanece separada."
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrukiValue {
     Toggle(bool),
@@ -64,6 +104,7 @@ pub enum FrukiSettingStatus {
 pub struct FrukiSettingState {
     pub spec: FrukiSettingSpec,
     pub effective: FrukiValue,
+    pub previous_effective: Option<FrukiValue>,
     pub requested: FrukiValue,
     pub status: FrukiSettingStatus,
     revision: u64,
@@ -106,6 +147,7 @@ impl FrukiSettings {
             FrukiSettingState {
                 spec,
                 effective,
+                previous_effective: None,
                 requested: effective,
                 status: FrukiSettingStatus::Applied,
                 revision: 0,
@@ -182,7 +224,10 @@ impl FrukiSettings {
         }
         match actual {
             Some(v) if x.spec.domain.accepts(v) => {
-                x.effective = v;
+                if x.effective != v {
+                    x.previous_effective = Some(x.effective);
+                    x.effective = v;
+                }
                 x.status = if x.requested == v {
                     FrukiSettingStatus::Applied
                 } else {
@@ -283,5 +328,19 @@ mod tests {
         );
         s.acknowledge(b, Some(FrukiValue::Toggle(true))).unwrap();
         assert_eq!(s.get(id).unwrap().effective, FrukiValue::Toggle(true));
+    }
+    #[test]
+    fn contextual_default_previous_and_help_are_preserved() {
+        let mut s = FrukiSettings::default();
+        let id = FrukiSettingId::VSync;
+        s.register(v(id, FrukiApply::Immediate), FrukiValue::Toggle(true))
+            .unwrap();
+        let i = s.request(id, FrukiValue::Toggle(false)).unwrap();
+        s.acknowledge(i, Some(FrukiValue::Toggle(false))).unwrap();
+        let state = s.get(id).unwrap();
+        assert_eq!(state.previous_effective, Some(FrukiValue::Toggle(true)));
+        assert_eq!(state.spec.default, FrukiValue::Toggle(true));
+        assert!(id.explain().contains("tela"));
+        assert!(FrukiSettingId::FrameGen.explain().contains("nativamente"));
     }
 }
