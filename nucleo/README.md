@@ -19,3 +19,32 @@
 `fruki_spill::FrukiSpill` limita exclusivamente a decisão opcional do runtime de criar recursos na memória não local. Recebe uma amostra atual e medida de RAM física, commit do sistema e orçamento/uso DXGI não local. A menor folga, descontadas margens e reservas não observadas, é o teto. Sem medida válida ou sob pressão, não autoriza transbordo. O backend deve serializar consulta/reserva/commit, invalidar se a consulta falhar, chamar `commit` só após criar, `cancel` se falhar e `confirm_release` só após fences e destruição reais. O watermark só avança se os três contadores de fato refletirem a alocação; se incerto, manter o anterior. Uma liberação já contabilizada não concede crédito até nova amostra. O custo de verificar folga não varre os recursos por pedido. O backend não deve alterar resolução nem introduzir falha artificial de recursos essenciais para usar esta política; adiar apenas streaming de propriedade da Fruki, quando possível. Este é código puro, ainda não integrado ao runtime.
 
 Verificação: 33 testes release aprovados (4 novos de transbordo) e check Windows x64 aprovado.
+
+## Experimento de custo CPU — sem mudar a bancada validada
+Ramo experimental baseado em 48db576. As reservas passam a descontar apenas a faixa de commits recém-contabilizada; a coleta visita só recursos em aposentadoria; a medição de spill sem avanço de watermark não revarre recursos vivos. Não altera a regra de prioridade, qualidade, limites, fences ou confirmação de release. A ordenação de pedidos seguros é preservada. A estrutura adicional usa memória O(commits ainda não medidos + aposentadorias aguardando fence).
+
+Microbenchmark isolado na nuvem, sem GPU ou jogo: 1.024 ciclos de remoção/realocação e atualização do orçamento, mais 1.024 amostras de spill sem watermark novo; 7 pares alternados de builds release, mediana em microssegundos totais. A assinatura de estados do cenário coincidiu em todas as 56 execuções. O benchmark é sintético, não corresponde a FPS no jogo.
+
+| Recursos lógicos vivos | Ciclo misto original | Ciclo misto experimental | Poll spill original | Poll spill experimental |
+|---:|---:|---:|---:|---:|
+| 64 | 748,64 | 205,38 | 179,26 | 16,80 |
+| 1.024 | 11.046,15 | 349,91 | 3.273,53 | 16,40 |
+| 4.096 | 41.770,97 | 337,79 | 14.191,43 | 16,46 |
+| 16.384 | 214.058,02 | 302,90 | 71.587,38 | 16,49 |
+
+Rodar `cargo run --release --locked --example fruki_hot_paths -- 4096` nas duas revisões para medir; o resultado inclui a assinatura da sequência lógica, não só tempo. 35 testes passaram (33 antigos, 2 aleatorizados de equivalência com varredura de referência), mais check Windows x64. A base 48db576 e a bancada Iris/RTX continuam intactas; requer integração e teste A/B real antes de escolher a otimização.
+
+### Experimental priority reserves
+A prefetch-only queue could occupy every pending slot while host pressure stopped
+prefetch progress, leaving no admission path for incoming visible or essential
+jobs. An isolated test reproduced the failure (Full even for an Essential job).
+Default capacities of at least 3 now reserve one outstanding slot for Essential
+and one additional slot for Visible. For a capacity of 2 only Essential gets one
+reserved slot; capacity 1 retains its behavior. Explicit
+`with_priority_reserves` configures larger reservations or disables them. The
+total bound is unchanged, and queued plus in-flight jobs share the accounting.
+Rejected lower-priority producers must retry; no accepted job is silently
+discarded. This is admission liveness protection, not a claim of gameplay
+quality or frame rate; byte/RAM pressure is managed separately.
+38 release tests passed, including three new priority-reservation regressions.
+Windows x64 cargo check passed. Baseline and previous CPU branch are unchanged.

@@ -73,12 +73,14 @@ impl FrukiSpill {
             return Err(FrukiSpillError::InvalidSample);
         }
         self.last_sample_at = Some(s.at_ms);
-        self.watermark = s.accounted_through;
-        self.unaccounted = self
-            .entries
-            .values()
-            .filter(|e| e.sequence.is_none_or(|seq| seq > self.watermark))
-            .fold(0u64, |n, e| n.saturating_add(e.bytes));
+        if self.watermark != s.accounted_through {
+            self.watermark = s.accounted_through;
+            self.unaccounted = self
+                .entries
+                .values()
+                .filter(|e| e.sequence.is_none_or(|seq| seq > self.watermark))
+                .fold(0u64, |n, e| n.saturating_add(e.bytes));
+        }
         self.sample = Some(s);
         Ok(())
     }
@@ -285,5 +287,70 @@ mod tests {
             Err(FrukiSpillError::InvalidSample)
         );
         assert_eq!(l.headroom(510, HEALTHY), Err(FrukiSpillError::Unknown));
+    }
+}
+
+#[cfg(test)]
+mod perf_equivalence_tests {
+    use super::*;
+    #[test]
+    fn unchanged_and_advanced_watermarks_match_scan() {
+        const MIB: u64 = 1 << 20;
+        let mut l = FrukiSpill::default();
+        let mut at = 1;
+        let mut seed = 3u64;
+        let s = |at_ms, accounted_through| FrukiSpillSample {
+            at_ms,
+            accounted_through,
+            host: FrukiHostMemory {
+                physical_total: 32 * 1024 * MIB,
+                physical_free: 16 * 1024 * MIB,
+                commit_limit: 64 * 1024 * MIB,
+                commit_free: 32 * 1024 * MIB,
+            },
+            nonlocal_budget: 16 * 1024 * MIB,
+            nonlocal_usage: 1024 * MIB,
+        };
+        l.observe(s(at, 0)).unwrap();
+        for _ in 0..10_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let id = l
+                .entries
+                .keys()
+                .nth(seed as usize % l.entries.len().max(1))
+                .copied();
+            match ((seed >> 32) % 6, id) {
+                (0 | 1, _) => {
+                    let _ = l.reserve(65536, 65536, at, FrukiHostState::Healthy);
+                }
+                (2, Some(id)) => {
+                    let _ = l.commit(id);
+                }
+                (3, Some(id)) => {
+                    let _ = l.cancel(id);
+                }
+                (4, Some(id)) => {
+                    let _ = l.confirm_release(id);
+                }
+                (5, _) => {
+                    at += 1;
+                    let w = if seed & 1 != 0 {
+                        l.watermark
+                    } else {
+                        l.watermark + (l.committed_sequence() - l.watermark) / 2
+                    };
+                    l.observe(s(at, w)).unwrap();
+                }
+                _ => {}
+            }
+            assert_eq!(
+                l.pending_bytes(),
+                l.entries
+                    .values()
+                    .filter(|e| e.sequence.is_none_or(|seq| seq > l.watermark))
+                    .map(|e| e.bytes)
+                    .sum::<u64>()
+            );
+        }
     }
 }
