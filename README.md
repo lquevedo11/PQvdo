@@ -33,3 +33,18 @@ Microbenchmark isolado na nuvem, sem GPU ou jogo: 1.024 ciclos de remoção/real
 | 16.384 | 214.058,02 | 302,90 | 71.587,38 | 16,49 |
 
 Rodar `cargo run --release --locked --example fruki_hot_paths -- 4096` nas duas revisões para medir; o resultado inclui a assinatura da sequência lógica, não só tempo. 35 testes passaram (33 antigos, 2 aleatorizados de equivalência com varredura de referência), mais check Windows x64. A base 48db576 e a bancada Iris/RTX continuam intactas; requer integração e teste A/B real antes de escolher a otimização.
+
+### Experimental priority reserves
+A prefetch-only queue could occupy every pending slot while host pressure stopped
+prefetch progress, leaving no admission path for incoming visible or essential
+jobs. An isolated test reproduced the failure (Full even for an Essential job).
+Default capacities of at least 3 now reserve one outstanding slot for Essential
+and one additional slot for Visible. For a capacity of 2 only Essential gets one
+reserved slot; capacity 1 retains its behavior. Explicit
+`with_priority_reserves` configures larger reservations or disables them. The
+total bound is unchanged, and queued plus in-flight jobs share the accounting.
+Rejected lower-priority producers must retry; no accepted job is silently
+discarded. This is admission liveness protection, not a claim of gameplay
+quality or frame rate; byte/RAM pressure is managed separately.
+38 release tests passed, including three new priority-reservation regressions.
+Windows x64 cargo check passed. Baseline and previous CPU branch are unchanged.

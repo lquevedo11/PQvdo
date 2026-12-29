@@ -23,17 +23,50 @@ pub struct FrukiStreamScheduler {
     inflight: HashMap<u64, FrukiUpload>,
     max_pending: usize,
     max_transfer: u64,
+    reserved_essential: usize,
+    reserved_visible: usize,
+    outstanding: [usize; 3],
     visible_streak: u8,
 }
 impl FrukiStreamScheduler {
     pub fn new(max_pending: usize, max_transfer: u64) -> Self {
-        Self {
+        // Keep the minimum viable foreground path even if background uploads
+        // are paused by host pressure. For tiny queues preserve one usable
+        // slot; callers with known workloads may configure larger reserves.
+        let essential = usize::from(max_pending >= 2);
+        let visible = usize::from(max_pending >= 3);
+        Self::with_priority_reserves(max_pending, max_transfer, essential, visible)
+            .expect("default reserves fit")
+    }
+    /// Reserve outstanding slots for essential and visible jobs. The total
+    /// cap still covers every queued/in-flight job; nothing gets discarded.
+    /// A lower-priority producer receives Full and must retry its own request.
+    pub fn with_priority_reserves(
+        max_pending: usize,
+        max_transfer: u64,
+        reserved_essential: usize,
+        reserved_visible: usize,
+    ) -> Option<Self> {
+        if reserved_essential.checked_add(reserved_visible)? > max_pending {
+            return None;
+        }
+        Some(Self {
             lanes: std::array::from_fn(|_| VecDeque::new()),
             keys: HashSet::new(),
             inflight: HashMap::new(),
             max_pending,
             max_transfer,
+            reserved_essential,
+            reserved_visible,
+            outstanding: [0; 3],
             visible_streak: 0,
+        })
+    }
+    fn lane(class: FrukiClass) -> usize {
+        match class {
+            FrukiClass::Essential => 0,
+            FrukiClass::Visible => 1,
+            FrukiClass::Prefetch => 2,
         }
     }
     pub fn pending(&self) -> usize {
@@ -52,12 +85,21 @@ impl FrukiStreamScheduler {
         if self.keys.len() >= self.max_pending {
             return Err(FrukiQueueError::Full);
         }
-        let i = match job.class {
-            FrukiClass::Essential => 0,
-            FrukiClass::Visible => 1,
-            FrukiClass::Prefetch => 2,
-        };
+        let i = Self::lane(job.class);
+        if i != 0
+            && self.outstanding[1] + self.outstanding[2]
+                >= self.max_pending - self.reserved_essential
+        {
+            return Err(FrukiQueueError::Full);
+        }
+        if i == 2
+            && self.outstanding[2]
+                >= self.max_pending - self.reserved_essential - self.reserved_visible
+        {
+            return Err(FrukiQueueError::Full);
+        }
         self.keys.insert(job.key);
+        self.outstanding[i] += 1;
         self.lanes[i].push_back(job);
         Ok(())
     }
@@ -111,9 +153,11 @@ impl FrukiStreamScheduler {
         self.inflight.len()
     }
     pub fn complete(&mut self, key: u64) -> Result<(), FrukiQueueError> {
-        if self.inflight.remove(&key).is_none() {
-            return Err(FrukiQueueError::NotInFlight);
-        }
+        let job = self
+            .inflight
+            .remove(&key)
+            .ok_or(FrukiQueueError::NotInFlight)?;
+        self.outstanding[Self::lane(job.class)] -= 1;
         self.keys.remove(&key);
         Ok(())
     }
@@ -122,11 +166,7 @@ impl FrukiStreamScheduler {
             .inflight
             .remove(&key)
             .ok_or(FrukiQueueError::NotInFlight)?;
-        let i = match job.class {
-            FrukiClass::Essential => 0,
-            FrukiClass::Visible => 1,
-            FrukiClass::Prefetch => 2,
-        };
+        let i = Self::lane(job.class);
         self.lanes[i].push_front(job);
         Ok(())
     }
@@ -222,5 +262,85 @@ mod tests {
         assert_eq!(s.schedule(20, 1, FrukiHostState::Healthy), vec![job]);
         s.complete(1).unwrap();
         assert_eq!(s.pending(), 0);
+    }
+
+    #[test]
+    fn urgent_uploads_can_enter_while_prefetch_is_paused() {
+        let mut s = FrukiStreamScheduler::new(8, 100);
+        for key in 1..=6 {
+            s.enqueue(j(key, 10, FrukiClass::Prefetch)).unwrap();
+        }
+        assert_eq!(
+            s.enqueue(j(7, 10, FrukiClass::Prefetch)),
+            Err(FrukiQueueError::Full)
+        );
+        assert!(s.schedule(100, 8, FrukiHostState::Constrained).is_empty());
+        assert_eq!(s.enqueue(j(9, 10, FrukiClass::Visible)), Ok(()));
+        assert_eq!(s.enqueue(j(10, 10, FrukiClass::Essential)), Ok(()));
+        assert_eq!(
+            s.schedule(100, 8, FrukiHostState::Constrained)
+                .iter()
+                .map(|u| u.key)
+                .collect::<Vec<_>>(),
+            vec![10, 9]
+        );
+        assert_eq!(s.pending(), 8);
+        assert_eq!(s.in_flight(), 2);
+        s.complete(10).unwrap();
+        s.complete(9).unwrap();
+        assert_eq!(s.schedule(100, 8, FrukiHostState::Healthy).len(), 6);
+    }
+
+    #[test]
+    fn in_flight_and_retries_cannot_borrow_urgent_reservations() {
+        let mut s = FrukiStreamScheduler::with_priority_reserves(5, 100, 2, 1).unwrap();
+        for key in 1..=2 {
+            s.enqueue(j(key, 10, FrukiClass::Prefetch)).unwrap();
+        }
+        assert_eq!(s.schedule(100, 10, FrukiHostState::Healthy).len(), 2);
+        assert_eq!(
+            s.enqueue(j(3, 10, FrukiClass::Prefetch)),
+            Err(FrukiQueueError::Full)
+        );
+        s.retry(1).unwrap();
+        assert_eq!(
+            s.enqueue(j(3, 10, FrukiClass::Prefetch)),
+            Err(FrukiQueueError::Full)
+        );
+        assert_eq!(s.enqueue(j(4, 10, FrukiClass::Visible)), Ok(()));
+        assert_eq!(
+            s.enqueue(j(5, 10, FrukiClass::Visible)),
+            Err(FrukiQueueError::Full)
+        );
+        for key in 6..=7 {
+            assert_eq!(s.enqueue(j(key, 10, FrukiClass::Essential)), Ok(()));
+        }
+        assert_eq!(
+            s.enqueue(j(8, 10, FrukiClass::Essential)),
+            Err(FrukiQueueError::Full)
+        );
+        s.complete(2).unwrap();
+        assert_eq!(s.enqueue(j(3, 10, FrukiClass::Prefetch)), Ok(()));
+        assert_eq!(s.pending(), 5);
+    }
+    #[test]
+    fn priority_reserve_configuration_validates_and_can_be_disabled() {
+        assert!(FrukiStreamScheduler::with_priority_reserves(1, 100, 1, 1).is_none());
+        assert!(FrukiStreamScheduler::with_priority_reserves(10, 100, usize::MAX, 1).is_none());
+        let mut s = FrukiStreamScheduler::with_priority_reserves(4, 100, 0, 0).unwrap();
+        for key in 1..=4 {
+            assert_eq!(s.enqueue(j(key, 10, FrukiClass::Prefetch)), Ok(()));
+        }
+        assert_eq!(
+            s.enqueue(j(5, 10, FrukiClass::Essential)),
+            Err(FrukiQueueError::Full)
+        );
+        let mut zero = FrukiStreamScheduler::new(0, 100);
+        assert_eq!(
+            zero.enqueue(j(1, 10, FrukiClass::Essential)),
+            Err(FrukiQueueError::Full)
+        );
+        let mut one = FrukiStreamScheduler::new(1, 100);
+        assert_eq!(one.enqueue(j(1, 10, FrukiClass::Prefetch)), Ok(()));
     }
 }
