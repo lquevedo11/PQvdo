@@ -411,6 +411,7 @@ mod provas {
 
     #[test]
     fn chega_ao_sistema_o_objeto_dele_e_volta_o_codigo_dele() {
+        let _um = crate::UM_POR_VEZ.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: a tabela do sistema é trocada por uma cópia com três métodos
         // nossos, e devolvida antes de o dispositivo acabar.
         unsafe {

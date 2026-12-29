@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use fruki_core::fruki_memory::FrukiHostMemory;
 use fruki_contrato::{Conta, Protegida, Relogio};
-use windows::Win32::Foundation::S_FALSE;
+use windows::Win32::Foundation::{HANDLE, S_FALSE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
@@ -42,6 +42,61 @@ impl Nucleo {
         });
         let (orcamento_pc, usado_pc) = ler(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
         Conta { orcamento, usado, orcamento_pc, usado_pc, unificada: self.unificada, pc }
+    }
+}
+
+/// Uma fila só nossa, com a cerca que diz até onde a placa chegou nela.
+///
+/// O sinal pode falhar depois de a lista já ter ido: a placa trabalha e a cerca
+/// não vai contar. Por isso o que falta sinalizar é lembrado e tentado de novo.
+pub(crate) struct Marco {
+    pub fila: ID3D12CommandQueue,
+    pub cerca: ID3D12Fence,
+    /// O valor da última lista enviada.
+    pub enviado: u64,
+    sinalizado: u64,
+}
+
+impl Marco {
+    pub fn novo(disp: &ID3D12Device, fila: ID3D12CommandQueue) -> Result<Self> {
+        // SAFETY: cerca nova num dispositivo vivo.
+        Ok(Self { fila, cerca: unsafe { disp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?, enviado: 0, sinalizado: 0 })
+    }
+    /// Com erro a lista foi assim mesmo, e vale `enviado`.
+    pub fn enviar(&mut self, lista: ID3D12CommandList) -> Result<()> {
+        // SAFETY: quem chama guarda o que a lista usa até `enviado` passar.
+        unsafe { self.fila.ExecuteCommandLists(&[Some(lista)]) };
+        self.enviado += 1;
+        self.sinalizar()
+    }
+    /// Põe na fila o sinal que ficou devendo.
+    pub fn sinalizar(&mut self) -> Result<()> {
+        if self.sinalizado < self.enviado {
+            // SAFETY: fila e cerca vivas.
+            unsafe { self.fila.Signal(&self.cerca, self.enviado) }?;
+            self.sinalizado = self.enviado;
+        }
+        Ok(())
+    }
+    /// Até onde a placa terminou. `u64::MAX` é dispositivo perdido.
+    pub fn ate(&self) -> u64 {
+        // SAFETY: consulta.
+        unsafe { self.cerca.GetCompletedValue() }
+    }
+    pub fn esperar(&mut self, valor: u64) -> Result<()> {
+        if self.ate() >= valor {
+            return Ok(());
+        }
+        self.sinalizar()?;
+        // SAFETY: sem evento, a chamada só volta com a cerca no valor.
+        unsafe { self.cerca.SetEventOnCompletion(valor, HANDLE::default()) }
+    }
+    /// Espera a placa largar tudo. `false`: não há como saber, e nada do que ela
+    /// possa estar usando pode ser solto. Dispositivo perdido larga tudo.
+    pub fn largou(&mut self, disp: &ID3D12Device) -> bool {
+        let _ = self.esperar(self.enviado);
+        // SAFETY: consulta.
+        self.ate() >= self.enviado || unsafe { disp.GetDeviceRemovedReason() }.is_err()
     }
 }
 

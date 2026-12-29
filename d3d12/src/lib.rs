@@ -16,6 +16,11 @@ mod fila;
 mod lista;
 mod recurso;
 
+/// Os testes que trocam métodos do dispositivo do sistema, que é um só por
+/// placa, rodam um por vez.
+#[cfg(test)]
+static UM_POR_VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use apresenta::{Apresentador, Feito, Painel};
 pub use comum::vivos;
 pub use envios::{Entrega, Envios, ErroEnvio, Passo};

@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use fruki_contrato::{Anel, FrukiClass, Politica};
 use fruki_core::fruki_stream::{FrukiQueueError, FrukiStreamScheduler, FrukiUpload};
-use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY, HANDLE};
+use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::core::{Error, Interface, Result};
 
 use crate::apresenta::{buffer, na_textura, no_buffer};
-use crate::comum::Nucleo;
+use crate::comum::{Marco, Nucleo};
 use crate::dispositivo::nosso;
 use crate::recurso::proprio;
 
@@ -76,11 +76,8 @@ struct Lote {
 pub struct Envios {
     nucleo: Arc<Nucleo>,
     disp: ID3D12Device,
-    fila: ID3D12CommandQueue,
+    marco: Marco,
     lista: ID3D12GraphicsCommandList,
-    cerca: ID3D12Fence,
-    /// O último valor sinalizado.
-    valor: u64,
     subida: ID3D12Resource,
     mapa: *mut u8,
     anel: Anel,
@@ -89,6 +86,8 @@ pub struct Envios {
     trabalhos: HashMap<u64, Trabalho>,
     livres: Vec<ID3D12CommandAllocator>,
     na_placa: VecDeque<Lote>,
+    /// Terminadas e ainda não levadas: um erro no meio do quadro não as perde.
+    prontas: Vec<Entrega>,
 }
 
 // SAFETY: `mapa` é memória da `subida`, que é nossa e vai junto; os objetos do
@@ -120,10 +119,8 @@ impl Envios {
             Ok(Self {
                 nucleo: nosso.nucleo.clone(),
                 disp: disp.clone(),
-                fila: disp.CreateCommandQueue(&d)?,
+                marco: Marco::novo(disp, disp.CreateCommandQueue(&d)?)?,
                 lista,
-                cerca: disp.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                valor: 0,
                 subida,
                 mapa: mapa.cast(),
                 anel: Anel::novo(buffer_bytes),
@@ -132,18 +129,19 @@ impl Envios {
                 trabalhos: HashMap::new(),
                 livres,
                 na_placa: VecDeque::new(),
+                prontas: Vec::new(),
             })
         }
     }
 
     /// A fila de cópia, para quem precisa sincronizar com ela.
     pub fn fila(&self) -> &ID3D12CommandQueue {
-        &self.fila
+        &self.marco.fila
     }
 
     /// Quantos pedidos ainda não foram entregues.
     pub fn pendentes(&self) -> usize {
-        self.agenda.pending()
+        self.agenda.pending() + self.prontas.len()
     }
 
     /// Põe na fila. `dados` traz todas as partes na ordem do D3D12, linhas sem
@@ -193,13 +191,20 @@ impl Envios {
     }
 
     /// Entrega o que terminou e envia o próximo lote. Um erro é do dispositivo,
-    /// não de um pedido.
+    /// não de um pedido: nada se perde, e pode-se chamar de novo.
     pub fn quadro(&mut self) -> Result<Passo> {
+        self.recolher()?;
+        let passo = self.enviar()?;
+        Ok(Passo { entregas: std::mem::take(&mut self.prontas), ..passo })
+    }
+
+    fn enviar(&mut self) -> Result<Passo> {
         let mut passo = Passo::default();
-        self.recolher(&mut passo)?;
+        self.marco.sinalizar()?;
         if self.agenda.pending() == self.agenda.in_flight() {
             return Ok(passo);
         }
+        let lista: ID3D12CommandList = self.lista.cast()?;
         let Some(alocador) = self.livres.pop() else { return Ok(passo) };
         // SAFETY: a placa já terminou com este alocador, e a lista está fechada.
         if let Err(e) = unsafe { alocador.Reset().and_then(|()| self.lista.Reset(&alocador, None)) } {
@@ -220,7 +225,7 @@ impl Envios {
                 Err(e) if e.code() == E_OUTOFMEMORY => adiados.push(u.key),
                 Err(e) => {
                     self.terminou(u.key);
-                    passo.entregas.push(Entrega { chave: u.key, recurso: Err(e) });
+                    self.prontas.push(Entrega { chave: u.key, recurso: Err(e) });
                 }
             }
         }
@@ -236,22 +241,18 @@ impl Envios {
             debug_assert!(certo.is_ok(), "{certo:?}");
         }
         if itens.is_empty() {
-            self.anel.fechar(self.valor);
+            self.anel.fechar(self.marco.enviado);
             self.livres.push(alocador);
             return fechou.map(|()| passo);
         }
-        self.valor += 1;
-        self.anel.fechar(self.valor);
+        let valor = self.marco.enviado + 1;
+        self.anel.fechar(valor);
         for (c, _) in &itens {
             self.trabalhos.remove(c);
         }
-        // Entra na conta antes do envio: se ele falhar, o `Drop` ainda espera.
-        self.na_placa.push_back(Lote { valor: self.valor, alocador, itens });
-        // SAFETY: lista fechada; tudo o que ela usa está guardado no lote.
-        unsafe {
-            self.fila.ExecuteCommandLists(&[Some(self.lista.cast()?)]);
-            self.fila.Signal(&self.cerca, self.valor)?;
-        }
+        // Tudo o que a lista usa fica guardado no lote, mesmo se o sinal falhar.
+        self.na_placa.push_back(Lote { valor, alocador, itens });
+        self.marco.enviar(lista)?;
         Ok(passo)
     }
 
@@ -261,9 +262,8 @@ impl Envios {
         debug_assert!(certo.is_ok(), "{certo:?}");
     }
 
-    fn recolher(&mut self, passo: &mut Passo) -> Result<()> {
-        // SAFETY: consulta.
-        let ate = unsafe { self.cerca.GetCompletedValue() };
+    fn recolher(&mut self) -> Result<()> {
+        let ate = self.marco.ate();
         if ate == u64::MAX {
             // Dispositivo perdido: a cerca pula para o fim sem cópia nenhuma ter
             // terminado, e entregar agora seria entregar lixo.
@@ -277,7 +277,7 @@ impl Envios {
             self.livres.push(l.alocador);
             for (chave, r) in l.itens {
                 self.terminou(chave);
-                passo.entregas.push(Entrega { chave, recurso: Ok(r) });
+                self.prontas.push(Entrega { chave, recurso: Ok(r) });
             }
         }
         Ok(())
@@ -323,11 +323,257 @@ impl Envios {
 
 impl Drop for Envios {
     fn drop(&mut self) {
-        // A placa ainda pode estar lendo o buffer. Num dispositivo perdido a
-        // cerca já está no fim, e a espera volta na hora.
-        if let Some(l) = self.na_placa.back() {
-            // SAFETY: sem evento, a chamada espera a cerca chegar.
-            let _ = unsafe { self.cerca.SetEventOnCompletion(l.valor, HANDLE::default()) };
+        // A placa ainda pode estar lendo o buffer. Sem prova de que acabou, é
+        // melhor nunca devolver esta memória do que devolvê-la em uso.
+        if !self.marco.largou(&self.disp) {
+            std::mem::forget(std::mem::take(&mut self.na_placa));
+            std::mem::forget((self.marco.fila.clone(), self.marco.cerca.clone(), self.lista.clone(), self.subida.clone()));
+        }
+    }
+}
+
+/// Um driver que falha só no papel: os métodos do sistema são trocados na
+/// tabela, e a cópia de verdade sempre anda. Rodam no Windows.
+#[cfg(test)]
+pub(crate) mod provas {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    use fruki_contrato::{Conta, Onde, Pedido};
+    use windows::Win32::Foundation::{E_FAIL, HANDLE};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG;
+    use windows::core::{AsImpl, HRESULT};
+
+    use super::*;
+    use crate::fila::Fila;
+    use crate::recurso::Cerca;
+    use crate::{envolver, vivos};
+
+    /// Quantos sinais da cerca dos envios ainda vão falhar.
+    pub static FALHAM: AtomicU32 = AtomicU32::new(0);
+    /// A cerca dos envios no sistema; os outros sinais passam.
+    static CERCA: AtomicUsize = AtomicUsize::new(0);
+    static PERDIDO: AtomicBool = AtomicBool::new(false);
+    /// Se a cerca acompanha a perda, como a documentação diz, ou se atrasa.
+    static CERCA_NO_FIM: AtomicBool = AtomicBool::new(true);
+    static NAO_ESPERA: AtomicBool = AtomicBool::new(false);
+    static TABELAS: Mutex<Option<(ID3D12CommandQueue_Vtbl, ID3D12Fence_Vtbl, ID3D12Device_Vtbl)>> = Mutex::new(None);
+    static ORDEM: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
+    fn certas<T>(f: impl Fn(&(ID3D12CommandQueue_Vtbl, ID3D12Fence_Vtbl, ID3D12Device_Vtbl)) -> T) -> T {
+        f(TABELAS.lock().unwrap().as_ref().unwrap())
+    }
+    pub unsafe extern "system" fn sinal(q: *mut c_void, c: *mut c_void, v: u64) -> HRESULT {
+        if c as usize == CERCA.load(SeqCst) && FALHAM.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return E_FAIL;
+        }
+        let f = certas(|t| t.0.Signal);
+        // SAFETY: os argumentos do sistema para o sistema.
+        unsafe { f(q, c, v) }
+    }
+    unsafe extern "system" fn chegou(c: *mut c_void) -> u64 {
+        if PERDIDO.load(SeqCst) && CERCA_NO_FIM.load(SeqCst) {
+            return u64::MAX;
+        }
+        let f = certas(|t| t.1.GetCompletedValue);
+        // SAFETY: idem.
+        unsafe { f(c) }
+    }
+    unsafe extern "system" fn espera(c: *mut c_void, v: u64, e: HANDLE) -> HRESULT {
+        if NAO_ESPERA.load(SeqCst) {
+            return E_FAIL;
+        }
+        let f = certas(|t| t.1.SetEventOnCompletion);
+        // SAFETY: idem.
+        let r = unsafe { f(c, v, e) };
+        ORDEM.lock().unwrap().push("esperou");
+        r
+    }
+    unsafe extern "system" fn motivo(d: *mut c_void) -> HRESULT {
+        if PERDIDO.load(SeqCst) {
+            return DXGI_ERROR_DEVICE_HUNG;
+        }
+        let f = certas(|t| t.2.GetDeviceRemovedReason);
+        // SAFETY: idem.
+        unsafe { f(d) }
+    }
+
+    struct Anota;
+    impl Politica for Anota {
+        fn colocar(&self, _: &Pedido, _: &dyn Fn() -> Conta) -> Option<Onde> {
+            Some(Onde::Placa)
+        }
+        fn liberado(&self, _: u64) {
+            ORDEM.lock().unwrap().push("liberou");
+        }
+    }
+
+    /// Troca a tabela de um objeto do sistema e a devolve no fim.
+    pub struct Troca<V: 'static>(*mut *const V, *const V, Box<V>);
+    impl<V> Troca<V> {
+        /// # Safety
+        /// O objeto tem de viver mais que a troca.
+        pub unsafe fn nova(o: *mut c_void, muda: impl FnOnce(&mut V)) -> Self {
+            let lugar = o.cast::<*const V>();
+            // SAFETY: a primeira palavra de um objeto COM é a tabela.
+            unsafe {
+                let certa = *lugar;
+                let mut t = Box::new(certa.read());
+                muda(&mut t);
+                *lugar = &*t;
+                Self(lugar, certa, t)
+            }
+        }
+    }
+    impl<V> Drop for Troca<V> {
+        fn drop(&mut self) {
+            // SAFETY: o objeto vive mais que a troca.
+            unsafe { *self.0 = self.1 };
+            let _ = &self.2;
+        }
+    }
+
+    /// Lembra os métodos certos, e de que cerca do sistema os sinais vão falhar.
+    pub fn espiar(fila: &ID3D12CommandQueue, cerca: &ID3D12Fence, nossa: &ID3D12Fence, hosp: &ID3D12Device) {
+        CERCA.store(cerca.as_raw() as usize, SeqCst);
+        // SAFETY: cópias de tabelas de ponteiros de função.
+        *TABELAS.lock().unwrap() = Some(unsafe { (std::ptr::read(fila.vtable()), std::ptr::read(nossa.vtable()), std::ptr::read(hosp.vtable())) });
+    }
+
+    fn feitio(n: u64) -> D3D12_RESOURCE_DESC {
+        let um = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: n, Height: 1, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: um, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        }
+    }
+
+    /// Roda `f` com um `Envios` num sistema espionado. Falha se passar de 10 s.
+    fn com_espiao(f: impl FnOnce(Envios) + Send + 'static) {
+        let _um = crate::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        (FALHAM.store(0, SeqCst), PERDIDO.store(false, SeqCst), NAO_ESPERA.store(false, SeqCst));
+        let (diz, ouve) = mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: os objetos do sistema vivem até as trocas serem desfeitas.
+            unsafe {
+                let mut hosp: Option<ID3D12Device> = None;
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut hosp).unwrap();
+                let hosp = hosp.unwrap();
+                let disp = envolver(hosp.clone(), Box::new(Anota)).unwrap();
+                let e = Envios::novo(&disp, 1 << 20, 1 << 18, 16).unwrap();
+                let fila = <ID3D12CommandQueue as AsImpl<Fila>>::as_impl(&e.marco.fila).hosp.clone();
+                let cerca = <ID3D12Fence as AsImpl<Cerca>>::as_impl(&e.marco.cerca).hosp.clone();
+                // Na cerca a troca é no nosso objeto: há sistema que confere a
+                // tabela dos dele.
+                let nossa = e.marco.cerca.clone();
+                espiar(&fila, &cerca, &nossa, &hosp);
+                let q = Troca::<ID3D12CommandQueue_Vtbl>::nova(fila.as_raw(), |t| t.Signal = sinal);
+                let c = Troca::<ID3D12Fence_Vtbl>::nova(nossa.as_raw(), |t| (t.GetCompletedValue, t.SetEventOnCompletion) = (chegou, espera));
+                // A tabela do dispositivo é a de uma versão mais nova: só um
+                // método muda, no lugar, numa cópia do tamanho dela.
+                let d1: ID3D12Device1 = hosp.cast().unwrap();
+                let d = Troca::<ID3D12Device1_Vtbl>::nova(d1.as_raw(), |t| t.base__.GetDeviceRemovedReason = motivo);
+                ORDEM.lock().unwrap().clear();
+                f(e);
+                drop((q, c, d));
+            }
+            let _ = diz.send(());
+        });
+        // `Disconnected` é uma verificação que falhou lá dentro.
+        assert_eq!(ouve.recv_timeout(Duration::from_secs(10)), Ok(()), "`Timeout` é que travou esperando a cerca");
+    }
+
+    fn pedir(e: &mut Envios, chaves: std::ops::Range<u64>) {
+        for c in chaves {
+            assert!(e.pedir(c, FrukiClass::Visible, feitio(4096), vec![c as u8; 4096]).is_ok());
+        }
+    }
+
+    /// Anda até nada pendente; as chaves entregues.
+    fn acabar(e: &mut Envios) -> Vec<u64> {
+        let mut v = Vec::new();
+        for _ in 0..2000 {
+            if let Ok(p) = e.quadro() {
+                v.extend(p.entregas.into_iter().map(|x| (x.recurso.unwrap(), x.chave).1));
+            }
+            if e.pendentes() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn um_sinal_que_falha_nao_perde_entrega_nenhuma() {
+        com_espiao(|mut e| {
+            pedir(&mut e, 0..4);
+            e.quadro().unwrap();
+            // O primeiro lote acaba, e o quadro que o recolheria falha no envio.
+            std::thread::sleep(Duration::from_millis(200));
+            pedir(&mut e, 4..8);
+            FALHAM.store(1, SeqCst);
+            assert!(e.quadro().is_err(), "a falha tem de chegar a quem chama");
+            assert_eq!(acabar(&mut e), (0..8).collect::<Vec<_>>());
+        });
+    }
+
+    #[test]
+    fn soltar_depois_de_um_sinal_que_falhou_espera_a_placa() {
+        com_espiao(|mut e| {
+            pedir(&mut e, 0..4);
+            FALHAM.store(1, SeqCst);
+            assert!(e.quadro().is_err());
+            drop(e);
+            let o = ORDEM.lock().unwrap().clone();
+            let (primeira, liberou) = (o.first().copied(), o.iter().filter(|x| **x == "liberou").count());
+            assert!(primeira == Some("esperou") && liberou >= 4, "{o:?}");
+        });
+    }
+
+    #[test]
+    fn sem_cerca_e_sem_perda_confirmada_nada_e_liberado() {
+        for espera_falha in [false, true] {
+            com_espiao(move |mut e| {
+                pedir(&mut e, 0..4);
+                FALHAM.store(if espera_falha { 0 } else { u32::MAX }, SeqCst);
+                NAO_ESPERA.store(espera_falha, SeqCst);
+                let porta = e.disp.clone();
+                // SAFETY: segura a placa, para a cerca não chegar sozinha.
+                let porta: ID3D12Fence = unsafe { porta.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+                unsafe { e.fila().Wait(&porta, 1) }.unwrap();
+                assert_eq!(e.quadro().is_err(), !espera_falha);
+                let antes = vivos();
+                drop(e);
+                let o = ORDEM.lock().unwrap().clone();
+                // SAFETY: a CPU abre a porta.
+                unsafe { porta.Signal(1) }.unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(!o.contains(&"liberou") && vivos() > 4 && vivos() <= antes, "{o:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn com_a_perda_confirmada_solta_sem_esperar() {
+        for no_fim in [true, false] {
+            com_espiao(move |mut e| {
+                pedir(&mut e, 0..4);
+                FALHAM.store(u32::MAX, SeqCst);
+                assert!(e.quadro().is_err());
+                // A placa de verdade acaba; só depois ela "se perde".
+                std::thread::sleep(Duration::from_millis(200));
+                (PERDIDO.store(true, SeqCst), CERCA_NO_FIM.store(no_fim, SeqCst));
+                let codigo = e.quadro().err().map(|e| e.code());
+                assert_eq!(codigo, Some(if no_fim { DXGI_ERROR_DEVICE_HUNG } else { E_FAIL }));
+                drop(e);
+                assert!(ORDEM.lock().unwrap().iter().filter(|x| **x == "liberou").count() >= 4);
+            });
         }
     }
 }

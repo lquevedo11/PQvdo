@@ -49,6 +49,7 @@ O runtime **não** sabe que recurso cada lista usa (tabelas de descritores não 
 - `complete` só depois de a placa **terminar** a cópia, e não no envio como o núcleo permite: até lá a chave não repete e ninguém recebe um recurso pela metade.
 - Sem lugar, ou sem memória, o pedido volta com `retry` e nada se perde. Recusado pelo D3D12, é entregue como erro e os outros seguem.
 - Com a fila cheia o `pedir` recusa e **devolve os dados**, para pedir de novo. O núcleo guarda um lugar para o essencial e um para o visível (com três ou mais), então os adiantados parados por pressão no PC não barram o que se vê.
+- Se o sinal da cerca falhar depois de a cópia já ter ido, `quadro` devolve o erro, nada se perde e o sinal é tentado de novo na chamada seguinte. Ao soltar, os `Envios` e o apresentador só devolvem memória com a cerca no valor ou a perda do dispositivo confirmada; sem nenhuma das duas, **a memória fica presa até o fim do programa**, de propósito.
 - O recurso chega em `COMMON`, sem precisar de barreira.
 
 Quem chama hoje é só o `conferir`. Um programa carregado faz as próprias cópias, e a Fruki não tem como saber a prioridade delas.

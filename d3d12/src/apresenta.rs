@@ -2,14 +2,14 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use fruki_contrato::Conta;
-use windows::Win32::Foundation::{E_INVALIDARG, HANDLE, HWND, RECT};
+use windows::Win32::Foundation::{E_INVALIDARG, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{AsImpl, BOOL, Interface, Result};
 
-use crate::comum::{Nucleo, emprestar};
+use crate::comum::{Marco, Nucleo, emprestar};
 use crate::fila::Fila;
 use crate::recurso::Recurso;
 
@@ -35,6 +35,8 @@ struct Quadro {
     alocador: ID3D12CommandAllocator,
     valor: u64,
     envio: Option<(ID3D12Resource, u64)>,
+    /// Para onde a tela é copiada quando pedem uma foto dela.
+    foto: Option<ID3D12Resource>,
 }
 
 struct NaPlaca {
@@ -47,14 +49,12 @@ struct NaPlaca {
 pub struct Apresentador {
     nucleo: Arc<Nucleo>,
     disp: ID3D12Device,
-    fila: ID3D12CommandQueue,
+    marco: Marco,
     corrente: IDXGISwapChain3,
     rasga: bool,
     desc: D3D12_RESOURCE_DESC,
     lista: ID3D12GraphicsCommandList,
     quadros: [Quadro; ADIANTE],
-    feitos: u64,
-    cerca: ID3D12Fence,
     alvos: ID3D12DescriptorHeap,
     visiveis: ID3D12DescriptorHeap,
     raiz: ID3D12RootSignature,
@@ -205,7 +205,7 @@ impl Apresentador {
             };
             let pintar = disp.CreateGraphicsPipelineState(&p)?;
             let alocador = || disp.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
-            let quadros = [Quadro { alocador: alocador()?, valor: 0, envio: None }, Quadro { alocador: alocador()?, valor: 0, envio: None }];
+            let quadros = [Quadro { alocador: alocador()?, valor: 0, envio: None, foto: None }, Quadro { alocador: alocador()?, valor: 0, envio: None, foto: None }];
             let lista: ID3D12GraphicsCommandList = disp.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &quadros[0].alocador, None)?;
             lista.Close()?;
             let alvos = descritores(&disp, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TELAS, D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?;
@@ -217,22 +217,17 @@ impl Apresentador {
             }
             Ok(Self {
                 visiveis: descritores(&disp, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ADIANTE as u32, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?,
-                cerca: disp.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                nucleo, disp, fila, corrente, rasga, desc, lista, quadros, feitos: 0, alvos, raiz, pintar, painel: None,
+                marco: Marco::novo(&disp, fila)?,
+                nucleo, disp, corrente, rasga, desc, lista, quadros, alvos, raiz, pintar, painel: None,
             })
         }
-    }
-
-    fn esperar(&self, valor: u64) -> Result<()> {
-        // SAFETY: sem evento, a chamada só volta com a cerca no valor.
-        unsafe { if self.cerca.GetCompletedValue() < valor { self.cerca.SetEventOnCompletion(valor, HANDLE::default()) } else { Ok(()) } }
     }
 
     /// Põe `imagem` na tela. O programa a entrega em `COPY_SOURCE`, e ela
     /// continua assim; as listas que a desenharam já têm de estar na fila.
     pub fn apresentar(&mut self, imagem: &ID3D12Resource, painel: Option<&Painel>, vsync: bool, capturar: bool) -> Result<Feito> {
-        let vez = (self.feitos % ADIANTE as u64) as usize;
-        self.esperar(self.quadros[vez].valor)?;
+        let vez = (self.marco.enviado % ADIANTE as u64) as usize;
+        self.marco.esperar(self.quadros[vez].valor)?;
         // SAFETY: a placa já largou o alocador, o envio e o descritor desta vez;
         // `imagem` é deste runtime, pelo contrato.
         unsafe {
@@ -254,7 +249,7 @@ impl Apresentador {
                 estado = D3D12_RESOURCE_STATE_RENDER_TARGET;
                 self.pintar_painel(vez, i, p);
             }
-            let volta = if capturar {
+            self.quadros[vez].foto = if capturar {
                 let (f, n) = em_linhas(&self.disp, &self.desc);
                 let volta = buffer(&self.disp, D3D12_HEAP_TYPE_READBACK, n)?;
                 self.lista.ResourceBarrier(&[vira(&tela, estado, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -266,17 +261,16 @@ impl Apresentador {
             };
             self.lista.ResourceBarrier(&[vira(&tela, estado, D3D12_RESOURCE_STATE_PRESENT)]);
             self.lista.Close()?;
-            self.fila.ExecuteCommandLists(&[Some(self.lista.cast()?)]);
-            self.feitos += 1;
-            self.quadros[vez].valor = self.feitos;
-            self.fila.Signal(&self.cerca, self.feitos)?;
+            let lista = self.lista.cast()?;
+            self.quadros[vez].valor = self.marco.enviado + 1;
+            self.marco.enviar(lista)?;
             let intervalo = u32::from(vsync);
             let sem_espera = if self.rasga && !vsync { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
             self.corrente.Present(intervalo, sem_espera).ok()?;
-            let tela = match volta {
-                Some(volta) => {
-                    self.esperar(self.feitos)?;
-                    Some(ler(&volta, &self.disp, &self.desc)?)
+            let tela = match &self.quadros[vez].foto {
+                Some(foto) => {
+                    self.marco.esperar(self.marco.enviado)?;
+                    Some(ler(foto, &self.disp, &self.desc)?)
                 }
                 None => None,
             };
@@ -318,7 +312,7 @@ impl Apresentador {
         unsafe {
             if self.painel.as_ref().is_none_or(|n| n.tamanho != tamanho) {
                 // Trocar de tamanho é raro: espera a placa largar a textura velha.
-                self.esperar(self.feitos)?;
+                self.marco.esperar(self.marco.enviado)?;
                 let textura = criar_recurso(&self.disp, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)?;
                 let passo = self.disp.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
                 for i in 0..ADIANTE {
@@ -393,8 +387,65 @@ fn ler(volta: &ID3D12Resource, disp: &ID3D12Device, d: &D3D12_RESOURCE_DESC) -> 
 
 impl Drop for Apresentador {
     fn drop(&mut self) {
-        // A placa ainda pode estar usando tudo isto. Num dispositivo perdido a
-        // cerca já está no valor máximo, e a espera volta na hora.
-        let _ = self.esperar(self.feitos);
+        // Como em `Envios`: sem prova de que a placa acabou, nada é devolvido.
+        if !self.marco.largou(&self.disp) {
+            for q in &mut self.quadros {
+                std::mem::forget((q.alocador.clone(), q.envio.take(), q.foto.take()));
+            }
+            std::mem::forget((self.marco.fila.clone(), self.marco.cerca.clone(), self.corrente.clone(), self.lista.clone(), self.painel.take()));
+            std::mem::forget((self.alvos.clone(), self.visiveis.clone(), self.raiz.clone(), self.pintar.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod provas {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use fruki_contrato::NaPlaca as TudoNaPlaca;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    use windows::core::w;
+
+    use super::*;
+    use crate::envios::provas::{FALHAM, Troca, espiar, sinal};
+
+    #[test]
+    fn um_sinal_que_falha_nao_solta_nada_em_uso_nem_trava() {
+        let _um = crate::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: objetos nossos; a tabela da fila é devolvida antes do fim dela.
+        unsafe {
+            let mut hosp: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut hosp).unwrap();
+            let hosp = hosp.unwrap();
+            let disp = crate::envolver(hosp.clone(), Box::new(TudoNaPlaca)).unwrap();
+            let fila: ID3D12CommandQueue = disp.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let d = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default()
+            };
+            let imagem = criar_recurso(&disp, D3D12_HEAP_TYPE_DEFAULT, &d, D3D12_RESOURCE_STATE_COPY_SOURCE).unwrap();
+            let janela = CreateWindowExW(Default::default(), w!("STATIC"), w!("prova"), WS_POPUP, 0, 0, 64, 64, None, None, None, None).unwrap();
+            let mut a = Apresentador::novo(&fila, &imagem, janela).unwrap();
+            assert!(a.apresentar(&imagem, None, false, true).unwrap().tela.is_some());
+
+            let (q, cerca) = (a.marco.fila.clone(), a.marco.cerca.clone());
+            espiar(&q, &cerca, &cerca, &hosp);
+            let troca = Troca::<ID3D12CommandQueue_Vtbl>::nova(q.as_raw(), |t| t.Signal = sinal);
+            FALHAM.store(1, SeqCst);
+            assert!(a.apresentar(&imagem, None, false, true).is_err());
+            assert!(a.quadros.iter().filter(|q| q.foto.is_some()).count() == 2, "a foto em uso foi solta");
+            // Os dois quadros seguintes passam pelo que ficou devendo.
+            for _ in 0..3 {
+                assert!(a.apresentar(&imagem, None, false, true).unwrap().tela.is_some());
+            }
+            FALHAM.store(1, SeqCst);
+            assert!(a.apresentar(&imagem, None, false, false).is_err());
+            let enviado = a.marco.enviado;
+            drop(a);
+            assert!(cerca.GetCompletedValue() >= enviado, "soltou sem a placa acabar");
+            drop(troca);
+            DestroyWindow(janela).unwrap();
+        }
     }
 }
