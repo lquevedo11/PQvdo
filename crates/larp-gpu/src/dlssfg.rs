@@ -78,6 +78,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Re
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1460,14 +1461,62 @@ fn cadence_due(previous: Option<Instant>, entered: Instant, step: Duration) -> I
     paced.clamp(entered + floor, ideal + step / 2)
 }
 
-fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
-    // SAFETY: query the live chain and compare window handles without taking focus.
-    unsafe {
-        swap_chain.GetHwnd().ok().is_none_or(|hwnd| {
-            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-            fg.0.is_null() || fg == hwnd
-        })
+/// The window in front, as frame generation sees it. The log carries the name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Foreground {
+    /// The one the picture is in, or the top-level window it belongs to.
+    Shown,
+    /// Another window of this process, over a game still on the screen: the
+    /// black backdrop of borderless, a dialog, the title's own.
+    Ours,
+    /// None at all, as between two activations.
+    Nothing,
+    Other,
+}
+
+impl Foreground {
+    fn focused(self) -> bool {
+        self != Self::Other
     }
+}
+
+fn foreground_for(hwnd: HWND) -> Foreground {
+    use windows::Win32::System::{Console::GetConsoleWindow, Threading::GetCurrentProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+    };
+    // SAFETY: plain queries by handle; none takes focus or sends a message.
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.0.is_null() {
+            return Foreground::Nothing;
+        }
+        if front == hwnd {
+            return Foreground::Shown;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if front == root {
+            return Foreground::Shown;
+        }
+        let mut process = 0;
+        GetWindowThreadProcessId(front, Some(&mut process));
+        // The log's console counts as this process, but going to it leaves the game.
+        if process == GetCurrentProcessId() && front != GetConsoleWindow() && !IsIconic(root).as_bool() {
+            Foreground::Ours
+        } else {
+            Foreground::Other
+        }
+    }
+}
+
+fn foreground(swap_chain: &IDXGISwapChain3) -> Foreground {
+    // SAFETY: a query on the live chain.
+    unsafe { swap_chain.GetHwnd() }.map_or(Foreground::Nothing, foreground_for)
+}
+
+/// Notes the focus of this present; whether it has just come back.
+fn focus_back(was: &AtomicBool, focused: bool) -> bool {
+    !was.swap(focused, Relaxed) && focused
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -2142,7 +2191,7 @@ pub(crate) fn present(
     }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    let step = p.cadence.arrive(arrival, focused_window(swap_chain));
+    let step = p.cadence.arrive(arrival, foreground(swap_chain).focused());
     let inputs = take_submitted();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
@@ -2596,12 +2645,10 @@ fn streamline_frame(
     }
     // Track window focus so Alt-Tabbing never permanently exhausts SL_STUCK_TRIES
     // and regaining focus immediately re-arms Streamline DLSS-G.
-    let focused = focused_window(swap_chain);
+    let front = foreground(swap_chain);
+    let focused = front.focused();
     static WAS_FOCUSED: AtomicBool = AtomicBool::new(true);
-    let focus_regained = focused && !WAS_FOCUSED.swap(true, Relaxed);
-    if !focused {
-        WAS_FOCUSED.store(false, Relaxed);
-    }
+    let focus_regained = focus_back(&WAS_FOCUSED, focused);
     if focus_regained {
         *earlier = None;
     }
@@ -2897,6 +2944,7 @@ fn streamline_frame(
                 presented_each = presented,
                 most_generated = most,
                 hudless = has_hudless,
+                foreground = ?front,
                 "DLSS frame generation: running"
             );
         }
@@ -3449,6 +3497,84 @@ mod tests {
         assert_eq!(c.arrive(t + ms(200), true), None);
         assert_eq!(c.arrive(t + ms(216), true), Some(ms(16)));
         assert_eq!(c.interval, Some(ms(16)));
+    }
+
+    #[test]
+    fn focus_comes_back_once_per_real_loss() {
+        use super::{AtomicBool, Foreground::{self, *}, focus_back};
+        let back = |seen: &[Foreground]| {
+            let was = AtomicBool::new(true);
+            seen.iter().map(|f| focus_back(&was, f.focused())).collect::<Vec<_>>()
+        };
+        // In front from the start: nothing to re-arm.
+        assert_eq!(back(&[Shown, Shown]), [false, false]);
+        // Behind another program from the first frame.
+        assert_eq!(back(&[Other, Other, Shown, Shown]), [false, false, true, false]);
+        // Alt+Tab, twice.
+        assert_eq!(back(&[Shown, Other, Shown, Other, Shown]), [false, false, true, false, true]);
+        // Our own windows and the gap between two activations are no loss.
+        assert_eq!(back(&[Shown, Ours, Shown, Nothing, Shown]), [false; 5]);
+        // From another program to one of our windows: the game is back.
+        assert_eq!(back(&[Other, Ours, Shown]), [false, true, false]);
+    }
+
+    /// Needs a desktop that lets this process take the foreground.
+    #[test]
+    #[ignore = "takes the foreground"]
+    fn real_windows_child_backdrop_minimized_and_another_program() {
+        use super::{Foreground::*, HWND, foreground_for};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        // SAFETY: temporary windows, made, used and destroyed on this thread.
+        unsafe {
+            let make = |ex, style, parent| {
+                CreateWindowExW(ex, w!("STATIC"), w!(""), style, 0, 0, 320, 200, parent, None, None, None).unwrap()
+            };
+            let front = |hwnd: HWND| {
+                let _ = SetForegroundWindow(hwnd);
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                assert_eq!(GetForegroundWindow(), hwnd, "this desktop does not give the foreground");
+            };
+            // Borderless, as the layer makes it: a popup over its backdrop.
+            let game = make(WINDOW_EX_STYLE(0), WS_POPUP | WS_VISIBLE, None);
+            let child = make(WINDOW_EX_STYLE(0), WS_CHILD | WS_VISIBLE, Some(game));
+            let backdrop = make(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP | WS_VISIBLE, None);
+            front(game);
+            assert_eq!(foreground_for(game), Shown);
+            // A chain in a child: the foreground is always its top-level window.
+            assert_eq!(foreground_for(child), Shown);
+            front(backdrop);
+            assert_eq!(foreground_for(game), Ours);
+            assert_eq!(foreground_for(child), Ours);
+            front(game);
+            assert_eq!(foreground_for(game), Shown);
+            let _ = ShowWindow(game, SW_MINIMIZE);
+            front(backdrop);
+            assert_eq!(foreground_for(game), Other, "a minimized game is not on the screen");
+            let _ = ShowWindow(game, SW_RESTORE);
+            front(game);
+            assert_eq!(foreground_for(game), Shown);
+            // Another program over the game, then the way back.
+            let mut other = std::process::Command::new("notepad.exe").spawn().unwrap();
+            for _ in 0..100 {
+                std::thread::sleep(super::Duration::from_millis(50));
+                if foreground_for(game) == Other {
+                    break;
+                }
+            }
+            let seen = foreground_for(game);
+            let _ = other.kill();
+            let _ = other.wait();
+            assert_eq!(seen, Other);
+            front(game);
+            assert_eq!(foreground_for(game), Shown);
+            for hwnd in [backdrop, child, game] {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
     }
 
     #[test]

@@ -15,6 +15,22 @@ A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 
 
 O passo a passo está no LEIA-ME de cada zip. As somas SHA-256 estão em [Polar-0.3.5-SHA256SUMS.txt](programas/Polar-0.3.5-SHA256SUMS.txt) e, arquivo por arquivo, no [manifesto](programas/Polar-0.3.5-manifesto.json).
 
+## 0.3.5-fg1: ajuste da geração de quadros
+
+Este ramo, `polar-0.3.5-fg1`, é a 0.3.5 publicada (`29ac23f`) mais **um commit**. Ainda **não foi testado no jogo**. Fica fora do catálogo do launcher, e a 0.3.5 não muda.
+
+| Pacote | Processador |
+| --- | --- |
+| [Polar-0.3.5-fg1-ryzen.zip](programas/Polar-0.3.5-fg1-ryzen.zip) | Para Ryzen 5000 (Zen 3). |
+| [Polar-0.3.5-fg1-intel.zip](programas/Polar-0.3.5-fg1-intel.zip) | Para Core de 13ª geração ou Core 5 210H. |
+
+- **O defeito:** a geração só se considerava em foco se a janela da frente fosse exatamente a da imagem. Com outra janela da própria Polar na frente, o DLSS não tentava voltar e o FSR parava de gerar.
+- **O ajuste** (`dlssfg.rs`): janela da própria Polar conta como foco, menos o console do log e menos com o jogo minimizado. Outro programa na frente continua sendo perda de foco, sem tentativas de religar.
+- **No log:** a linha `DLSS frame generation: running` ganhou `foreground=` `Shown`, `Ours`, `Other` ou `Nothing`.
+- **Não corrige** a queda dentro de `SetPipelineState` no driver da NVIDIA. A causa não foi provada e nenhuma chave mudou de padrão.
+
+Somas em [Polar-0.3.5-fg1-SHA256SUMS.txt](programas/Polar-0.3.5-fg1-SHA256SUMS.txt) e, arquivo por arquivo, no [manifesto](programas/Polar-0.3.5-fg1-manifesto.json). O log destes programas mostra `commit="29ac23f7d15f+fg1"`: um commit não pode levar o próprio hash dentro do programa. O manifesto traz o hash das árvores `apps/` e `crates/`, que se confere com `git rev-parse HEAD:apps HEAD:crates`.
+
 ## Candidata de teste
 
 A 0.3.5 parte da 0.3.3 e ainda **não foi testada no jogo**. A 0.3.3 continua no ramo dela e não muda. Nada da 0.3.4 entrou aqui.
