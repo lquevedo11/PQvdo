@@ -166,7 +166,7 @@ Por software quer dizer: provado no D3D12 emulado, sem placa física. A primeira
 |---|---|---|---|---|
 | Intel Iris Xe (`8086:9a49`, divide a memória do PC), driver 32.0.101.7085, Windows 11 | o da `fruki-bancada-rtx4050`, commit `803daf7` | `CERTO`, 0 | `CERTO`, 0. VSync: 61 e 66 FPS ligado, 400 desligado | `NÃO PROVADO`, 3, como tem de ser: não há para onde transbordar |
 
-Só a cena sintética, com teclas e controle simulados: 400 FPS ali não dizem nada de jogo. 
+Só a cena sintética, com teclas e controle simulados: 400 FPS ali não dizem nada de jogo.
 
 A segunda, com memória própria: RTX 4050 Laptop, driver 621.47 (32.0.16.2147), Windows. Resultados informados por quem rodou:
 
@@ -185,7 +185,7 @@ O teste `interfaces` pedia prioridade de residência também para um pipeline e 
 | VSync | **operacional**, por software e na Iris Xe: vale o intervalo que o `Present` recebeu | menu |
 | API gráfica | **operacional**, só DirectX 12. Vulkan não existe | menu |
 | Atalhos do controle, guardados no PC | **operacional** com controle simulado; nenhum físico testado | menu |
-| Transbordo para a memória do PC com reserva | regras provadas em teste; **nunca aconteceu numa placa com memória própria**: é o que o `fruki.exe transbordo` vai dizer | - |
+| Transbordo para a memória do PC com reserva | **aconteceu na RTX 4050**, com uma textura de 256 KiB e um teto de admissão inventado; nunca com a memória da placa cheia de verdade | - |
 | FPS nativo e exibido, tempos, memória | **operacional**, por software | painéis |
 | Painel rápido, painel completo e gaveta | **operacional**, por software | F9, F10, Espaço |
 | Leitura de Xbox (XInput) e DualSense (Raw Input) | escrita, **nunca ligada a um aparelho** | - |
