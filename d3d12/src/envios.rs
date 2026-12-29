@@ -514,6 +514,30 @@ pub(crate) mod provas {
     }
 
     #[test]
+    fn entrega_retida_por_um_erro_ainda_ocupa_a_chave_e_a_vaga() {
+        com_espiao(|mut e| {
+            pedir(&mut e, 0..4);
+            e.quadro().unwrap();
+            let enviado = e.marco.enviado;
+            e.marco.esperar(enviado).unwrap();
+            // Todas as vagas do visível: a última das 16 é do essencial.
+            pedir(&mut e, 4..15);
+            FALHAM.store(1, SeqCst);
+            assert!(e.quadro().is_err());
+            assert_eq!((e.prontas.len(), e.pendentes()), (4, 15));
+            let dados = |c: u8| vec![c; 4096];
+            let repetida = e.pedir(0, FrukiClass::Visible, feitio(4096), dados(0));
+            assert!(matches!(repetida, Err((ErroEnvio::Fila(FrukiQueueError::Duplicate), d)) if d == dados(0)), "aceitou a chave de uma entrega não levada");
+            let demais = e.pedir(15, FrukiClass::Visible, feitio(4096), dados(15));
+            assert!(matches!(demais, Err((ErroEnvio::Fila(FrukiQueueError::Full), d)) if d == dados(15)), "a entrega não levada perdeu a vaga");
+            assert_eq!(e.pendentes(), 15);
+            assert_eq!(acabar(&mut e), (0..15).collect::<Vec<_>>());
+            pedir(&mut e, 0..1);
+            assert_eq!(acabar(&mut e), [0]);
+        });
+    }
+
+    #[test]
     fn soltar_depois_de_um_sinal_que_falhou_espera_a_placa() {
         com_espiao(|mut e| {
             pedir(&mut e, 0..4);
