@@ -196,7 +196,7 @@ fn pedidos() -> Vec<(FrukiClass, D3D12_RESOURCE_DESC)> {
 pub fn conferir() -> Result<(), String> {
     let erro = |e: windows::core::Error| format!("envios: {e}");
     let livro = Arc::new(Recusa { livro: Admissao::nova(0, 0), faltam: AtomicU32::new(RECUSAS), ouvidas: AtomicU32::new(0) });
-    let disp = envolver(placa::dispositivo()?, Box::new(livro.clone()));
+    let disp = envolver(placa::dispositivo()?, Box::new(livro.clone())).map_err(erro)?;
     let mut e = Envios::novo(&disp, BUFFER, POR_VEZ, 64).map_err(erro)?;
 
     let todos = pedidos();

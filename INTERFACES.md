@@ -6,7 +6,7 @@ A Fruki só usa interface com documentação pública. Esta lista diz o que falt
 
 | Peça | Fonte | Situação |
 |---|---|---|
-| `ID3D12Device1` em diante, listas `1` em diante, malhas, traçado de raios, `ExecuteIndirect` completo | documentação do Direct3D 12 e as especificações em [DirectX-Specs](https://github.com/microsoft/DirectX-Specs) | recusado com `E_NOINTERFACE` |
+| `ID3D12Device2` em diante, listas `1` em diante, malhas, traçado de raios, `ExecuteIndirect` completo | documentação do Direct3D 12 e as especificações em [DirectX-Specs](https://github.com/microsoft/DirectX-Specs) | recusado com `E_NOINTERFACE` |
 | Shaders DXIL | [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler) | o sistema já aceita; a Fruki só repassa |
 | TLS, importação adiada e `GetProcAddress` do módulo | especificação "PE Format" | recusado com o nome do que faltou |
 | Partes do GDK para PC (entrada, armazenamento, usuário) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |

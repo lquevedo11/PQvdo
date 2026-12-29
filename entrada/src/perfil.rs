@@ -101,22 +101,26 @@ impl Perfil {
         Self::de_texto(&t).map(Some).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "perfil de controle que não se entende"))
     }
 
-    /// Escreve ao lado e troca de uma vez: quem lê vê o antigo ou o novo, nunca
-    /// um pedaço, mesmo se o PC desligar no meio.
     pub fn guardar(&self, caminho: &Path) -> io::Result<()> {
-        if let Some(pasta) = caminho.parent() {
-            fs::create_dir_all(pasta)?;
-        }
-        // O número do processo separa dois programas guardando ao mesmo tempo.
-        let novo = caminho.with_extension(format!("{}.novo", std::process::id()));
-        let escrito = File::create(&novo)
-            .and_then(|mut f| f.write_all(self.texto().as_bytes()).and_then(|()| f.sync_all()))
-            .and_then(|()| fs::rename(&novo, caminho));
-        if escrito.is_err() {
-            let _ = fs::remove_file(&novo);
-        }
-        escrito
+        gravar(caminho, self.texto().as_bytes())
     }
+}
+
+/// Escreve ao lado e troca de uma vez: quem lê vê o antigo ou o novo, nunca
+/// um pedaço, mesmo se o PC desligar no meio.
+pub fn gravar(caminho: &Path, dados: &[u8]) -> io::Result<()> {
+    if let Some(pasta) = caminho.parent() {
+        fs::create_dir_all(pasta)?;
+    }
+    // O número do processo separa dois programas guardando ao mesmo tempo.
+    let novo = caminho.with_extension(format!("{}.novo", std::process::id()));
+    let escrito = File::create(&novo)
+        .and_then(|mut f| f.write_all(dados).and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&novo, caminho));
+    if escrito.is_err() {
+        let _ = fs::remove_file(&novo);
+    }
+    escrito
 }
 
 #[cfg(test)]

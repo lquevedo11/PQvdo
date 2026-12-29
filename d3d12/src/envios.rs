@@ -6,11 +6,11 @@ use fruki_core::fruki_stream::{FrukiQueueError, FrukiStreamScheduler, FrukiUploa
 use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
-use windows::core::{AsImpl, Error, Interface, Result};
+use windows::core::{Error, Interface, Result};
 
 use crate::apresenta::{buffer, na_textura, no_buffer};
-use crate::comum::{Nucleo, hospedeiro_de};
-use crate::dispositivo::Dispositivo;
+use crate::comum::Nucleo;
+use crate::dispositivo::nosso;
 use crate::recurso::proprio;
 
 /// O alinhamento que o D3D12 pede para uma textura dentro de um buffer.
@@ -101,11 +101,10 @@ impl Envios {
     /// o que pode estar a caminho ao todo.
     pub fn novo(disp: &ID3D12Device, buffer_bytes: u64, por_vez: u64, max_pedidos: usize) -> Result<Self> {
         let buffer_bytes = buffer_bytes.next_multiple_of(ALINHAR);
-        if por_vez == 0 || por_vez > buffer_bytes || hospedeiro_de(&disp.cast()?).is_null() {
+        if por_vez == 0 || por_vez > buffer_bytes {
             return Err(E_INVALIDARG.into());
         }
-        // SAFETY: conferido acima que é nosso.
-        let nosso: &Dispositivo = unsafe { disp.as_impl() };
+        let nosso = nosso(disp).ok_or(E_INVALIDARG)?;
         // SAFETY: descrições nossas, num dispositivo vivo.
         unsafe {
             let d = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() };

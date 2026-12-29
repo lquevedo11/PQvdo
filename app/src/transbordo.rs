@@ -160,7 +160,7 @@ fn rota(nome: &str, teto: Option<u64>) -> Result<Fim, String> {
     let do_driver = |e: windows::core::Error| format!("falha do driver: {e}");
     diz("teto artificial", &teto.map_or("nenhum".to_owned(), |t| format!("{t} bytes por pedido, só na admissão")));
     let v = Arc::new(Vigia::nova(teto));
-    let disp = envolver(placa::dispositivo()?, Box::new(v.clone()));
+    let disp = envolver(placa::dispositivo()?, Box::new(v.clone())).map_err(do_driver)?;
     let agora = || medir(&disp).ok_or("a placa não se deixa consultar");
     let (antes, luid) = agora()?;
     // SAFETY: consulta.
@@ -249,11 +249,7 @@ fn rota(nome: &str, teto: Option<u64>) -> Result<Fim, String> {
 }
 
 pub fn rodar() -> ExitCode {
-    std::thread::spawn(|| {
-        std::thread::sleep(MAXIMO);
-        println!("ERRO: passou de {} s; o Windows recolhe a memória com o fim do programa", MAXIMO.as_secs());
-        std::process::exit(1);
-    });
+    conferir::limite(MAXIMO);
     for (nome, teto) in [("sem teto", None), ("com teto", Some(TETO))] {
         match rota(nome, teto) {
             Ok(Fim::Provado) => println!("[{nome}] certo"),

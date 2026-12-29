@@ -129,6 +129,18 @@ macro_rules! cru {
     };
 }
 
+/// A descrição de um pipeline com a assinatura trocada pela do sistema.
+macro_rules! com_raiz {
+    ($d:expr) => {{
+        #[allow(unused_unsafe)]
+        // SAFETY: descrição do programa. Cópia de bits: o `clone` contaria uma
+        // referência que ninguém solta.
+        let mut d = unsafe { $d.read() };
+        d.pRootSignature = $crate::comum::emprestar(cru!(d.pRootSignature, $crate::recurso::Assinatura));
+        d
+    }};
+}
+
 /// Os métodos que todo filho do dispositivo tem.
 macro_rules! filho {
     ($imp:ident $(, $pagina:ident)?) => {
@@ -172,7 +184,7 @@ pub(crate) fn como_objeto<T: Interface>(o: &T) -> &ID3D12Object {
 /// `rax`; as tabelas geradas pela crate `windows` não devolvem nada, e um
 /// programa em C++ leria lixo.
 macro_rules! com_retorno {
-    ($obj:expr, $i:ident, $vt:ident, $($m:ident($($a:ident: $t:ty),*) -> $r:ty),+) => {{
+    ($obj:expr, $i:ident, $vt:ident, $($($m:ident).+($($a:ident: $t:ty),*) -> $r:ty),+) => {{
         // A tabela gerada e a corrigida.
         static TABELAS: ::std::sync::OnceLock<($vt, $vt)> = ::std::sync::OnceLock::new();
         let obj: $i = $obj;
@@ -184,11 +196,11 @@ macro_rules! com_retorno {
                 unsafe extern "system" fn f(eu: *mut c_void, r: *mut $r $(, $a: $t)*) -> *mut $r {
                     let gerada = &TABELAS.get().expect("tabela pronta antes do objeto").0;
                     // SAFETY: os mesmos argumentos, para o mesmo objeto.
-                    unsafe { (gerada.$m)(eu, r $(, $a)*) };
+                    unsafe { (gerada.$($m).+)(eu, r $(, $a)*) };
                     r
                 }
                 // SAFETY: a mesma convenção; só muda o que fica em `rax`.
-                certa.$m = unsafe { ::std::mem::transmute(f as *const c_void) };
+                certa.$($m).+ = unsafe { ::std::mem::transmute(f as *const c_void) };
             })+
             (gerada, certa)
         });

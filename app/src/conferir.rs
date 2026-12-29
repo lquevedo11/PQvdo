@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use fruki_carregador::{Modulo, Nome};
 use fruki_contrato::{Admissao, Conta, Epocas, Onde, Pedido, Politica};
@@ -28,7 +29,7 @@ extern "system" fn relato(largura: u32, altura: u32, passo: u32, pontos: *const 
     IMAGENS.lock().unwrap_or_else(PoisonError::into_inner).push(im);
 }
 
-fn do_sistema(dll: &str, nome: Nome) -> Option<u64> {
+pub fn do_sistema(dll: &str, nome: Nome) -> Option<u64> {
     let texto;
     let nome = match nome {
         Nome::Texto(n) => {
@@ -169,6 +170,15 @@ fn conferir(saida: Option<&Path>) -> Result<(), String> {
 
 pub fn tudo(saida: Option<&Path>) -> ExitCode {
     sair(conferir(saida))
+}
+
+/// Acaba com o programa se ele passar de `t`: uma espera da placa pode não voltar.
+pub fn limite(t: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(t);
+        println!("ERRO: passou de {} s; o Windows recolhe a memória com o fim do programa", t.as_secs());
+        std::process::exit(1);
+    });
 }
 
 pub fn sair(r: Result<(), String>) -> ExitCode {

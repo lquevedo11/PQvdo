@@ -58,6 +58,11 @@ pub fn escolher(parte: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// A placa escolhida.
+pub fn escolhida() -> Option<&'static IDXGIAdapter1> {
+    ESCOLHIDA.get()?.as_ref()
+}
+
 /// O LUID da placa escolhida.
 pub fn luid() -> Option<LUID> {
     // SAFETY: consulta.

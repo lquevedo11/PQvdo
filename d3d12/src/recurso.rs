@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, implement};
 
-use crate::comum::{IFruki, Nucleo, Vivo, como_objeto, criar, hospedeiro_de, novo_id};
+use crate::comum::{IFruki, Nucleo, Vivo, como_objeto, criar, entregar, hospedeiro_de, novo_id};
 
 /// O que foi contado à política e tem de ser descontado no fim.
 pub(crate) struct Registro {
@@ -243,6 +243,34 @@ impl ID3D12PipelineState_Impl for Pipeline_Impl {
     fn GetCachedBlob(&self) -> Result<ID3DBlob> {
         // SAFETY: consulta.
         unsafe { self.hosp.GetCachedBlob() }
+    }
+}
+#[implement(ID3D12PipelineLibrary, IFruki)]
+pub(crate) struct Biblioteca {
+    pub hosp: ID3D12PipelineLibrary,
+    disp: ID3D12Device,
+    _vivo: Vivo,
+}
+simples!(Biblioteca, Biblioteca_Impl, ID3D12PipelineLibrary);
+impl ID3D12PipelineLibrary_Impl for Biblioteca_Impl {
+    fn StorePipeline(&self, nome: &PCWSTR, p: Ref<ID3D12PipelineState>) -> Result<()> {
+        no_hosp!(self.hosp, StorePipeline, *nome, cru!(p, Pipeline)).ok()
+    }
+    fn LoadGraphicsPipeline(&self, nome: &PCWSTR, d: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
+        let d = com_raiz!(d);
+        let h = criar(|g, s| no_hosp!(self.hosp, LoadGraphicsPipeline, *nome, &d, g, s))?;
+        entregar(Pipeline::novo(self.disp.clone(), h), riid, s)
+    }
+    fn LoadComputePipeline(&self, nome: &PCWSTR, d: *const D3D12_COMPUTE_PIPELINE_STATE_DESC, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
+        let d = com_raiz!(d);
+        let h = criar(|g, s| no_hosp!(self.hosp, LoadComputePipeline, *nome, &d, g, s))?;
+        entregar(Pipeline::novo(self.disp.clone(), h), riid, s)
+    }
+    fn GetSerializedSize(&self) -> usize {
+        no_hosp!(self.hosp, GetSerializedSize)
+    }
+    fn Serialize(&self, d: *mut c_void, n: usize) -> Result<()> {
+        no_hosp!(self.hosp, Serialize, d, n).ok()
     }
 }
 #[implement(ID3D12Fence, IFruki)]

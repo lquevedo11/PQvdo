@@ -68,9 +68,29 @@ Quem chama hoje é só o `conferir`. Um programa carregado faz as próprias cóp
 
 Limites: não há como saber pelo Windows que dois aparelhos são o mesmo, só que se mexem juntos; uma cópia com mais de 100 ms de atraso passaria por outro aparelho; com a cópia XInput valendo, o touchpad não aparece e F10 é o caminho; um programa que carregue o XInput por conta própria escapa do filtro; sem vibração; o DualSense por Bluetooth só funciona no modo simples, em que ele começa.
 
+## Interfaces do Direct3D 12
+
+| Interface | Estado |
+|---|---|
+| `ID3D12Device1` | os três métodos, repassados ao sistema com os objetos dele. Num sistema que não a tem (Windows 10 antes da 1607) a criação do dispositivo falha com `E_NOINTERFACE`, em vez de anunciar o que não funcionaria |
+| `ID3D12PipelineLibrary` | inteira. Os bytes dados a `CreatePipelineLibrary` têm de durar o que durar a biblioteca, como no sistema: ele não copia. Se o driver não tem, o erro dele (`DXGI_ERROR_UNSUPPORTED`) chega ao programa |
+| `ID3D12Device2` em diante, `ID3D12PipelineLibrary1` | recusadas com `E_NOINTERFACE` |
+
+- **Um dispositivo por placa.** Criar de novo com o primeiro ainda vivo devolve o mesmo objeto, com a política com que ele nasceu.
+- **Nulos numa lista** de cercas ou de objetos são recusados com `E_INVALIDARG` antes do driver, que pode não aguentar. Isto passou a valer também em `MakeResident` e `Evict`.
+- **`SetResidencyPriority` não tem resposta que se leia.** Provado é que o driver recebe os objetos e valores certos, não que ele faça algo com isso. A política de memória da Fruki também não olha para essa prioridade.
+
+### Cache de pipelines
+
+`app/src/cache.rs`, **desligado sem uma pasta**, e hoje só o `fruki.exe interfaces <pasta>` o liga. Guarda apenas pipelines da própria Fruki, criados por ele com shader nosso: o runtime não passa por ali, e nada de um programa carregado vai para o disco.
+
+- A chave é a placa, a versão do driver e a da Fruki. Sem versão do driver não há cache. O Direct3D ainda recusa por conta própria o que for de outro driver, placa ou versão dele.
+- Arquivo de outra chave, cortado, estragado ou recusado pelo sistema nunca é erro: começa vazio e é trocado inteiro. A soma pega estrago, não má-fé.
+- O ganho de tempo **não foi medido** numa placa física.
+
 ## O que o runtime recusa
 
-Interfaces além de `ID3D12Device` e `ID3D12GraphicsCommandList` (`E_NOINTERFACE`), objetos divididos entre processos (`E_NOTIMPL`); no carregador, TLS, importação adiada e .NET. O que falta de importação vem numa lista só.
+Interfaces além das de cima e de `ID3D12GraphicsCommandList` (`E_NOINTERFACE`), objetos divididos entre processos (`E_NOTIMPL`); no carregador, TLS, importação adiada e .NET. O que falta de importação vem numa lista só.
 
 ## O que funciona e o que falta
 
@@ -98,6 +118,7 @@ O que impede carregar um jogo: [INTERFACES.md](INTERFACES.md). Roteiro da primei
     fruki.exe conferir            a cena pelo D3D12 do sistema e pela Fruki, byte a byte
     fruki.exe ensaio <pasta>      usa o menu com teclas e confere a tela
     fruki.exe transbordo          reserva, cria, lê e libera uma textura na memória do PC
+    fruki.exe interfaces [pasta]  o ID3D12Device1 no sistema e na Fruki, com os mesmos códigos e bytes
     fruki.exe janela              a cena com o menu: F9 e F10
 
 Como construir, com que versões, e o que tem de dar certo: [CONSTRUIR.md](CONSTRUIR.md).

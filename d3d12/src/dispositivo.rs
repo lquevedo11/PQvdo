@@ -2,30 +2,34 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use fruki_contrato::{Conta, FrukiClass, NaPlaca, Politica, Protegida};
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, HANDLE, LUID};
+use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, HANDLE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter3, IDXGIFactory4};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
-use windows::core::{AsImpl, BOOL, ComObjectInterface, Error, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, implement};
+use windows::core::{AsImpl, BOOL, ComObjectInterface, Error, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, Weak, implement};
 
-use crate::comum::{IFruki, IFruki_Impl, Nucleo, Vivo, como_objeto, criar, emprestar, entregar, hospedeiro_de};
+use crate::comum::{IFruki, IFruki_Impl, Nucleo, Vivo, como_objeto, criar, entregar, hospedeiro_de};
 use crate::lista::Lista;
-use crate::recurso::{Alocador, Assinatura, Bloco, Cerca, Consultas, Indireta, Pipeline, Recurso, bloco, descritores, embrulhar, proprio};
+use crate::recurso::{Alocador, Assinatura, Biblioteca, Bloco, Cerca, Consultas, Indireta, Pipeline, Recurso, bloco, descritores, embrulhar, proprio};
 use crate::fila;
 
-#[implement(ID3D12Device, IFruki)]
+#[implement(ID3D12Device1, IFruki)]
 pub(crate) struct Dispositivo {
     pub hosp: ID3D12Device,
+    /// O mesmo objeto do sistema. Sem ele o dispositivo nem nasce, e assim
+    /// quem recebe `ID3D12Device1` recebe os três métodos de verdade.
+    hosp1: ID3D12Device1,
     pub nucleo: Arc<Nucleo>,
     _vivo: Vivo,
 }
 
-/// Um dispositivo nosso por cima de `hosp`.
+/// Um dispositivo nosso por cima de `hosp`, sempre novo. O programa passa pelo
+/// [`criar_dispositivo`], que devolve o mesmo enquanto ele viver.
 ///
-/// shortcut: cada chamada dá um objeto novo, e a documentação promete um por
-/// placa; guardar o já feito quando um programa comparar os dois.
-pub fn envolver(hosp: ID3D12Device, politica: Box<dyn Politica>) -> ID3D12Device {
+/// `E_NOINTERFACE` se o sistema não tem `ID3D12Device1` (Windows 10 antes da 1607).
+pub fn envolver(hosp: ID3D12Device, politica: Box<dyn Politica>) -> Result<ID3D12Device> {
+    let hosp1 = hosp.cast()?;
     let mut arq = D3D12_FEATURE_DATA_ARCHITECTURE::default();
     // SAFETY: consultas com estruturas nossas.
     let (placa, soube) = unsafe {
@@ -43,24 +47,31 @@ pub fn envolver(hosp: ID3D12Device, politica: Box<dyn Politica>) -> ID3D12Device
         politica: Protegida::nova(politica),
         relogios: Mutex::default(),
     });
-    com_retorno!(
-        Dispositivo { hosp, nucleo, _vivo: Vivo::novo() }.into(),
-        ID3D12Device,
-        ID3D12Device_Vtbl,
-        GetResourceAllocationInfo(m: u32, n: u32, d: *const D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_ALLOCATION_INFO,
-        GetCustomHeapProperties(m: u32, t: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES,
-        GetAdapterLuid() -> LUID
-    )
+    let nosso = com_retorno!(
+        Dispositivo { hosp, hosp1, nucleo, _vivo: Vivo::novo() }.into(),
+        ID3D12Device1,
+        ID3D12Device1_Vtbl,
+        base__.GetResourceAllocationInfo(m: u32, n: u32, d: *const D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_ALLOCATION_INFO,
+        base__.GetCustomHeapProperties(m: u32, t: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES,
+        base__.GetAdapterLuid() -> LUID
+    );
+    Ok(ID3D12Device::clone(&nosso))
+}
+
+/// O nosso objeto atrás de `disp`; `None` se não é nosso.
+pub(crate) fn nosso(disp: &ID3D12Device) -> Option<&Dispositivo> {
+    if hospedeiro_de(&disp.cast().ok()?).is_null() {
+        return None;
+    }
+    // SAFETY: conferido acima que é nosso, e o nosso responde `ID3D12Device`
+    // no mesmo ponteiro de `ID3D12Device1`.
+    Some(unsafe { std::mem::transmute::<&ID3D12Device, &ID3D12Device1>(disp).as_impl() })
 }
 
 /// A memória agora, como a política a recebe, e o LUID da placa que respondeu.
 /// `None` se o dispositivo não é nosso ou a placa não se deixa consultar.
 pub fn medir(disp: &ID3D12Device) -> Option<(Conta, LUID)> {
-    if hospedeiro_de(&disp.cast().ok()?).is_null() {
-        return None;
-    }
-    // SAFETY: conferido acima que é nosso.
-    let nosso: &Dispositivo = unsafe { disp.as_impl() };
+    let nosso = nosso(disp)?;
     // SAFETY: consulta.
     let d = unsafe { nosso.nucleo.placa.as_ref()?.GetDesc() }.ok()?;
     Some((nosso.nucleo.conta(), d.AdapterLuid))
@@ -90,14 +101,48 @@ impl ID3D12Object_Impl for Dispositivo_Impl {
 
 impl Dispositivo_Impl {
     fn eu(&self) -> ID3D12Device {
-        ComObjectInterface::<ID3D12Device>::as_interface_ref(self).to_owned()
+        ID3D12Device::clone(&ComObjectInterface::<ID3D12Device1>::as_interface_ref(self))
     }
-    fn pagaveis(&self, n: u32, o: *const Option<ID3D12Pageable>) -> Vec<*mut c_void> {
-        // SAFETY: `n` ponteiros do programa.
-        unsafe { std::slice::from_raw_parts(o.cast::<Option<IUnknown>>(), n as usize) }
-            .iter()
-            .map(|o| o.as_ref().map_or(std::ptr::null_mut(), hospedeiro_de))
-            .collect()
+}
+
+/// Os objetos do sistema de uma lista do programa. Nulo, ou de outro
+/// dispositivo que não os nossos, é recusado aqui: o driver não tem de aguentar.
+fn hospedeiros<T: Interface>(n: u32, o: *const Option<T>) -> Result<Vec<*mut c_void>> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if o.is_null() {
+        return Err(E_INVALIDARG.into());
+    }
+    // SAFETY: `n` ponteiros do programa, e todo objeto COM é um `IUnknown`.
+    unsafe { std::slice::from_raw_parts(o.cast::<Option<IUnknown>>(), n as usize) }
+        .iter()
+        .map(|o| o.as_ref().map(hospedeiro_de).filter(|h| !h.is_null()).ok_or(E_INVALIDARG.into()))
+        .collect()
+}
+
+impl ID3D12Device1_Impl for Dispositivo_Impl {
+    fn CreatePipelineLibrary(&self, b: *const c_void, n: usize, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
+        // O sistema guarda o ponteiro `b` sem copiar; ele só tem de durar o que
+        // durar a nossa biblioteca, que solta a do sistema junto.
+        let h = criar(|g, s| no_hosp!(self.hosp1, CreatePipelineLibrary, b, n, g, s))?;
+        entregar(Biblioteca::novo(self.eu(), h), riid, s)
+    }
+    fn SetEventOnMultipleFenceCompletion(
+        &self, c: *const Option<ID3D12Fence>, v: *const u64, n: u32, f: D3D12_MULTIPLE_FENCE_WAIT_FLAGS, evento: HANDLE,
+    ) -> Result<()> {
+        let c = hospedeiros(n, c)?;
+        if n > 0 && v.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        no_hosp!(self.hosp1, SetEventOnMultipleFenceCompletion, c.as_ptr(), v, n, f, evento).ok()
+    }
+    fn SetResidencyPriority(&self, n: u32, o: *const Option<ID3D12Pageable>, p: *const D3D12_RESIDENCY_PRIORITY) -> Result<()> {
+        let o = hospedeiros(n, o)?;
+        if n > 0 && p.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        no_hosp!(self.hosp1, SetResidencyPriority, n, o.as_ptr(), p).ok()
     }
 }
 
@@ -114,17 +159,12 @@ impl ID3D12Device_Impl for Dispositivo_Impl {
         entregar(Alocador::novo(self.eu(), h), riid, s)
     }
     fn CreateGraphicsPipelineState(&self, d: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
-        // SAFETY: descrição do programa. Cópia de bits: o `clone` contaria uma
-        // referência que ninguém solta.
-        let mut d = unsafe { d.read() };
-        d.pRootSignature = emprestar(cru!(d.pRootSignature, Assinatura));
+        let d = com_raiz!(d);
         let h = criar(|g, s| no_hosp!(self.hosp, CreateGraphicsPipelineState, &d, g, s))?;
         entregar(Pipeline::novo(self.eu(), h), riid, s)
     }
     fn CreateComputePipelineState(&self, d: *const D3D12_COMPUTE_PIPELINE_STATE_DESC, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
-        // SAFETY: idem.
-        let mut d = unsafe { d.read() };
-        d.pRootSignature = emprestar(cru!(d.pRootSignature, Assinatura));
+        let d = com_raiz!(d);
         let h = criar(|g, s| no_hosp!(self.hosp, CreateComputePipelineState, &d, g, s))?;
         entregar(Pipeline::novo(self.eu(), h), riid, s)
     }
@@ -224,10 +264,10 @@ impl ID3D12Device_Impl for Dispositivo_Impl {
         Err(E_NOTIMPL.into())
     }
     fn MakeResident(&self, n: u32, o: *const Option<ID3D12Pageable>) -> Result<()> {
-        no_hosp!(self.hosp, MakeResident, n, self.pagaveis(n, o).as_ptr()).ok()
+        no_hosp!(self.hosp, MakeResident, n, hospedeiros(n, o)?.as_ptr()).ok()
     }
     fn Evict(&self, n: u32, o: *const Option<ID3D12Pageable>) -> Result<()> {
-        no_hosp!(self.hosp, Evict, n, self.pagaveis(n, o).as_ptr()).ok()
+        no_hosp!(self.hosp, Evict, n, hospedeiros(n, o)?.as_ptr()).ok()
     }
     fn CreateFence(&self, v: u64, f: D3D12_FENCE_FLAGS, riid: *const GUID, s: *mut *mut c_void) -> Result<()> {
         let h = criar(|g, s| no_hosp!(self.hosp, CreateFence, v, f, g, s))?;
@@ -270,19 +310,35 @@ impl ID3D12Device_Impl for Dispositivo_Impl {
 type Fabrica = Box<dyn Fn() -> Box<dyn Politica> + Send>;
 static POLITICA: Mutex<Option<Fabrica>> = Mutex::new(None);
 
+/// Os dispositivos dados ao programa, pelo objeto do sistema atrás de cada um.
+/// Fracos: quem decide quanto vivem é o programa.
+static FEITOS: Mutex<Vec<(usize, Weak<ID3D12Device>)>> = Mutex::new(Vec::new());
+
 /// Quem decide a memória dos dispositivos criados pelo programa daqui em diante.
+/// Um que já vive fica com a política com que nasceu.
 pub fn usar_politica(f: impl Fn() -> Box<dyn Politica> + Send + 'static) {
     *POLITICA.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(f));
 }
 
+/// Um dispositivo por placa, como a documentação promete: o sistema já devolve
+/// o mesmo objeto, e nós o mesmo por cima dele.
 extern "system" fn criar_dispositivo(placa: *mut c_void, nivel: D3D_FEATURE_LEVEL, riid: *const GUID, s: *mut *mut c_void) -> HRESULT {
     let feito = || {
         let mut hosp: Option<ID3D12Device> = None;
         // SAFETY: a placa é um ponteiro do programa, nulo ou de um objeto DXGI vivo.
         unsafe { D3D12CreateDevice(IUnknown::from_raw_borrowed(&placa), nivel, &mut hosp) }?;
         let hosp = hosp.ok_or_else(|| Error::from_hresult(E_NOINTERFACE))?;
+        let chave = hosp.cast::<IUnknown>()?.as_raw() as usize;
+        // Trancado até o fim: dois fios criando juntos têm de receber o mesmo.
+        let mut feitos = FEITOS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(d) = feitos.iter().find(|(c, _)| *c == chave).and_then(|(_, d)| d.upgrade()) {
+            return entregar(d, riid, s);
+        }
         let politica = POLITICA.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map_or_else(|| Box::new(NaPlaca) as _, |f| f());
-        entregar(envolver(hosp, politica), riid, s)
+        let nosso = envolver(hosp, politica)?;
+        feitos.retain(|(c, _)| *c != chave);
+        feitos.push((chave, nosso.downgrade()?));
+        entregar(nosso, riid, s)
     };
     feito().map_or_else(|e| e.code(), |()| HRESULT(0))
 }
@@ -318,4 +374,109 @@ pub fn nomes(nome: &str) -> Option<u64> {
         _ => return None,
     };
     Some(f as u64)
+}
+
+/// Rodam no Windows, com um D3D12 qualquer.
+#[cfg(test)]
+mod provas {
+    use super::*;
+    use windows::Win32::Foundation::{D3D12_ERROR_ADAPTER_NOT_FOUND, D3D12_ERROR_DRIVER_VERSION_MISMATCH, E_FAIL};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
+
+    /// O que chegou ao sistema: objetos, números, e o que mais veio junto.
+    type Chegada = (Vec<usize>, Vec<u64>, [usize; 2]);
+    static CHEGOU: Mutex<Vec<Chegada>> = Mutex::new(Vec::new());
+    static RESPOSTA: Mutex<HRESULT> = Mutex::new(HRESULT(0));
+
+    fn anotar(c: Chegada) -> HRESULT {
+        CHEGOU.lock().unwrap().push(c);
+        *RESPOSTA.lock().unwrap()
+    }
+    fn lista<T, U>(p: *const T, n: u32, f: impl Fn(&T) -> U) -> Vec<U> {
+        // SAFETY: `n` itens, do teste abaixo.
+        unsafe { std::slice::from_raw_parts(p, n as usize) }.iter().map(f).collect()
+    }
+    unsafe extern "system" fn bib(_: *mut c_void, b: *const c_void, n: usize, _: *const GUID, s: *mut *mut c_void) -> HRESULT {
+        // Um driver que recusa e ainda deixa lixo na saída.
+        unsafe { *s = std::ptr::dangling_mut() };
+        anotar((vec![b as usize], vec![], [n, 0]))
+    }
+    unsafe extern "system" fn cercas(_: *mut c_void, c: *const *mut c_void, v: *const u64, n: u32, f: D3D12_MULTIPLE_FENCE_WAIT_FLAGS, e: HANDLE) -> HRESULT {
+        anotar((lista(c, n, |c| *c as usize), lista(v, n, |v| *v), [f.0 as usize, e.0 as usize]))
+    }
+    unsafe extern "system" fn prioridade(_: *mut c_void, n: u32, o: *const *mut c_void, p: *const D3D12_RESIDENCY_PRIORITY) -> HRESULT {
+        anotar((lista(o, n, |o| *o as usize), lista(p, n, |p| p.0 as u32 as u64), [0, 0]))
+    }
+
+    #[test]
+    fn chega_ao_sistema_o_objeto_dele_e_volta_o_codigo_dele() {
+        // SAFETY: a tabela do sistema é trocada por uma cópia com três métodos
+        // nossos, e devolvida antes de o dispositivo acabar.
+        unsafe {
+            let mut hosp: Option<ID3D12Device1> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut hosp).unwrap();
+            let hosp = hosp.unwrap();
+            let disp: ID3D12Device1 = envolver(ID3D12Device::clone(&hosp), Box::new(NaPlaca)).unwrap().cast().unwrap();
+            let a: ID3D12Fence = disp.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let b: ID3D12Fence = disp.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let h = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() };
+            let h: ID3D12DescriptorHeap = disp.CreateDescriptorHeap(&h).unwrap();
+            let atras = |o: &IUnknown| hospedeiro_de(o) as usize;
+            let (ha, hb, hh) = (atras(&a.cast().unwrap()), atras(&b.cast().unwrap()), atras(&h.cast().unwrap()));
+            assert!(ha != 0 && hb != 0 && hh != 0 && ha != hb && ha != a.as_raw() as usize);
+
+            let lugar = hosp.as_raw().cast::<*const ID3D12Device1_Vtbl>();
+            let certa = *lugar;
+            let mut espia = certa.read();
+            espia.CreatePipelineLibrary = bib;
+            espia.SetEventOnMultipleFenceCompletion = cercas;
+            espia.SetResidencyPriority = prioridade;
+            *lugar = &espia;
+
+            let codigo = |r: Result<()>| r.map_or_else(|e| e.code(), |()| HRESULT(0));
+            let mut vistos = Vec::new();
+            for resposta in [HRESULT(0), E_FAIL] {
+                *RESPOSTA.lock().unwrap() = resposta;
+                let c = [Some(b.clone()), Some(a.clone())];
+                vistos.push((codigo(disp.SetEventOnMultipleFenceCompletion(c.as_ptr(), [5, 9].as_ptr(), 2, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY, HANDLE(0x1234 as _))), resposta));
+                let o = [Some(h.cast().unwrap()), Some(a.cast().unwrap())];
+                let p = [D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESIDENCY_PRIORITY_MINIMUM];
+                vistos.push((codigo(disp.SetResidencyPriority(2, o.as_ptr(), p.as_ptr())), resposta));
+            }
+            let dados = [1u8, 2, 3];
+            for resposta in [DXGI_ERROR_UNSUPPORTED, D3D12_ERROR_DRIVER_VERSION_MISMATCH, D3D12_ERROR_ADAPTER_NOT_FOUND] {
+                *RESPOSTA.lock().unwrap() = resposta;
+                let mut s = std::ptr::null_mut();
+                let r = (disp.vtable().CreatePipelineLibrary)(disp.as_raw(), dados.as_ptr().cast(), 3, &ID3D12PipelineLibrary::IID, &mut s);
+                vistos.push((r, resposta));
+                assert!(s.is_null(), "o lixo do driver passou para o programa");
+            }
+            *lugar = certa;
+
+            for (veio, quer) in vistos {
+                assert_eq!(veio, quer);
+            }
+            let duas = (vec![hb, ha], vec![5, 9], [1, 0x1234]);
+            let par = (vec![hh, ha], vec![0xc800_0000, 0x2800_0000], [0, 0]);
+            let b = (vec![dados.as_ptr() as usize], vec![], [3, 0]);
+            assert_eq!(*CHEGOU.lock().unwrap(), [duas.clone(), par.clone(), duas, par, b.clone(), b.clone(), b]);
+        }
+    }
+
+    #[test]
+    fn sem_device1_no_sistema_nao_ha_dispositivo() {
+        unsafe extern "system" fn consulta(_: *mut c_void, _: *const GUID, s: *mut *mut c_void) -> HRESULT {
+            unsafe { *s = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+        unsafe extern "system" fn conta(_: *mut c_void) -> u32 {
+            1
+        }
+        let tabela = windows::core::IUnknown_Vtbl { QueryInterface: consulta, AddRef: conta, Release: conta };
+        let velho: *const windows::core::IUnknown_Vtbl = &tabela;
+        // SAFETY: só `IUnknown` existe neste objeto, e `envolver` tem de parar nele.
+        let r = unsafe { envolver(ID3D12Device::from_raw((&raw const velho).cast_mut().cast()), Box::new(NaPlaca)) };
+        assert_eq!(r.unwrap_err().code(), E_NOINTERFACE);
+    }
 }

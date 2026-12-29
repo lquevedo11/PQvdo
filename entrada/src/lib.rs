@@ -12,7 +12,7 @@ mod rota;
 #[cfg(windows)]
 pub use aparelhos::{Aparelhos, xinput_get_state};
 pub use jogo::{Pacote, publicar, visivel_ao_jogo, xinput};
-pub use perfil::{Familia, Perfil};
+pub use perfil::{Familia, Perfil, gravar};
 pub use rota::Rota;
 
 use fruki_core::fruki_menu::{FrukiAction, FrukiBindError, FrukiBinding, FrukiButton, FrukiControllerBindings, FrukiHotkey};

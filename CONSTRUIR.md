@@ -22,15 +22,17 @@ No Windows: um "x64 Native Tools Command Prompt", com o LLVM no `PATH`, chamando
 
 Com as ferramentas da tabela, o mesmo commit dá o mesmo `fruki.exe`, byte a byte, em qualquer pasta: `/Brepro` tira a data, `/DEBUG:NONE` tira o arquivo de símbolos, que leva a pasta, e os `remap` tiram os caminhos da máquina.
 
-`fazer.sh` escreve `gerado/` (fora do git) e compara com `prova/gerado.sha256`. Com as versões da tabela os quatro arquivos saem idênticos, byte a byte. Com outras o hash muda sem que nada esteja errado, e quem decide é o `conferir`.
+`fazer.sh` escreve `gerado/` (fora do git) e compara com `prova/gerado.sha256`. Com as versões da tabela os sete arquivos saem idênticos, byte a byte. Com outras o hash muda sem que nada esteja errado, e quem decide é o `conferir`.
 
 ## Aceitação
 
 | Comando | Tem de dar |
 |---|---|
 | `cargo test --release --locked -p fruki-core -p fruki-contrato -p fruki-carregador -p fruki-entrada` | tudo passa, em qualquer sistema (depois do `fazer.sh`: o carregador é provado com o módulo) |
+| `cargo test --release --locked -p fruki-d3d12 -p fruki --target x86_64-pc-windows-msvc` | tudo passa, no Windows, com um D3D12 qualquer |
 | `fruki.exe conferir saida` | última linha `CERTO`, código 0 |
 | `fruki.exe transbordo` | `CERTO`, código 0, numa placa com memória própria. Numa que divide a do PC: `NÃO PROVADO`, código 3 |
+| `fruki.exe interfaces pso` | `CERTO`, código 0. Num driver sem biblioteca de pipelines: `NÃO PROVADO`, código 3 |
 | `fruki.exe ensaio telas` | última linha `CERTO`, código 0 (abre uma janela por alguns segundos) |
 
 ## Origem desta branch
