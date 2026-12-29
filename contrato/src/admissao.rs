@@ -85,6 +85,11 @@ struct Dentro {
     decisao: Option<Decisao>,
     epoca: u64,
     medido_em: Option<u64>,
+    /// Local budget validity of the most recent observation. Retain the book
+    /// and its allocations across loss of telemetry, not its admission credit.
+    local_valida: bool,
+    teve_medida_placa: bool,
+    perda_desde: Option<u64>,
     /// Do número do runtime para o do livro.
     ids: HashMap<u64, FrukiResourceId>,
 }
@@ -103,18 +108,32 @@ impl Dentro {
         self.conta = c;
         self.pc.observe(agora, c.pc);
         self.transbordo.medir(agora, &c);
-        // Orçamento zero é recusado aqui, e a última medida boa continua valendo.
-        let _ = self.livro.update_budget(FrukiBudget {
+        // Keep the last valid snapshot for accounting outstanding objects;
+        // do not use it for a fresh reservation when measurement failed.
+        self.local_valida = self.livro.update_budget(FrukiBudget {
             epoch: self.epoca,
             limit_bytes: c.orcamento,
             usage_bytes: c.usado,
             accounted_through,
             external_reserve_bytes: externa,
             essential_reserve_bytes: essencial,
-        });
+        }).is_ok();
+        if self.local_valida {
+            self.teve_medida_placa = true;
+            self.perda_desde = None;
+        } else if self.teve_medida_placa {
+            self.perda_desde.get_or_insert(agora);
+        }
+    }
+
+    fn folga_placa(&self, classe: FrukiClass) -> Option<u64> {
+        if self.local_valida { self.livro.headroom(classe) } else { None }
     }
 
     fn reservar(&mut self, p: &Pedido, class: FrukiClass, agora: u64) -> Result<(), FrukiMemoryError> {
+        if !self.local_valida {
+            return Err(FrukiMemoryError::BudgetUnknown);
+        }
         let pedido = FrukiRequest { bytes: p.bytes, alignment: ALINHAMENTO, class };
         let id = self.livro.reserve(pedido, self.pc.state(agora))?;
         self.ids.insert(p.id, id);
@@ -135,6 +154,9 @@ impl Admissao {
             decisao: None,
             epoca: 0,
             medido_em: None,
+            local_valida: false,
+            teve_medida_placa: false,
+            perda_desde: None,
             ids: HashMap::new(),
         };
         Self { dentro: Mutex::new(dentro), essencial, externa, teto: None }
@@ -182,12 +204,12 @@ impl Politica for Admissao {
             d.medir(agora, self.essencial, self.externa, medir);
         }
         let acima = self.teto.is_some_and(|t| p.bytes > t);
-        let mut folga_placa = d.livro.headroom(p.classe);
+        let mut folga_placa = d.folga_placa(p.classe);
         let mut r = if acima { Err(FrukiMemoryError::BudgetExceeded) } else { d.reservar(p, p.classe, agora) };
         if r == Err(FrukiMemoryError::BudgetExceeded) && !velha {
             // Pode ter sido solta memória desde a última medida.
             d.medir(agora, self.essencial, self.externa, medir);
-            folga_placa = d.livro.headroom(p.classe);
+            folga_placa = d.folga_placa(p.classe);
             if !acima {
                 r = d.reservar(p, p.classe, agora);
             }
@@ -197,14 +219,18 @@ impl Politica for Admissao {
         // Adiantar trabalho não vale tirar o lugar de ninguém, em lado nenhum.
         let adiantado = p.classe == FrukiClass::Prefetch;
         let cheia = r == Err(FrukiMemoryError::BudgetExceeded);
-        let tenta = cheia && !d.conta.unificada && !adiantado;
+        let perda_transitoria = d.perda_desde.is_some_and(|em| agora.saturating_sub(em) < PC_A_CADA_MS);
+        let tenta = cheia && d.local_valida && !d.conta.unificada && !adiantado;
         let pc = tenta.then(|| d.transbordo.reservar(p.id, p.bytes, ALINHAMENTO, agora, estado_pc));
         let onde = match (r, pc) {
             (Ok(()), _) => Some(Onde::Placa),
             (_, Some(Ok(()))) => Some(Onde::Pc),
-            // Sem orçamento informado não há o que esperar: um pedido visível
-            // adiado ali não chegaria nunca.
-            _ if p.adiavel && (adiantado || cheia && p.classe != FrukiClass::Essential) => None,
+            // A driver that never reports a budget retains the compatibility
+            // fallback. If a valid budget disappears, briefly defer our own
+            // optional visible work. After one host-sampling interval, native
+            // visible allocation without ledger credit is preferable to an
+            // indefinite wait. Prefetch still waits for a valid reading.
+            _ if p.adiavel && (adiantado || (cheia || perda_transitoria) && p.classe != FrukiClass::Essential) => None,
             _ => Some(Onde::Placa),
         };
         let placa = r.map_err(|e| if acima { Negada::Teto } else { Negada::Livro(e) });
@@ -504,5 +530,43 @@ mod testes {
         });
         assert_eq!(a.vivos(), 0);
         assert!(medidas.load(Relaxed) >= 1);
+    }
+
+    #[test]
+    fn perder_uma_medida_nao_usa_folga_velha() {
+        let a = Admissao::nova(0, 0);
+        let bom = conta(1000);
+        let ruim = Conta { orcamento: 0, usado: 0, ..bom };
+        let p = |id, classe, adiavel| Pedido { classe, adiavel, ..textura(id, 10) };
+        let anterior = p(1, FrukiClass::Visible, true);
+        assert_eq!(a.colocar(&anterior, &|| bom), Some(Onde::Placa));
+        a.criado(&anterior, Onde::Placa);
+        a.dentro().medido_em = None; // independent of wall clock
+        let adiantado = p(2, FrukiClass::Prefetch, true);
+        assert_eq!(a.colocar(&adiantado, &|| ruim), None);
+        assert_eq!(a.decisao().unwrap().folga_placa, None);
+        assert_eq!(a.colocar(&p(3, FrukiClass::Visible, true), &|| ruim), None);
+        assert_eq!(a.colocar(&p(4, FrukiClass::Essential, false), &|| ruim), Some(Onde::Placa));
+        a.criado(&p(4, FrukiClass::Essential, false), Onde::Placa);
+        assert_eq!(a.vivos(), 1, "mandatory native allocation must not credit stale budget");
+        a.liberado(1);
+        assert_eq!(a.vivos(), 0);
+        {
+            let mut d = a.dentro();
+            d.comeco = Instant::now() - std::time::Duration::from_millis(PC_A_CADA_MS + 1);
+            d.perda_desde = Some(0);
+            d.medido_em = None;
+        }
+        // Persistent missing telemetry does not deadlock visible streaming.
+        let visivel = p(5, FrukiClass::Visible, true);
+        assert_eq!(a.colocar(&visivel, &|| ruim), Some(Onde::Placa));
+        a.criado(&visivel, Onde::Placa);
+        assert_eq!(a.vivos(), 0);
+        assert_eq!(a.decisao().unwrap().folga_placa, None);
+        assert_eq!(a.colocar(&adiantado, &|| ruim), None);
+        a.dentro().medido_em = None;
+        assert_eq!(a.colocar(&adiantado, &|| bom), Some(Onde::Placa));
+        a.desfeito(2);
+        assert_eq!(a.vivos(), 0);
     }
 }
