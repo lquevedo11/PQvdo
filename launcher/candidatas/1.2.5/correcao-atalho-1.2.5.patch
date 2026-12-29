@@ -1,0 +1,323 @@
+--- a/exe/main.go
++++ b/exe/main.go
+@@ -40,6 +40,9 @@
+ 	if testeAnuncio != "true" {
+ 		limparVelhos()
+ 		if titulo == "PadreQuevedo" {
++			if exe, err := os.Executable(); err == nil {
++				repararAtalhoInstalado(exe)
++			}
+ 			go func() {
+ 				sincronizarLogsRemotos()
+ 				t := time.NewTicker(5 * time.Minute)
+--- a/exe/sistema_windows.go
++++ b/exe/sistema_windows.go
+@@ -149,9 +149,24 @@
+ 
+ // shortcut: atalho .url em vez de .lnk (o .lnk pede IShellLink por COM); trocar se o ícone ou o aviso do Windows incomodarem.
+ func criarAtalho(alvo string) error {
+-	u := "file:///" + strings.ReplaceAll(alvo, `\`, "/")
+-	txt := "[InternetShortcut]\r\nURL=" + u + "\r\nIconFile=" + alvo + "\r\nIconIndex=0\r\n"
+-	return os.WriteFile(filepath.Join(pastaAreaDeTrabalho(), "Padre Quevedo.url"), []byte(txt), 0o644)
++	return os.WriteFile(filepath.Join(pastaAreaDeTrabalho(), "Padre Quevedo.url"), conteudoAtalho(alvo), 0o644)
++}
++
++// Executado na primeira abertura depois da atualização, quando o novo EXE
++// já está no destino. Uma falha de ícone não impede abrir o launcher.
++func repararAtalhoInstalado(alvo string) {
++	if !strings.EqualFold(filepath.Base(alvo), "PadreQuevedo.exe") {
++		return
++	}
++	pasta := pastaAreaDeTrabalho()
++	mudou, err := repararAtalhoNaPasta(pasta, alvo)
++	if err != nil || !mudou {
++		return
++	}
++	p, err := syscall.UTF16PtrFromString(filepath.Join(pasta, "Padre Quevedo.url"))
++	if err == nil {
++		shell32.NewProc("SHChangeNotify").Call(0x2000, 0x2005, uintptr(unsafe.Pointer(p)), 0)
++	}
+ }
+ 
+ func removerAtalho() { _ = os.Remove(filepath.Join(pastaAreaDeTrabalho(), "Padre Quevedo.url")) }
+--- /dev/null
++++ b/exe/atalho_reparo.go
+@@ -0,0 +1,220 @@
++package main
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/binary"
++	"net/url"
++	"os"
++	"path"
++	"path/filepath"
++	"strings"
++	"unicode/utf16"
++)
++
++// O Explorer pode salvar um .url tanto em UTF-8 quanto em UTF-16, e usa
++// [InternetShortcut.W] com UTF-7 para não perder os acentos do caminho.
++func textoAtalho(b []byte) string {
++	if len(b) >= 2 && b[0] == 0xff && b[1] == 0xfe {
++		if len(b)%2 != 0 {
++			return ""
++		}
++		w := make([]uint16, (len(b)-2)/2)
++		for i := range w {
++			w[i] = binary.LittleEndian.Uint16(b[2+i*2:])
++		}
++		return string(utf16.Decode(w))
++	}
++	return strings.TrimPrefix(string(b), "\ufeff")
++}
++
++func decodificarAtalhoW(s string) (string, bool) {
++	var out strings.Builder
++	for len(s) > 0 {
++		i := strings.IndexByte(s, '+')
++		if i < 0 {
++			out.WriteString(s)
++			break
++		}
++		out.WriteString(s[:i])
++		s = s[i+1:]
++		j := strings.IndexByte(s, '-')
++		if j < 0 {
++			return "", false
++		}
++		if j == 0 {
++			out.WriteByte('+')
++		} else {
++			b, err := base64.RawStdEncoding.DecodeString(s[:j])
++			if err != nil || len(b)%2 != 0 {
++				return "", false
++			}
++			w := make([]uint16, len(b)/2)
++			for k := range w {
++				w[k] = binary.BigEndian.Uint16(b[2*k:])
++			}
++			out.WriteString(string(utf16.Decode(w)))
++		}
++		s = s[j+1:]
++	}
++	return out.String(), true
++}
++
++func normalizarCaminhoAtalho(p string) string {
++	p = strings.ReplaceAll(p, "\\", "/")
++	if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
++		p = p[1:]
++	}
++	return path.Clean(p)
++}
++
++func urlLocalAtalho(s string) (string, bool) {
++	u, err := url.Parse(s)
++	if err != nil || !strings.EqualFold(u.Scheme, "file") || u.Host != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
++		return "", false
++	}
++	return normalizarCaminhoAtalho(u.Path), true
++}
++
++type dadosAtalho struct {
++	alvo, icone, indice string
++	repetido            bool
++}
++
++func dadosDoAtalho(b []byte) map[string]dadosAtalho {
++	sec := ""
++	r := map[string]dadosAtalho{}
++	for _, linha := range strings.Split(textoAtalho(b), "\n") {
++		linha = strings.TrimSpace(linha)
++		if strings.HasPrefix(linha, "[") && strings.HasSuffix(linha, "]") {
++			sec = strings.ToLower(linha[1 : len(linha)-1])
++			continue
++		}
++		if sec != "internetshortcut" && sec != "internetshortcut.a" && sec != "internetshortcut.w" {
++			continue
++		}
++		k, v, ok := strings.Cut(linha, "=")
++		if !ok {
++			continue
++		}
++		d := r[sec]
++		switch strings.ToLower(strings.TrimSpace(k)) {
++		case "url":
++			if d.alvo != "" {
++				d.repetido = true
++			}
++			d.alvo = v
++		case "iconfile":
++			d.icone = v
++		case "iconindex":
++			d.indice = v
++		}
++		r[sec] = d
++	}
++	return r
++}
++
++// Só repara o atalho criado pelo launcher e que ainda abre o mesmo EXE.
++// O formato W é a versão de Unicode do Explorer e prevalece sobre a cópia
++// ANSI, que pode conter '?'. Não cria um atalho que o usuário removeu.
++func atalhoPrecisaIcone(b []byte, alvo string) bool {
++	sessoes := dadosDoAtalho(b)
++	d, ok := sessoes["internetshortcut"]
++	if w, temW := sessoes["internetshortcut.w"]; temW {
++		if w.repetido {
++			return false
++		}
++		var valido bool
++		w.alvo, valido = decodificarAtalhoW(w.alvo)
++		if !valido {
++			return false
++		}
++		w.icone, valido = decodificarAtalhoW(w.icone)
++		if !valido {
++			return false
++		}
++		// Outros URLs válidos não podem apontar para programas diferentes.
++		for _, sec := range []string{"internetshortcut", "internetshortcut.a"} {
++			a := sessoes[sec]
++			if a.repetido {
++				return false
++			}
++			if p, v := urlLocalAtalho(a.alvo); v && !strings.EqualFold(p, normalizarCaminhoAtalho(alvo)) {
++				return false
++			}
++		}
++		d, ok = w, true
++	}
++	if !ok || d.repetido {
++		return false
++	}
++	p, ok := urlLocalAtalho(d.alvo)
++	n := normalizarCaminhoAtalho(alvo)
++	if !ok || !strings.EqualFold(p, n) || !strings.EqualFold(path.Base(n), "PadreQuevedo.exe") {
++		return false
++	}
++	return !strings.EqualFold(normalizarCaminhoAtalho(d.icone), n) || (d.indice != "" && d.indice != "0")
++}
++
++func conteudoAtalho(alvo string) []byte {
++	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(strings.ReplaceAll(alvo, "\\", "/"), "/")}
++	txt := "[InternetShortcut]\r\nURL=" + u.String() + "\r\nIconFile=" + alvo + "\r\nIconIndex=0\r\n"
++	// UTF-16LE com BOM: o shell lê corretamente os perfis com acentos.
++	w := utf16.Encode([]rune(txt))
++	b := make([]byte, 2+2*len(w))
++	b[0], b[1] = 0xff, 0xfe
++	for i, v := range w {
++		binary.LittleEndian.PutUint16(b[2+i*2:], v)
++	}
++	return b
++}
++
++// Substitui atomicamente apenas a entrada já existente, sem seguir links.
++func repararAtalhoNaPasta(pasta, alvo string) (bool, error) {
++	arq := filepath.Join(pasta, "Padre Quevedo.url")
++	st, err := os.Lstat(arq)
++	if os.IsNotExist(err) {
++		return false, nil
++	}
++	if err != nil {
++		return false, err
++	}
++	if !st.Mode().IsRegular() || st.Size() > 64<<10 {
++		return false, nil
++	}
++	b, err := os.ReadFile(arq)
++	if err != nil {
++		return false, err
++	}
++	if !atalhoPrecisaIcone(b, alvo) {
++		return false, nil
++	}
++	f, err := os.CreateTemp(pasta, ".pq-atalho-*.url")
++	if err != nil {
++		return false, err
++	}
++	defer os.Remove(f.Name())
++	if _, err = f.Write(conteudoAtalho(alvo)); err == nil {
++		err = f.Sync()
++	}
++	closeErr := f.Close()
++	if err != nil {
++		return false, err
++	}
++	if closeErr != nil {
++		return false, closeErr
++	}
++	// Se o usuário apagou ou trocou o atalho durante a operação, não recria.
++	atual, err := os.Lstat(arq)
++	if err != nil || !atual.Mode().IsRegular() || !os.SameFile(st, atual) || atual.Size() != st.Size() || !atual.ModTime().Equal(st.ModTime()) {
++		return false, nil
++	}
++	confirmado, err := os.ReadFile(arq)
++	if err != nil || !bytes.Equal(confirmado, b) {
++		return false, nil
++	}
++	if err = os.Rename(f.Name(), arq); err != nil {
++		return false, err
++	}
++	return true, nil
++}
+--- /dev/null
++++ b/exe/atalho_reparo_test.go
+@@ -0,0 +1,55 @@
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestReparoAtalho(t *testing.T) {
++	alvo := "C:\\Users\\João\\Jogo\\PadreQuevedo.exe"
++	velho := []byte("[InternetShortcut]\r\nURL=file:///C:/Users/Jo%C3%A3o/Jogo/PadreQuevedo.exe\r\nIconFile=C:\\Outro\\Installer.exe\r\nIconIndex=0\r\n")
++	if !atalhoPrecisaIcone(velho, alvo) {
++		t.Fatal("não detectou o ícone antigo")
++	}
++	novo := conteudoAtalho(alvo)
++	if atalhoPrecisaIcone(novo, alvo) {
++		t.Fatal("reparo não idempotente")
++	}
++	if atalhoPrecisaIcone(velho, "C:\\Outra\\PadreQuevedo.exe") {
++		t.Fatal("alteraria alvo diferente")
++	}
++	pasta := t.TempDir()
++	arq := filepath.Join(pasta, "Padre Quevedo.url")
++	if mudou, err := repararAtalhoNaPasta(pasta, alvo); mudou || err != nil {
++		t.Fatal("criou atalho ausente")
++	}
++	if err := os.WriteFile(arq, velho, 0644); err != nil {
++		t.Fatal(err)
++	}
++	if mudou, err := repararAtalhoNaPasta(pasta, alvo); !mudou || err != nil {
++		t.Fatal(mudou, err)
++	}
++	b, err := os.ReadFile(arq)
++	if err != nil || atalhoPrecisaIcone(b, alvo) {
++		t.Fatal("reparo incorreto", err)
++	}
++	if mudou, err := repararAtalhoNaPasta(pasta, alvo); mudou || err != nil {
++		t.Fatal("reescreveu atalho certo", err)
++	}
++}
++func TestAtalhoUnicodeExplorer(t *testing.T) {
++	alvo := "C:\\Users\\João\\Jogo\\PadreQuevedo.exe"
++	legado := []byte("[InternetShortcut]\r\nURL=file:///C:/Users/Jo?o/Jogo/PadreQuevedo.exe\r\nIconFile=C:\\Installer.exe\r\n[InternetShortcut.A]\r\nURL=file:///C:/Users/Jo?o/Jogo/PadreQuevedo.exe\r\n[InternetShortcut.W]\r\nURL=file:///C:/Users/Jo+AOM-o/Jogo/PadreQuevedo.exe\r\nIconFile=C:+AFw-Installer.exe\r\n")
++	if !atalhoPrecisaIcone(legado, alvo) {
++		t.Fatal("não detectou formato Unicode do Explorer")
++	}
++	if atalhoPrecisaIcone(legado, "C:\\Users\\Ana\\Jogo\\PadreQuevedo.exe") {
++		t.Fatal("não pode retargetar")
++	}
++	for _, s := range []string{"https://example.org/PadreQuevedo.exe", "file://servidor/C:/Users/Jo%C3%A3o/Jogo/PadreQuevedo.exe", "file:///C:/Users/Jo%C3%A3o/Jogo/PadreQuevedo.exe?arg=1"} {
++		if atalhoPrecisaIcone([]byte("[InternetShortcut]\nURL="+s+"\nIconFile=C:\\other.exe\n"), alvo) {
++			t.Fatalf("aceitou URL %s", s)
++		}
++	}
++}
