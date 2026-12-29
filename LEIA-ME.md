@@ -2,7 +2,7 @@
 
 Um programa de teste nosso, com uma cena sintética. **Não roda jogo nenhum** e não traz arquivo de jogo, DLL, instalador nem driver. Só para a RTX 4050; os comandos abaixo recusam qualquer outra placa.
 
-- Fonte: branch `fruki-runtime-original`, commit `3757e36c3ae4ae54a01757d84e9d8e58245dfd63`
+- Fonte: branch `fruki-runtime-original`, commit `803daf791f39a99196f44b2dbda017b3c59c8017`
 - Precisa: Windows 10 ou 11 de 64 bits, com o driver que já está lá. Nada a instalar, nem administrador.
 
 ## 1. Conferir
@@ -21,9 +21,10 @@ Para ver cabeçalho e dependências, quem já tiver o Visual Studio pode usar `d
 
     fruki.exe conferir saida --placa 4050 > conferir.txt
     fruki.exe ensaio telas --placa 4050 > ensaio.txt
+    fruki.exe transbordo --placa 4050 > transbordo.txt
     fruki.exe janela --placa 4050
 
-Os dois primeiros acabam sozinhos e têm de terminar em `CERTO`. No `ensaio`, não encostar no teclado. A `janela` fica aberta até fechar.
+Os três primeiros acabam sozinhos. `conferir` e `ensaio` têm de terminar em `CERTO`. O `transbordo` também, ou em `NÃO PROVADO` com o motivo, que não é defeito mas também não é prova. No `ensaio`, não encostar no teclado. A `janela` fica aberta até fechar.
 
 O que olhar, o que devolver e o que isto não prova: [TESTE-RTX4050.md](TESTE-RTX4050.md).
 
