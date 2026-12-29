@@ -1,6 +1,6 @@
 # O que falta para um jogo, e que fonte legítima existe
 
-A Fruki só usa interface com documentação pública. Esta lista diz o que falta para carregar um jogo de console e onde a documentação para. Nada aqui foi testado com jogo. Links reconferidos em 29/12/2026.
+A Fruki só usa interface com documentação pública. Esta lista diz o que falta para carregar um jogo de console e onde a documentação para. Nada aqui foi testado com jogo. Em 29/12/2026 a página de acesso da Microsoft foi relida e diz o mesmo; o documento da AMD não respondeu daqui e não foi reaberto.
 
 O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-Graphics-Samples](https://github.com/microsoft/DirectX-Graphics-Samples) (MIT, commit `6cbc15a`), compilados à parte e só para teste; não estão aqui. Por software:
 
