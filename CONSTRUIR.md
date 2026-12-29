@@ -32,11 +32,12 @@ Com as ferramentas da tabela, o mesmo commit dá o mesmo `fruki.exe`, byte a byt
 | `cargo test --release --locked -p fruki-d3d12 -p fruki --target x86_64-pc-windows-msvc` | tudo passa, no Windows, com um D3D12 qualquer |
 | `fruki.exe conferir saida` | última linha `CERTO`, código 0 |
 | `fruki.exe transbordo` | `CERTO`, código 0, numa placa com memória própria. Numa que divide a do PC: `NÃO PROVADO`, código 3 |
-| `fruki.exe interfaces pso` | `CERTO`, código 0. Num driver sem biblioteca de pipelines: `NÃO PROVADO`, código 3 |
+| `fruki.exe interfaces pso` | `CERTO`, código 0. Num driver sem biblioteca de pipelines, ou que recuse prioridade a um objeto do contrato: `NÃO PROVADO`, código 3 |
 | `fruki.exe device10` | `CERTO`, código 0. Num sistema sem `ID3D12Device10`: `NÃO PROVADO`, código 3 |
 | `prova/multithreading/aceitar.sh` | `CERTO`, código 0: 0 pontos diferentes nos três momentos, e 0 objetos da Fruki vivos. O que ele pede está no começo do arquivo; **só foi rodado no Linux**, com o Wine |
 | `fruki.exe dxgi` | `CERTO`, código 0 (abre janelas pequenas por alguns segundos) |
 | `fruki.exe medir medidas` | `CERTO`, código 0: o instrumento e a igualdade. Os tempos não têm certo nem errado. `NÃO MEDIDO`, código 3: pouca memória livre ou cargas diferentes |
+| `fruki.exe cache pso` | `CERTO`, código 0: cada caminho leu e criou o que devia. Os tempos não têm certo nem errado. `NÃO MEDIDO`, código 3: sem versão do driver ou sem biblioteca |
 | `fruki.exe teto tetos` | `CERTO`, código 0: os quatro lados fizeram o mesmo trabalho sob o teto. `NÃO MEDIDO`, código 3: não fizeram, uma oferta nunca chegou, ou a pressão não foi a combinada |
 | `fruki.exe ensaio telas` | última linha `CERTO`, código 0 (abre uma janela por alguns segundos) |
 

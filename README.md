@@ -144,14 +144,15 @@ Pedir a mesma tela duas vezes dá o mesmo objeto COM enquanto alguém o segura, 
 
 ### Cache de pipelines
 
-`app/src/cache.rs`, **desligado sem uma pasta**, e hoje só o `fruki.exe interfaces <pasta>` o liga. Guarda apenas pipelines da própria Fruki, criados por ele com shader nosso: o runtime não passa por ali, e nada de um programa carregado vai para o disco.
+`app/src/cache.rs`, **desligado sem uma pasta**, e hoje só os testes `interfaces <pasta>`, `medir` e `cache` o ligam. Guarda apenas pipelines da própria Fruki, criados por ele com shader nosso: o runtime não passa por ali, e nada de um programa carregado vai para o disco.
 
 - A chave do arquivo é a placa, a versão do driver e a da Fruki. Sem versão do driver não há cache. A de cada pipeline é o nome com a soma dos shaders, da assinatura e de todo o estado da descrição: mudou um deles, é outro pipeline. O que usa disposição de vértices ou saída de fluxo, que a soma não cobre, fica fora do cache; nada nosso usa. O Direct3D ainda recusa por conta própria o que for de outro driver, placa ou versão dele.
 - Arquivo de outra chave, cortado, estragado ou recusado pelo sistema nunca é erro: começa vazio e é trocado inteiro. A soma pega estrago, não má-fé.
 - Os bytes do nosso cache ficam presos à biblioteca do sistema (`fruki_d3d12::biblioteca`), e só somem quando ela sumir, mesmo que ele a segure além da nossa última referência.
 - O arquivo vai até 64 MB, com o cabeçalho, na escrita e na leitura. O que passaria disso é recusado antes de ser alocado, e o arquivo anterior fica.
 - Sem biblioteca no sistema, ou com cada leitura recusada, os pipelines são criados toda vez e nada mais muda.
-- O ganho de tempo **não foi medido** numa placa física.
+- **Até agora só custa.** Na RTX 4050 (driver 32.0.16.2147), três medições de `medir`: 1,6 a 1,9 ms sem o arquivo e 2,5 a 2,6 ms lendo dele, com o cache do próprio driver já cheio. O arquivo só valeria se o do driver sumisse e o nosso não: driver novo invalida os dois. Fica desligado.
+- `fruki.exe cache <pasta>` diz em que passo o tempo vai (ler, conferir, abrir a biblioteca, pedir, criar) e compara com criar direto, sem cache nenhum, que é a referência. Escreve `cache.csv` na pasta. Não mede o primeiro uso da vida de um pipeline.
 
 ## O que o runtime recusa
 
@@ -159,13 +160,25 @@ Interfaces além das de cima (`E_NOINTERFACE`), objetos divididos entre processo
 
 ## O que funciona e o que falta
 
-Por software quer dizer: provado no D3D12 emulado, sem placa física. A única placa física até agora:
+Por software quer dizer: provado no D3D12 emulado, sem placa física. A primeira placa física:
 
 | Placa | Programa | `conferir` | `ensaio` | `transbordo` |
 |---|---|---|---|---|
 | Intel Iris Xe (`8086:9a49`, divide a memória do PC), driver 32.0.101.7085, Windows 11 | o da `fruki-bancada-rtx4050`, commit `803daf7` | `CERTO`, 0 | `CERTO`, 0. VSync: 61 e 66 FPS ligado, 400 desligado | `NÃO PROVADO`, 3, como tem de ser: não há para onde transbordar |
 
-Só a cena sintética, com teclas e controle simulados: 400 FPS ali não dizem nada de jogo. **O que veio depois do `803daf7` ainda não rodou em placa física nenhuma**, e nenhuma placa com memória própria foi testada.
+Só a cena sintética, com teclas e controle simulados: 400 FPS ali não dizem nada de jogo. 
+
+A segunda, com memória própria: RTX 4050 Laptop, driver 621.47 (32.0.16.2147), Windows. Resultados informados por quem rodou:
+
+| Fonte | Comando | Resultado |
+|---|---|---|
+| `803daf7` | `conferir`, `transbordo`, `ensaio` | `CERTO`. 256 KiB foram para a RAM sob um teto de admissão de 64 KiB, voltaram idênticos e a reserva foi a zero |
+| `c229121` | `conferir`, `transbordo`, `ensaio` | `CERTO` |
+| `c229121` | `interfaces cache` | `ERRO` no lado do sistema, antes de chegar à Fruki: a premissa era do teste, e estava errada (abaixo) |
+| `b5a2d77` | `device10`, `dxgi` | `CERTO` |
+| `c84438f` | `medir`, três vezes | `CERTO`. Sem diferença entre com e sem o controlador que passe do ruído |
+
+O teste `interfaces` pedia prioridade de residência também para um pipeline e exigia que o sistema aceitasse. O contrato só muda a residência de blocos, recursos próprios, descritores e consultas; herdar `ID3D12Pageable` [não promete isso](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-makeresident). Agora cada objeto vai sozinho, com o código na saída, e a Fruki tem de responder o mesmo que o sistema em todos. Um dos quatro recusado pelo sistema dá `NÃO PROVADO`, com o nome dele. **O teste novo e o `cache` ainda não rodaram em placa física**: que o recusado foi o pipeline é a explicação provável, não medida.
 
 | Opção | Estado | Onde aparece |
 |---|---|---|
@@ -194,6 +207,7 @@ O que impede carregar um jogo: [INTERFACES.md](INTERFACES.md). Roteiro da primei
     fruki.exe device10            o ID3D12Device10 e a lista 8 no sistema e na Fruki, e o que ela recusa
     fruki.exe medir <pasta>       a mesma carga com e sem o controlador de memória, com os tempos e o ruído
     fruki.exe teto <pasta>        ofertas entregues no prazo sob um teto de memória inventado
+    fruki.exe cache <pasta>       onde vai o tempo de criar pipelines, com e sem o nosso cache
     fruki.exe janela              a cena com o menu: F9 e F10
 
 Como construir, com que versões, e o que tem de dar certo: [CONSTRUIR.md](CONSTRUIR.md).

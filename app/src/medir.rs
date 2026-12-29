@@ -76,7 +76,7 @@ pub fn certo(c: bool, o: &str) -> R<()> {
 
 /// O lado sem controlador: tudo na placa, e nada espera. O `NaPlaca` não serve,
 /// porque não diz como está o PC, e sem isso o adiantado nunca anda.
-struct Sem;
+pub struct Sem;
 impl Politica for Sem {
     fn colocar(&self, _: &Pedido, _: &dyn Fn() -> Conta) -> Option<Onde> {
         Some(Onde::Placa)

@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use fruki_d3d12::biblioteca;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -108,6 +109,20 @@ pub struct Cache {
     pub origem: Origem,
     pub lidos: u32,
     pub novos: u32,
+    pub etapas: Etapas,
+}
+
+/// Quanto levou cada passo, na ordem em que foi dado.
+#[derive(Default)]
+pub struct Etapas(pub Vec<(&'static str, Duration)>);
+
+impl Etapas {
+    pub fn medir<T>(&mut self, nome: &'static str, f: impl FnOnce() -> T) -> T {
+        let t = Instant::now();
+        let r = f();
+        self.0.push((nome, t.elapsed()));
+        r
+    }
 }
 
 impl Cache {
@@ -115,21 +130,22 @@ impl Cache {
     /// sistema segue sem cache. Quem usa pede os pipelines do mesmo jeito.
     pub fn abrir(disp: &ID3D12Device1, chave: Chave, pasta: &Path) -> Self {
         let caminho = chave.arquivo(pasta);
-        let lido = match ler(&caminho) {
-            Ok(a) => abrir(&chave, &a).map(<[u8]>::to_vec).map_err(|e| Origem::Recusado(e.to_owned())),
+        let mut etapas = Etapas::default();
+        let lido = match etapas.medir("ler o arquivo", || ler(&caminho)) {
+            Ok(a) => etapas.medir("conferir a soma", || abrir(&chave, &a).map(<[u8]>::to_vec)).map_err(|e| Origem::Recusado(e.to_owned())),
             Err(e) if e.kind() == ErrorKind::NotFound => Err(Origem::Novo),
             Err(e) => Err(Origem::Recusado(e.to_string())),
         };
         let codigo = |e: windows::core::Error| format!("{:#010x}", e.code().0);
-        let feito = lido.and_then(|d| biblioteca(disp, d).map_err(|e| Origem::Recusado(format!("o sistema recusou: {}", codigo(e)))));
+        let feito = lido.and_then(|d| etapas.medir("abrir a biblioteca", || biblioteca(disp, d)).map_err(|e| Origem::Recusado(format!("o sistema recusou: {}", codigo(e)))));
         let (bib, origem) = match feito {
             Ok(b) => (Some(b), Origem::Lido),
-            Err(o) => match biblioteca(disp, Vec::new()) {
+            Err(o) => match etapas.medir("abrir a biblioteca", || biblioteca(disp, Vec::new())) {
                 Ok(b) => (Some(b), o),
                 Err(e) => (None, Origem::Sem(codigo(e))),
             },
         };
-        Self { bib, chave, caminho, origem, lidos: 0, novos: 0 }
+        Self { bib, chave, caminho, origem, lidos: 0, novos: 0, etapas }
     }
 
     /// O pipeline guardado com este nome ou, na falta, o que `criar` fizer.
@@ -141,13 +157,13 @@ impl Cache {
     ) -> Result<ID3D12PipelineState> {
         let Some(bib) = &self.bib else { return criar() };
         // Falta, outra descrição ou driver que mudou de ideia: dá no mesmo.
-        if let Ok(p) = ler(bib, nome) {
+        if let Ok(p) = self.etapas.medir("pedir à biblioteca", || ler(bib, nome)) {
             self.lidos += 1;
             return Ok(p);
         }
-        let p = criar()?;
+        let p = self.etapas.medir("criar", criar)?;
         // SAFETY: objetos vivos do mesmo dispositivo. Não caber não é erro.
-        self.novos += u32::from(unsafe { bib.StorePipeline(nome, &p) }.is_ok());
+        self.novos += u32::from(self.etapas.medir("pôr na biblioteca", || unsafe { bib.StorePipeline(nome, &p) }).is_ok());
         Ok(p)
     }
 
@@ -158,13 +174,17 @@ impl Cache {
             if d.InputLayout.NumElements != 0 || d.StreamOutput.NumEntries != 0 {
                 return disp.CreateGraphicsPipelineState(d);
             }
-            self.pegar(&nome_g(nome, raiz, d), |b, n| b.LoadGraphicsPipeline(n, d), || disp.CreateGraphicsPipelineState(d))
+            let nome = self.etapas.medir("fazer o nome", || nome_g(nome, raiz, d));
+            self.pegar(&nome, |b, n| b.LoadGraphicsPipeline(n, d), || disp.CreateGraphicsPipelineState(d))
         }
     }
 
     pub fn computacao(&mut self, disp: &ID3D12Device1, nome: &str, raiz: &[u8], d: &D3D12_COMPUTE_PIPELINE_STATE_DESC) -> Result<ID3D12PipelineState> {
         // SAFETY: descrição viva durante as chamadas.
-        unsafe { self.pegar(&nome_c(nome, raiz, d), |b, n| b.LoadComputePipeline(n, d), || disp.CreateComputePipelineState(d)) }
+        unsafe {
+            let nome = self.etapas.medir("fazer o nome", || nome_c(nome, raiz, d));
+            self.pegar(&nome, |b, n| b.LoadComputePipeline(n, d), || disp.CreateComputePipelineState(d))
+        }
     }
 
     /// Escreve se houver novidade. Diz quantos bytes o driver deu. O que `ler`
@@ -320,6 +340,7 @@ mod provas {
     /// Um teste só: os passos dividem o dispositivo do sistema, que é um por placa.
     #[test]
     fn recusado_pelo_driver_segue_sem_cache_e_os_bytes_duram_o_que_a_biblioteca_dura() {
+        let _um = crate::interfaces::provas::UM_POR_VEZ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let pasta = std::env::temp_dir().join(format!("fruki-cache-{}", std::process::id()));
         let chave = Chave { placa: "teste".into(), driver: 1 };
         // Sobra de uma vez que não chegou ao fim.

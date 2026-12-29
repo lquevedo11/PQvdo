@@ -21,6 +21,8 @@ mod medir;
 #[cfg(windows)]
 mod painel;
 #[cfg(windows)]
+mod perfil_cache;
+#[cfg(windows)]
 mod placa;
 #[cfg(windows)]
 mod programa;
@@ -33,7 +35,7 @@ fn main() -> std::process::ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let qual = args.iter().position(|a| a == "--placa").map(|i| args.drain(i..args.len().min(i + 2)).nth(1).unwrap_or_default());
     #[cfg(windows)]
-    if matches!(args.first().map(String::as_str), Some("conferir" | "janela" | "ensaio" | "transbordo" | "interfaces" | "device10" | "dxgi" | "programa" | "medir" | "teto"))
+    if matches!(args.first().map(String::as_str), Some("conferir" | "janela" | "ensaio" | "transbordo" | "interfaces" | "device10" | "dxgi" | "programa" | "medir" | "teto" | "cache"))
         && let Err(e) = placa::escolher(qual.as_deref())
     {
         return conferir::sair(Err(e));
@@ -65,6 +67,8 @@ fn main() -> std::process::ExitCode {
         ["medir", pasta] => medir::rodar(pasta.as_ref()),
         #[cfg(windows)]
         ["teto", pasta] => teto::rodar(pasta.as_ref()),
+        #[cfg(windows)]
+        ["cache", pasta] => perfil_cache::rodar(pasta.as_ref()),
         ["--version"] => {
             println!("Fruki {}", env!("CARGO_PKG_VERSION"));
             std::process::ExitCode::SUCCESS
@@ -82,6 +86,7 @@ fn main() -> std::process::ExitCode {
                  fruki programa <exe>     abre um programa D3D12 de PC simples pela Fruki; diz o que falta se não der\n  \
                  fruki medir <pasta>      a mesma carga com e sem o controlador de memória, com os tempos e o ruído\n  \
                  fruki teto <pasta>       ofertas entregues no prazo sob um teto de memória inventado\n  \
+                 fruki cache <pasta>      onde vai o tempo de criar pipelines, com e sem o nosso cache\n  \
                  fruki --version\n\n\
                  --placa <parte do nome>  escolhe a placa; sem isto, a de maior desempenho",
                 env!("CARGO_PKG_VERSION")
