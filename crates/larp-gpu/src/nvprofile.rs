@@ -25,12 +25,11 @@
 //! - Writing the database needs administrator rights: NVAPI refuses
 //!   `NvAPI_DRS_SetSetting` to a user without them with
 //!   `NVAPI_INVALID_USER_PRIVILEGE` (-137, `nvapi_lite_common.h`), and the
-//!   game is not started as administrator. So the steps are also the
-//!   command `vodka.exe nvprofile` ([`command`]). If it exits with code 2,
-//!   run it once as administrator. At each start the game checks the same
-//!   setting ([`apply`]) and only writes it if needed.
+//!   game is not started as administrator. At each start the game checks the
+//!   setting ([`apply`]) and only writes it if needed: one start as
+//!   administrator is enough. Polar 0.3.7 has no command for it.
 //!
-//! Polar 0.3.7 also gives the program a folder of its own for the driver's
+//! With `LARP_DXCACHE_MB` Polar also gives the program a folder of its own for the driver's
 //! shader disk cache ([`CACHE_PATH`], [`own_cache`]), with a size limit. In the
 //! folder every program shares, one player's held 22.5 GB on a PC with 16 GB
 //! of memory. A folder somebody else named in the profile stays. Adapted from
@@ -66,9 +65,6 @@ const BIT: u32 = 0x4000_0000;
 /// the most it keeps, in MB (a DWORD).
 const CACHE_PATH: u32 = 0x0019_9FFF;
 const CACHE_MOST_MB: u32 = 0x00AC_8497;
-/// The limit without `LARP_DXCACHE_MB`: one of the sizes NVIDIA's own
-/// settings program offers.
-const CACHE_DEFAULT_MB: u32 = 10_240;
 /// The longest folder, in UTF-16 units, whose files' names still fit the driver's buffer.
 const CACHE_PATH_MOST: usize = 230;
 /// `NVDRS_SETTING_TYPE`: a string (0 is a DWORD).
@@ -196,7 +192,7 @@ pub struct Done {
 /// What [`own_cache`] found or did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cache {
-    /// `LARP_DXCACHE_MB=0`: the profile is left as it is.
+    /// `LARP_DXCACHE_MB` 0 or not set: the profile is left as it is.
     Off,
     /// The profile names a folder that is not ours: kept.
     Other(PathBuf),
@@ -323,13 +319,13 @@ pub(crate) fn cache_dir() -> Option<&'static Path> {
     CACHE_DIR.get()?.as_deref()
 }
 
-/// The limit asked with `LARP_DXCACHE_MB`; `None`: 0, no folder of our own.
+/// The limit asked with `LARP_DXCACHE_MB`; `None`: 0, as without it, no folder of our own:
+/// the players' own profiles already have the cache without a limit.
 /// The driver keeps next to nothing under 1 GB, so less is not taken.
 fn cache_most(asked: Option<&str>) -> Option<u32> {
     match asked.and_then(|v| v.trim().parse::<u32>().ok()) {
-        Some(0) => None,
+        None | Some(0) => None,
         Some(mb) => Some(mb.max(1024)),
-        None => Some(CACHE_DEFAULT_MB),
     }
 }
 
@@ -552,9 +548,9 @@ fn only_a_folder_nobody_else_named_becomes_ours() {
 }
 
 #[test]
-fn the_cache_limit_can_be_chosen_or_turned_off() {
-    assert_eq!(cache_most(None), Some(CACHE_DEFAULT_MB));
-    assert_eq!(cache_most(Some("x")), Some(CACHE_DEFAULT_MB));
+fn the_cache_is_left_alone_unless_a_limit_is_asked() {
+    assert_eq!(cache_most(None), None);
+    assert_eq!(cache_most(Some("x")), None);
     assert_eq!(cache_most(Some(" 5120 ")), Some(5_120));
     assert_eq!(cache_most(Some("5")), Some(1_024));
     assert_eq!(cache_most(Some("0")), None);
@@ -576,7 +572,7 @@ pub(crate) fn apply() {
         Err(Refused { why, status }) => tracing::warn!(
             why,
             "NVIDIA driver shader cache: still in the folder every program shares{}",
-            if status == INVALID_USER_PRIVILEGE { "; run `polar.exe nvprofile` as administrator once" } else { "" }
+            if status == INVALID_USER_PRIVILEGE { "; start the game as administrator once" } else { "" }
         ),
     };
     let setting = format_args!("{SETTING:#010x}");
@@ -602,7 +598,7 @@ pub(crate) fn apply() {
             bit = format_args!("{BIT:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
-             run `polar.exe nvprofile` as administrator once, or set \
+             start the game as administrator once, or set \
              it by hand in this program's profile (NVIDIA Profile Inspector)"
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
@@ -612,51 +608,5 @@ pub(crate) fn apply() {
             "NVIDIA driver profile: the shader heap setting could not be written; set it by hand in this program's \
              profile (NVIDIA Profile Inspector)"
         ),
-    }
-}
-
-/// `vodka.exe nvprofile`: [`ensure`], said in one line on standard output. The
-/// exit code: 0 the setting is set (now or before), 1 a step failed, 2 the
-/// write needs administrator rights, 3 nothing to do here (no NVIDIA
-/// driver settings).
-pub fn command() -> i32 {
-    let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
-    // The exit code with the cache's part said too.
-    let with_cache = |cache: Result<Cache, Refused>| match cache {
-        Ok(cache) => {
-            println!("NVIDIA driver shader cache: {cache}");
-            0
-        }
-        Err(Refused { why, status }) => {
-            println!("NVIDIA driver shader cache: still in the folder every program shares ({why})");
-            if status == INVALID_USER_PRIVILEGE { 2 } else { 1 }
-        }
-    };
-    match ensure() {
-        Outcome::NotHere(why) => {
-            println!("NVIDIA driver profile: nothing to set here ({why})");
-            3
-        }
-        Outcome::Set(now, cache) => {
-            println!("NVIDIA driver profile: the shader heap setting is set for {path} ({SETTING:#010x} = {now:#010x})");
-            with_cache(cache)
-        }
-        Outcome::Written(Done { added, before, now, cache }) => {
-            let profile = if added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
-            println!(
-                "NVIDIA driver profile: the shader heap setting written for {path}{profile} ({SETTING:#010x}: \
-                 {before:#010x} -> {now:#010x})"
-            );
-            with_cache(cache)
-        }
-        Outcome::Refused { why, needs_administrator } => {
-            if needs_administrator {
-                println!("NVIDIA driver profile: writing the shader heap setting needs administrator rights ({why})");
-                2
-            } else {
-                println!("NVIDIA driver profile: the shader heap setting could not be written ({why})");
-                1
-            }
-        }
     }
 }

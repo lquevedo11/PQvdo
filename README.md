@@ -26,7 +26,7 @@ Parte da 0.3.5-fg1; nada da 0.3.6 entrou aqui. **Ainda não foi testada no jogo.
 
 | Mudança | Onde | Chave que volta ao que era |
 | --- | --- | --- |
-| O cache de shaders da NVIDIA ganha uma pasta só da Polar (`%LOCALAPPDATA%\Polar\dxcache`), de até 10 GB | `nvprofile.rs`, `drivercache.rs` | `LARP_DXCACHE_MB=0`; outro número muda o limite |
+| O comando `nvprofile` saiu | `main.rs`, `nvprofile.rs` | não tem |
 | Geração de quadros DLSS: as chamadas ao Streamline e a apresentação da imagem não se cruzam mais, e ela desliga em ordem ao minimizar, trocar de janela ou mudar o tamanho | `streamline.rs`, `dlssfg.rs`, `host.rs` | não tem |
 | A geração DLSS não descarta mais o quadro anterior a cada pedido do jogo, só quando houve corte de câmera | `dlssfg.rs` | não tem |
 | O DLSS usa pelo menos 16 posições de amostra por ciclo, e 32 com Ray Reconstruction, como pede o manual da NVIDIA (antes, 8 em resolução cheia) | `dlss.rs` | `LARP_DLSS_JITTER_32=0` ou `1` fixa o mínimo em 16 ou 32 |
@@ -36,8 +36,8 @@ Parte da 0.3.5-fg1; nada da 0.3.6 entrou aqui. **Ainda não foi testada no jogo.
 | Duas paradas do próprio jogo deixam de fechá-lo (`+0x31f50` na abertura e `+0x2279daa`) | `crash.rs` | não tem |
 | O log avisa quando o driver da NVIDIA é da série 621 | `nvprofile.rs` | não tem |
 
-- O cache próprio precisa de `polar.exe nvprofile` aberto **uma vez como administrador, na mesma conta do Windows que joga**. A partida seguinte já usa a pasta nova e recompila os shaders. Se o perfil da NVIDIA já apontar para outra pasta, ela fica.
-- `LARP_DXCACHE_MB=0` não desfaz o que já foi gravado: para isso, apagar o perfil `larp` no NVIDIA Profile Inspector.
+- A Polar não mexe no cache de shaders da NVIDIA: `LARP_DXCACHE_MB` já vem em `0`, e vale o limite que está no perfil do jogador.
+- Ao abrir, ela ainda confere o ajuste `0x001ABC0F` (memória de shaders), sem o qual há relatos de queda. Se o log disser `the shader heap setting is not set`, basta abrir o jogo **uma vez como administrador**, ou marcar `0x40000000` nesse ajuste pelo NVIDIA Profile Inspector.
 - A correção da geração DLSS ataca uma causa possível da queda no driver: o log de um dos PCs trazia o aviso do Streamline de que `slDLSSGGetState` precisa andar junto com a apresentação. Quem fez a correção também não conseguiu reproduzir a queda, então só o jogo confirma.
 - Ficou de fora a leitura dos vértices do ray tracing direto do driver (0,26 GB a menos em 4K na VODKA Continued): mexe nos shaders e não havia placa NVIDIA para conferir a imagem.
 - Driver: nos relatos da VODKA Continued, 340 de 954 PCs com driver 621 caíram dentro dele, contra 5 de 75 com o 617. Ela recomenda o 617.42.

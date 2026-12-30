@@ -279,12 +279,6 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
-    /// Configure the NVIDIA shader heap for Polar.
-    /// Returns 0 on success, 1 on failure, 2 if administrator rights are
-    /// required, or 3 if no NVIDIA driver settings are available.
-    // VILauncher reports the hyphenated spelling (#668).
-    #[command(visible_alias = "nv-profile")]
-    Nvprofile,
 }
 
 impl Command {
@@ -479,11 +473,6 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
-        Command::Nvprofile => {
-            let status = larp_hle::nvprofile::command();
-            larp_core::logging::flush();
-            std::process::exit(status)
-        }
     }
 }
 
@@ -518,7 +507,6 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::error::ErrorKind;
 
     #[test]
     fn digest_flags_are_paired() {
@@ -562,7 +550,6 @@ mod tests {
             &["shader-key"],
             &["inspect", "game.exe"],
             &["config"],
-            &["nvprofile"],
             &["--version"],
             &["--help"],
             &["run", "--execute"],
@@ -593,26 +580,5 @@ mod tests {
         assert!(matches!(cli.command, Command::Translate {
             digests: None, profile: None, list: true, pipelines: true, ..
         }));
-    }
-
-    #[test]
-    fn nvprofile_answers_to_nv_profile_too() {
-        for name in ["nvprofile", "nv-profile"] {
-            let cli = Cli::try_parse_from(["polar", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(matches!(cli.command, Command::Nvprofile), "{name}");
-            let help = Cli::try_parse_from(["polar", name, "--help"]).err().expect("subcommand help");
-            assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
-            assert!(help.to_string().contains("Polar"), "{help}");
-        }
-        assert!(Cli::try_parse_from(["polar", "nv_profile"]).is_err());
-    }
-
-    #[test]
-    fn nvprofile_alias_is_visible_in_help() {
-        let help = Cli::try_parse_from(["polar", "--help"]).err().expect("top-level help");
-        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
-        let text = help.to_string();
-        assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
-        assert!(text.contains("nv-profile"), "{text}");
     }
 }
