@@ -30,12 +30,20 @@
 //!   run it once as administrator. At each start the game checks the same
 //!   setting ([`apply`]) and only writes it if needed.
 //!
+//! Polar 0.3.7 also gives the program a folder of its own for the driver's
+//! shader disk cache ([`CACHE_PATH`], [`own_cache`]), with a size limit. In the
+//! folder every program shares, one player's held 22.5 GB on a PC with 16 GB
+//! of memory. A folder somebody else named in the profile stays. Adapted from
+//! Tequila v0.6.0 (GPL-3.0-or-later), which has it from larp-more-better v0.8.0.
+//!
 //! Not known: whether a write takes effect in the process that made it
 //! (the driver may have read the profile already), so the line of a write
 //! says that the next start has it for certain. Nothing is done under Wine,
 //! whose driver has no such database, nor where the driver is not NVIDIA's.
 
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// NVAPI's driver settings functions, by their numbers for
 /// `nvapi_QueryInterface` (`nvapi_interface.h`).
@@ -53,6 +61,18 @@ const GET_SETTING: u32 = 0x73BF_8338;
 /// The setting and the bit of its value that is set.
 const SETTING: u32 = 0x001A_BC0F;
 const BIT: u32 = 0x4000_0000;
+
+/// The driver settings of its shader disk cache: the folder (a string) and
+/// the most it keeps, in MB (a DWORD).
+const CACHE_PATH: u32 = 0x0019_9FFF;
+const CACHE_MOST_MB: u32 = 0x00AC_8497;
+/// The limit without `LARP_DXCACHE_MB`: one of the sizes NVIDIA's own
+/// settings program offers.
+const CACHE_DEFAULT_MB: u32 = 10_240;
+/// The longest folder, in UTF-16 units, whose files' names still fit the driver's buffer.
+const CACHE_PATH_MOST: usize = 230;
+/// `NVDRS_SETTING_TYPE`: a string (0 is a DWORD).
+const WSTRING: u32 = 3;
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
@@ -94,6 +114,23 @@ struct Application {
 struct Value {
     dword: u32,
     rest: [u8; 4096],
+}
+
+impl Value {
+    /// The value as a string: up to the first zero unit.
+    fn text(&self) -> String {
+        let first = [self.dword as u16, (self.dword >> 16) as u16];
+        let rest = self.rest.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+        let units: Vec<u16> = first.into_iter().chain(rest).take(2048).take_while(|&unit| unit != 0).collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    fn set_text(&mut self, units: &Text) {
+        self.dword = u32::from(units[0]) | u32::from(units[1]) << 16;
+        for (out, unit) in self.rest.chunks_exact_mut(2).zip(&units[2..]) {
+            out.copy_from_slice(&unit.to_le_bytes());
+        }
+    }
 }
 
 /// `NVDRS_SETTING_V1` (packed to 4, which these fields are without it).
@@ -151,11 +188,38 @@ pub struct Done {
     /// The setting's value in the profile before, and now.
     pub before: u32,
     pub now: u32,
+    /// The folder of the driver's shader disk cache. A failure there does not
+    /// undo the setting above.
+    cache: Result<Cache, Refused>,
+}
+
+/// What [`own_cache`] found or did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Cache {
+    /// `LARP_DXCACHE_MB=0`: the profile is left as it is.
+    Off,
+    /// The profile names a folder that is not ours: kept.
+    Other(PathBuf),
+    /// Our folder and limit were there already.
+    Own(PathBuf),
+    /// They were written; the next start has them for certain.
+    Written(PathBuf),
+}
+
+impl std::fmt::Display for Cache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Cache::Off => write!(f, "left as it is (LARP_DXCACHE_MB=0)"),
+            Cache::Other(dir) => write!(f, "in a folder the profile already named, kept: {}", dir.display()),
+            Cache::Own(dir) => write!(f, "in this program's own folder: {}", dir.display()),
+            Cache::Written(dir) => write!(f, "moved to this program's own folder, from the next start on: {}", dir.display()),
+        }
+    }
 }
 
 /// Why [`write`] did not finish: the step, and NVAPI's status where a call
 /// refused (0 otherwise).
-struct Refused {
+pub struct Refused {
     why: String,
     status: i32,
 }
@@ -249,6 +313,91 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
     if status == 0 { Ok(()) } else { Err(Refused { why: format!("{call}: status {status}"), status }) }
 }
 
+/// The folder this program's profile named when this process read it: where
+/// the driver keeps its cache, for `crate::drivercache`.
+static CACHE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// The driver's shader cache folder by this program's profile; `None`: the
+/// folder every program shares.
+pub(crate) fn cache_dir() -> Option<&'static Path> {
+    CACHE_DIR.get()?.as_deref()
+}
+
+/// The limit asked with `LARP_DXCACHE_MB`; `None`: 0, no folder of our own.
+/// The driver keeps next to nothing under 1 GB, so less is not taken.
+fn cache_most(asked: Option<&str>) -> Option<u32> {
+    match asked.and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(0) => None,
+        Some(mb) => Some(mb.max(1024)),
+        None => Some(CACHE_DEFAULT_MB),
+    }
+}
+
+/// What is to be done with the cache's settings in the profile (`now`: folder
+/// and limit), where ours are `ours` and `most`: `None` a folder that is not
+/// ours, else whether something is to be written.
+fn cache_change(now: (Option<&str>, Option<u32>), ours: &str, most: u32) -> Option<bool> {
+    match now.0 {
+        Some(dir) if !dir.eq_ignore_ascii_case(ours) => None,
+        dir => Some(dir.is_none() || now.1 != Some(most)),
+    }
+}
+
+/// The profile's value of the setting `id`; `None` where it has none.
+fn value(api: &Api, session: Handle, profile: Handle, id: u32) -> Result<Option<Box<Setting>>, Refused> {
+    let mut setting = zeroed::<Setting>();
+    setting.version = crate::reflex::version::<Setting>();
+    // SAFETY: the session, the profile and an out structure.
+    match unsafe { (api.get_setting)(session, profile, id, &mut *setting) } {
+        0 => Ok(Some(setting)),
+        SETTING_NOT_FOUND => Ok(None),
+        status => Err(Refused { why: format!("NvAPI_DRS_GetSetting({id:#010x}): status {status}"), status }),
+    }
+}
+
+/// The cache folder the profile names, if it names one.
+fn cache_folder(api: &Api, session: Handle, profile: Handle) -> Result<Option<String>, Refused> {
+    Ok(value(api, session, profile, CACHE_PATH)?
+        .filter(|setting| setting.kind == WSTRING)
+        .map(|setting| setting.current.text())
+        .filter(|dir| !dir.is_empty()))
+}
+
+/// Gives the program a folder of its own for the driver's shader disk cache,
+/// with a limit, unless the profile names another folder already.
+fn own_cache(api: &Api, session: Handle, profile: Handle, folder: Option<&str>) -> Result<Cache, Refused> {
+    let Some(most) = cache_most(std::env::var("LARP_DXCACHE_MB").ok().as_deref()) else { return Ok(Cache::Off) };
+    let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
+    let dir = PathBuf::from(local).join("Polar").join("dxcache");
+    let ours = dir.to_str().ok_or("the cache folder's path is not text")?;
+    // The driver takes a folder on a local drive only, and a short enough one.
+    if ours.as_bytes().get(1) != Some(&b':') || ours.encode_utf16().count() > CACHE_PATH_MOST {
+        return Err(format!("the driver cannot keep its cache in {ours}").into());
+    }
+    let limit = value(api, session, profile, CACHE_MOST_MB)?.filter(|s| s.kind == 0).map(|s| s.current.dword);
+    let Some(change) = cache_change((folder, limit), ours, most) else {
+        return Ok(Cache::Other(folder.unwrap_or_default().into()));
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("making {ours}: {e}"))?;
+    if !change {
+        return Ok(Cache::Own(dir));
+    }
+    let mut path = zeroed::<Setting>();
+    path.version = crate::reflex::version::<Setting>();
+    (path.id, path.kind) = (CACHE_PATH, WSTRING);
+    path.current.set_text(&*text(ours).ok_or("the cache folder's path does not fit an NVAPI string")?);
+    let mut limit = zeroed::<Setting>();
+    limit.version = crate::reflex::version::<Setting>();
+    (limit.id, limit.current.dword) = (CACHE_MOST_MB, most);
+    for setting in [&mut path, &mut limit] {
+        // SAFETY: the session, the profile and the setting.
+        ok(unsafe { (api.set_setting)(session, profile, &mut **setting) }, "NvAPI_DRS_SetSetting (shader cache)")?;
+    }
+    // SAFETY: the session.
+    ok(unsafe { (api.save_settings)(session) }, "NvAPI_DRS_SaveSettings (shader cache)")?;
+    Ok(Cache::Written(dir))
+}
+
 /// Has the bit in the setting of this program's profile (the module's
 /// comment), through `api`.
 fn write(api: &Api) -> Result<Done, Refused> {
@@ -299,6 +448,11 @@ fn write(api: &Api) -> Result<Done, Refused> {
         ok(found, "NvAPI_DRS_FindApplicationByName")?;
     }
 
+    // Before anything is written or refused: the driver of this run has the
+    // folder as it is now.
+    let folder = cache_folder(api, session.handle, profile);
+    let _ = CACHE_DIR.set(folder.as_ref().ok().and_then(|dir| dir.as_ref()).map(PathBuf::from));
+
     let mut setting = zeroed::<Setting>();
     setting.version = crate::reflex::version::<Setting>();
     // SAFETY: the session, the profile and an out structure.
@@ -322,15 +476,17 @@ fn write(api: &Api) -> Result<Done, Refused> {
         // SAFETY: the session.
         ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
     }
-    Ok(Done { added, before, now })
+    // Last, and saved apart: where it fails, the setting above is in place.
+    let cache = folder.and_then(|dir| own_cache(api, session.handle, profile, dir.as_deref()));
+    Ok(Done { added, before, now, cache })
 }
 
 /// What [`ensure`] found or did.
 pub enum Outcome {
     /// No NVAPI driver settings here (Wine, another card's driver): why.
     NotHere(String),
-    /// The bit was in the profile already: the setting's value.
-    Set(u32),
+    /// The bit was in the profile already: the setting's value, and the cache's folder.
+    Set(u32, Result<Cache, Refused>),
     /// The bit was written.
     Written(Done),
     /// A step failed: why, and whether it was refused for want of
@@ -354,7 +510,7 @@ pub fn ensure() -> Outcome {
         Err(why) => return Outcome::NotHere(why),
     };
     match write(&api) {
-        Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
+        Ok(Done { added: false, before, now, cache }) if before == now => Outcome::Set(now, cache),
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
     }
@@ -365,24 +521,82 @@ fn gpu_tests_leave_the_driver_profile_alone() {
     assert!(matches!(ensure(), Outcome::NotHere(why) if why == "driver profile changes disabled in GPU tests"));
 }
 
+/// The drivers whose own crash with frame generation is known: 621.xx, in
+/// hundredths ([`crate::dlss::driver_version`]).
+fn crashing_driver(version: u32) -> bool {
+    version / 100 == 621
+}
+
+#[test]
+fn only_the_621_drivers_are_named() {
+    assert!(crashing_driver(62_147) && crashing_driver(62_101));
+    assert!(!crashing_driver(61_742) && !crashing_driver(62_200));
+}
+
+#[test]
+fn a_cache_folder_goes_through_a_setting_whole() {
+    let mut value = zeroed::<Value>();
+    for dir in [r"C:\Users\João\AppData\Local\Polar\dxcache", "C", ""] {
+        value.set_text(&*text(dir).unwrap());
+        assert_eq!(value.text(), dir);
+    }
+}
+
+#[test]
+fn only_a_folder_nobody_else_named_becomes_ours() {
+    let ours = r"C:\Users\a\AppData\Local\Polar\dxcache";
+    assert_eq!(cache_change((None, None), ours, 10_240), Some(true));
+    assert_eq!(cache_change((Some(ours), Some(5_120)), ours, 10_240), Some(true));
+    assert_eq!(cache_change((Some(&ours.to_uppercase()), Some(10_240)), ours, 10_240), Some(false));
+    assert_eq!(cache_change((Some(r"D:\cache"), None), ours, 10_240), None);
+}
+
+#[test]
+fn the_cache_limit_can_be_chosen_or_turned_off() {
+    assert_eq!(cache_most(None), Some(CACHE_DEFAULT_MB));
+    assert_eq!(cache_most(Some("x")), Some(CACHE_DEFAULT_MB));
+    assert_eq!(cache_most(Some(" 5120 ")), Some(5_120));
+    assert_eq!(cache_most(Some("5")), Some(1_024));
+    assert_eq!(cache_most(Some("0")), None);
+}
+
 /// Before the host device is made: the setting is in this program's driver
 /// profile from here on (the module's comment). What was found or done is
 /// said in one line; a failure leaves the steps to the user.
 pub(crate) fn apply() {
+    if let Some(version) = crate::dlss::driver_version().filter(|&v| crashing_driver(v)) {
+        tracing::warn!(
+            driver = format_args!("{}.{:02}", version / 100, version % 100),
+            "NVIDIA driver: the 621 drivers often end the game inside nvwgf2umx.dll while frames are generated; \
+             617.42 does so much less often (VODKA Continued's reports: 340 of 954 PCs against 5 of 75)"
+        );
+    }
+    let log_cache = |cache: Result<Cache, Refused>| match cache {
+        Ok(cache) => tracing::info!("NVIDIA driver shader cache: {cache}"),
+        Err(Refused { why, status }) => tracing::warn!(
+            why,
+            "NVIDIA driver shader cache: still in the folder every program shares{}",
+            if status == INVALID_USER_PRIVILEGE { "; run `polar.exe nvprofile` as administrator once" } else { "" }
+        ),
+    };
     let setting = format_args!("{SETTING:#010x}");
     match ensure() {
         Outcome::NotHere(why) => tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here"),
-        Outcome::Set(now) => {
+        Outcome::Set(now, cache) => {
             tracing::info!(%setting, value = format_args!("{now:#010x}"), "NVIDIA driver profile: the shader heap setting is set");
+            log_cache(cache);
         }
-        Outcome::Written(Done { added, before, now }) => tracing::info!(
-            %setting,
-            before = format_args!("{before:#010x}"),
-            now = format_args!("{now:#010x}"),
-            program_added_to_profile = added.then_some(PROFILE),
-            "NVIDIA driver profile: the shader heap setting was written for this program; the driver may have read \
-             the profile before this, the next start has it for certain"
-        ),
+        Outcome::Written(Done { added, before, now, cache }) => {
+            tracing::info!(
+                %setting,
+                before = format_args!("{before:#010x}"),
+                now = format_args!("{now:#010x}"),
+                program_added_to_profile = added.then_some(PROFILE),
+                "NVIDIA driver profile: the shader heap setting was written for this program; the driver may have read \
+                 the profile before this, the next start has it for certain"
+            );
+            log_cache(cache);
+        }
         Outcome::Refused { why, needs_administrator: true } => tracing::warn!(
             %setting,
             bit = format_args!("{BIT:#010x}"),
@@ -407,22 +621,33 @@ pub(crate) fn apply() {
 /// driver settings).
 pub fn command() -> i32 {
     let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
+    // The exit code with the cache's part said too.
+    let with_cache = |cache: Result<Cache, Refused>| match cache {
+        Ok(cache) => {
+            println!("NVIDIA driver shader cache: {cache}");
+            0
+        }
+        Err(Refused { why, status }) => {
+            println!("NVIDIA driver shader cache: still in the folder every program shares ({why})");
+            if status == INVALID_USER_PRIVILEGE { 2 } else { 1 }
+        }
+    };
     match ensure() {
         Outcome::NotHere(why) => {
             println!("NVIDIA driver profile: nothing to set here ({why})");
             3
         }
-        Outcome::Set(now) => {
+        Outcome::Set(now, cache) => {
             println!("NVIDIA driver profile: the shader heap setting is set for {path} ({SETTING:#010x} = {now:#010x})");
-            0
+            with_cache(cache)
         }
-        Outcome::Written(Done { added, before, now }) => {
+        Outcome::Written(Done { added, before, now, cache }) => {
             let profile = if added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
             println!(
                 "NVIDIA driver profile: the shader heap setting written for {path}{profile} ({SETTING:#010x}: \
                  {before:#010x} -> {now:#010x})"
             );
-            0
+            with_cache(cache)
         }
         Outcome::Refused { why, needs_administrator } => {
             if needs_administrator {

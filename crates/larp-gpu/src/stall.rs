@@ -178,6 +178,36 @@ pub(crate) fn pipeline_note(what: Doing, key: usize) -> Option<Noted> {
     (after_s() != 0).then(|| doing(what, key as u64))
 }
 
+/// Polar 0.3.7: the threads that are binding a pipeline or waiting to, for the
+/// crash report: thread, what, and the PSO's address. Runs in the fault
+/// handler: plain loads, no lock and no allocation. Nothing is noted with
+/// `LARP_STALL_S=0`.
+pub fn pipelines_in_use(say: &mut dyn FnMut(u32, &'static str, u64)) {
+    for s in &SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)] {
+        let what = match Doing::from(s.what.load(Relaxed)) {
+            Doing::SetPipelineState => "SetPipelineState",
+            Doing::FirstBindWait => "FirstBindWait",
+            _ => continue,
+        };
+        say(s.thread.load(Relaxed), what, s.arg.load(Relaxed));
+    }
+}
+
+#[test]
+fn a_bind_under_way_is_named_until_it_ends() {
+    let named = || {
+        let mut found = false;
+        pipelines_in_use(&mut |thread, what, key| {
+            found |= (thread, what, key) == (thread_id(), "SetPipelineState", 0x5af3);
+        });
+        found
+    };
+    let note = doing(Doing::SetPipelineState, 0x5af3);
+    assert!(named());
+    drop(note);
+    assert!(!named());
+}
+
 #[cfg(test)]
 pub(crate) fn observe_slot() -> impl Fn() -> (Doing, u64) + Send {
     let s = slot().expect("test thread needs a stall slot");

@@ -341,6 +341,10 @@ fn in_driver_cache(path: &str, resolved: Option<&str>) -> bool {
 }
 
 fn cache_dir() -> Option<std::path::PathBuf> {
+    // Polar 0.3.7: the profile can name a folder of this program's own.
+    if let Some(dir) = crate::nvprofile::cache_dir() {
+        return Some(dir.to_path_buf());
+    }
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("NVIDIA").join("DXCache"))
 }
 

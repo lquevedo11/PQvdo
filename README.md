@@ -15,6 +15,21 @@ A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 
 
 O passo a passo está no LEIA-ME de cada zip. As somas SHA-256 estão em [Polar-0.3.5-SHA256SUMS.txt](programas/Polar-0.3.5-SHA256SUMS.txt) e, arquivo por arquivo, no [manifesto](programas/Polar-0.3.5-manifesto.json).
 
+## 0.3.7 (em desenvolvimento, só código)
+
+Parte da 0.3.5-fg1. **Ainda não foi compilada nem testada no jogo.** Os programas da tabela acima são da 0.3.5. Vai sair em dois pacotes: Raptor Lake (Intel) e Zen 3 (Ryzen).
+
+| Mudança | Onde | Chave que volta ao que era |
+| --- | --- | --- |
+| O cache de shaders da NVIDIA ganha uma pasta só da Polar (`%LOCALAPPDATA%\Polar\dxcache`), de até 10 GB | `nvprofile.rs`, `drivercache.rs` | `LARP_DXCACHE_MB=0`; outro número muda o limite |
+| O registro da queda diz quais threads estavam ligando um pipeline, e qual | `stall.rs`, `crash.rs` | não tem |
+| Duas paradas do próprio jogo deixam de fechá-lo (`+0x31f50` na abertura e `+0x2279daa`) | `crash.rs` | não tem |
+| O log avisa quando o driver da NVIDIA é da série 621 | `nvprofile.rs` | não tem |
+
+- O cache próprio precisa de `polar.exe nvprofile` aberto **uma vez como administrador, na mesma conta do Windows que joga**. A partida seguinte já usa a pasta nova e recompila os shaders. Se o perfil da NVIDIA já apontar para outra pasta, ela fica.
+- `LARP_DXCACHE_MB=0` não desfaz o que já foi gravado: para isso, apagar o perfil `larp` no NVIDIA Profile Inspector.
+- Driver: nos relatos da VODKA Continued, 340 de 954 PCs com driver 621 caíram dentro dele, contra 5 de 75 com o 617. Ela recomenda o 617.42.
+
 ## 0.3.5-fg1: ajuste da geração de quadros
 
 Este ramo, `polar-0.3.5-fg1`, é a 0.3.5 publicada (`29ac23f`) mais **um commit**. Ainda **não foi testado no jogo**. Fica fora do catálogo do launcher, e a 0.3.5 não muda.
