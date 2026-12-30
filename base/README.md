@@ -1,6 +1,6 @@
 # Base: o que um programa do GDK chama primeiro
 
-`XGameRuntimeInit`, `XGameRuntimeFeature`, `XError`, `XThread` e `XSystem`: 17 funções e os 2 tipos de retorno, das folhas de [docs.xbox.com](https://docs.xbox.com/reference/system/gc-reference-system-toc) lidas em 30/12/2026. Serve a quem compila a fonte contra `fruki_base.h`. Um programa **já compilado** ainda não chega nela, e nada está ligado ao `fruki.exe`.
+`XGameRuntimeInit`, `XGameRuntimeFeature`, `XError`, `XThread` e `XSystem`: 18 funções e os 2 tipos de retorno, das folhas de [docs.xbox.com](https://docs.xbox.com/reference/system/gc-reference-system-toc) lidas em 30/12/2026. Serve a quem compila a fonte contra `fruki_base.h`. Um programa **já compilado** ainda não chega nela, e nada está ligado ao `fruki.exe`.
 
 **O que as folhas dizem da ligação.** A [de `XGameRuntimeInitializeWithOptions`](https://docs.xbox.com/reference/system/xgameruntimeinit/functions/xgameruntimeinitializewithoptions) explica: a `xgameruntime.lib` fica dentro do programa e, ao iniciar, carrega a **`xgameruntime.dll`**, conferindo a versão de cada interface. O nome da DLL é público, portanto. O que ela exporta, e como a `.lib` lhe pede as interfaces e as versões, não é.
 
