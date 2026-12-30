@@ -3,6 +3,7 @@
 //   prova <pasta> gravar           grava sem parar, dizendo cada geração confirmada (para ser derrubado)
 //   prova <pasta> conferir <n>     depois da queda: geração inteira, e n ou mais nova
 #include "fruki_salvos.h"
+#include "fruki_base.h"
 #include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,7 +122,7 @@ static void sincrono(const char* pasta) {
     DA(XGameSaveGetRemainingQuota(p, &resta), 0x8924010C);
     DA(XGameSaveSubmitBlobWrite(u, "a", x, 1), E_GS_HANDLE_EXPIRED);
     DA(XGameSaveEnumerateBlobInfo(c, nullptr, [](const XGameSaveBlobInfo*, void*) { return true; }), E_GS_HANDLE_EXPIRED);
-    XGameSaveCloseContainer(c); DA(XGameSaveCreateUpdate(c, "", &u), 0x8924010C);
+    XGameSaveCloseUpdate(u); XGameSaveCloseContainer(c); DA(XGameSaveCreateUpdate(c, "", &u), 0x8924010C);
     CONFERE(contar(q, nullptr) == 2);
     XGameSaveCloseProvider(q); XGameSaveCloseProvider(p2);
     puts("sincrono OK");
@@ -179,7 +180,23 @@ static void assincrono() {
 int main(int n, char** v) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (n < 2) return 2;
-    if (n == 2) { sincrono(v[1]); assincrono(); puts("FRUKI_SALVOS_OK"); return 0; }
+    if (n == 2) {
+        // Tudo sob o `base`: cada alça criada é fechada, e só as inválidas são erro.
+        static std::atomic<int> abertas{0}, criadas{0}, invalidas{0};
+        fruki_salvos_observar(fruki_base_alca, fruki_base_erro);
+        DA(XGameRuntimeInitialize(), S_OK);
+        XSystemHandleTrack([](XSystemHandle a, XSystemHandleType t, XSystemHandleCallbackReason r, void*) {
+            CONFERE(a && (t == GameSaveProvider || t == GameSaveContainer || t == GameSaveUpdate) && XSystemIsHandleValid(a) == (r == Created));
+            abertas += r == Created ? 1 : -1; criadas += r == Created;
+        }, nullptr);
+        XErrorSetCallback([](HRESULT hr, const char*, void*) { CONFERE(hr == E_GAMERUNTIME_INVALID_HANDLE); invalidas++; return true; }, nullptr);
+        sincrono(v[1]); assincrono();
+        printf("%d alcas, %d ficaram abertas, %d invalidas\n", criadas.load(), abertas.load(), invalidas.load());
+        CONFERE(criadas > 20 && abertas == 0 && invalidas > 0);
+        XGameRuntimeUninitialize(); DA(XGameRuntimeInitialize(), S_OK);
+        puts("FRUKI_SALVOS_OK");
+        return 0;
+    }
     XGameSaveProviderHandle p; DA(fruki_salvos_configurar(v[1], quem, nullptr), S_OK); DA(XGameSaveInitializeProvider(U1, SCID, false, &p), S_OK);
     auto d = ler(p, "Q"); long g = d.empty() ? 0 : atol(d[0].second.c_str());
     if (!strcmp(v[2], "gravar")) for (;;) {

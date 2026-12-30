@@ -39,6 +39,8 @@ typedef bool CALLBACK XGameSaveBlobInfoCallback(const XGameSaveBlobInfo* info, v
 
 // Nossas, para o anfitrião. `quem` devolve 0 para um usuário que não conhece.
 HRESULT fruki_salvos_configurar(const char* raiz, uint64_t (*quem)(XUserHandle, void*), void* contexto) noexcept;
+// Alças criadas e fechadas, e alça inválida: para o `base`, fruki_salvos_observar(fruki_base_alca, fruki_base_erro).
+void fruki_salvos_observar(void (*ao_mudar)(void* alca, uint32_t tipo, uint32_t motivo), void (*ao_errar)(HRESULT erro, const char* mensagem)) noexcept;
 HRESULT fruki_salvos_tamanho(XGameSaveContainerHandle container, const char** blobNames, uint32_t* countOfBlobs, size_t* blobsSize) noexcept;
 
 HRESULT XGameSaveInitializeProvider(XUserHandle requestingUser, const char* configurationId, bool syncOnDemand, XGameSaveProviderHandle* provider) noexcept;

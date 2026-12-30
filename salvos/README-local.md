@@ -30,4 +30,4 @@ As 6 funções de [XPersistentLocalStorage](https://docs.xbox.com/reference/syst
 
 ## Provas
 
-As dos [salvos](README.md#provas), mais `prova-local <pasta vazia, caminho inteiro>`. Em 30/12/2026, Linux e Windows x64 por Wine: a conta com arquivos e pastas surgindo e sumindo no meio, com ligação para fora e com a pasta apagada; e 300 vezes resposta e cancelamento ao mesmo tempo, com um só valendo. ASan, UBSan e TSan limpos. **Falta** Windows real.
+As dos [salvos](README.md#provas), mais `prova-local <pasta vazia, caminho inteiro>`. Em 30/12/2026, Linux e Windows x64 por Wine: a conta com arquivos e pastas surgindo e sumindo no meio, com ligação para fora e com a pasta apagada; e 300 vezes resposta e cancelamento ao mesmo tempo, com um só valendo. ASan, UBSan e TSan sem nada nosso. **Falta** Windows real.

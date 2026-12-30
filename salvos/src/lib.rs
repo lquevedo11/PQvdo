@@ -107,8 +107,45 @@ impl Estado {
     }
 }
 
+/// Os números de `XSystemHandleType`.
+const RECIPIENTE: u32 = 2;
+const PROVEDOR: u32 = 3;
+const ATUALIZACAO: u32 = 4;
+
+pub type AoMudarAlca = extern "C" fn(alca: Alca, tipo: u32, motivo: u32);
+pub type AoErrar = extern "C" fn(erro: i32, mensagem: *const c_char);
+static OBSERVADOR: Mutex<(Option<AoMudarAlca>, Option<AoErrar>)> = Mutex::new((None, None));
+
+fn observador() -> (Option<AoMudarAlca>, Option<AoErrar>) {
+    *OBSERVADOR.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Do anfitrião, antes de o programa rodar: quem quer saber de alças criadas (0) e fechadas (1), e de alça inválida.
+/// São chamados sem trava nossa na mão. No `base`: `fruki_base_alca` e `fruki_base_erro`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fruki_salvos_observar(ao_mudar: Option<AoMudarAlca>, ao_errar: Option<AoErrar>) {
+    *OBSERVADOR.lock().unwrap_or_else(PoisonError::into_inner) = (ao_mudar, ao_errar);
+}
+
 fn responder(r: Result<(), Falha>) -> i32 {
-    r.err().map_or(0, |f| f.0 as i32)
+    let erro = r.err().map_or(0, |f| f.0 as i32);
+    if erro == Falha::ALCA.0 as i32
+        && let Some(f) = observador().1
+    {
+        f(erro, c"XGameSave: alça que não existe ou já foi fechada".as_ptr());
+    }
+    erro
+}
+
+/// Fechar nula não é nada; fechar uma que não existe é erro do programa.
+fn fechar(alca: Alca, tipo: u32, tirou: bool) {
+    if tirou {
+        if let Some(f) = observador().0 {
+            f(alca, tipo, 1);
+        }
+    } else if !alca.is_null() {
+        responder(Err(Falha::ALCA));
+    }
 }
 
 unsafe fn texto<'a>(p: *const c_char) -> Result<&'a [u8], Falha> {
@@ -120,11 +157,14 @@ unsafe fn texto_ou_vazio<'a>(p: *const c_char) -> &'a [u8] {
 }
 
 /// A saída fica nula em caso de erro, como as folhas pedem.
-unsafe fn entregar(saida: *mut Alca, r: impl FnOnce() -> Result<u64, Falha>) -> i32 {
+unsafe fn entregar(saida: *mut Alca, tipo: u32, r: impl FnOnce() -> Result<u64, Falha>) -> i32 {
     if saida.is_null() {
         return Falha::ARGUMENTO.0 as i32;
     }
     let r = r();
+    if let (Ok(n), Some(f)) = (&r, observador().0) {
+        f(*n as Alca, tipo, 0);
+    }
     unsafe { saida.write(r.as_ref().map_or(0, |n| *n) as Alca) };
     responder(r.map(drop))
 }
@@ -167,7 +207,7 @@ pub unsafe extern "C" fn fruki_salvos_configurar(raiz: *const c_char, quem: Opti
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn XGameSaveInitializeProvider(usuario: Alca, scid: *const c_char, _sync_on_demand: bool, saida: *mut Alca) -> i32 {
     unsafe {
-        entregar(saida, || {
+        entregar(saida, PROVEDOR, || {
             let scid = texto(scid)?;
             if usuario.is_null() || !guid(scid) {
                 return Err(Falha::ARGUMENTO);
@@ -201,7 +241,8 @@ pub unsafe extern "C" fn XGameSaveInitializeProvider(usuario: Alca, scid: *const
 
 #[unsafe(no_mangle)]
 pub extern "C" fn XGameSaveCloseProvider(provedor: Alca) {
-    estado().provedores.remove(&(provedor as u64));
+    let tirou = estado().provedores.remove(&(provedor as u64)).is_some();
+    fechar(provedor, PROVEDOR, tirou);
 }
 
 /// # Safety
@@ -289,7 +330,7 @@ pub unsafe extern "C" fn XGameSaveEnumerateContainerInfoByName(provedor: Alca, p
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn XGameSaveCreateContainer(provedor: Alca, nome: *const c_char, saida: *mut Alca) -> i32 {
     unsafe {
-        entregar(saida, || {
+        entregar(saida, RECIPIENTE, || {
             let nome = texto(nome)?;
             nome_certo(nome)?;
             let mut e = estado();
@@ -303,7 +344,8 @@ pub unsafe extern "C" fn XGameSaveCreateContainer(provedor: Alca, nome: *const c
 
 #[unsafe(no_mangle)]
 pub extern "C" fn XGameSaveCloseContainer(recipiente: Alca) {
-    estado().recipientes.remove(&(recipiente as u64));
+    let tirou = estado().recipientes.remove(&(recipiente as u64)).is_some();
+    fechar(recipiente, RECIPIENTE, tirou);
 }
 
 /// # Safety
@@ -415,7 +457,7 @@ pub unsafe extern "C" fn XGameSaveReadBlobData(recipiente: Alca, nomes: *const *
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn XGameSaveCreateUpdate(recipiente: Alca, exibido: *const c_char, saida: *mut Alca) -> i32 {
     unsafe {
-        entregar(saida, || {
+        entregar(saida, ATUALIZACAO, || {
             let exibido = texto(exibido)?.to_vec();
             let mut e = estado();
             let (_, r) = e.recipiente(recipiente)?;
@@ -489,5 +531,6 @@ pub extern "C" fn XGameSaveSubmitUpdate(atualizacao: Alca) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn XGameSaveCloseUpdate(atualizacao: Alca) {
-    estado().atualizacoes.remove(&(atualizacao as u64));
+    let tirou = estado().atualizacoes.remove(&(atualizacao as u64)).is_some();
+    fechar(atualizacao, ATUALIZACAO, tirou);
 }

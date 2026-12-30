@@ -33,6 +33,7 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 | `DXGIGetDebugInterface1` | documentação pública do DXGI | recusado com o nome |
 | `XGameSave`, os salvos | [docs.xbox.com](https://docs.xbox.com/reference/system/xgamesave/xgamesave_members) | [`salvos/`](salvos/README.md): pronta para quem compila a fonte; um programa já compilado ainda não chega nela |
 | `XPersistentLocalStorage`, o armazenamento local | [docs.xbox.com](https://docs.xbox.com/reference/system/xpersistentlocalstorage/xpersistentlocalstorage_members) | [`salvos/`](salvos/README-local.md): idem |
+| Iniciar, erros, threads e sistema do GDK | [docs.xbox.com](https://docs.xbox.com/reference/system/xgameruntimeinit/xgameruntimeinit_members) | [`base/`](base/README.md): idem |
 | Outras partes do GDK para PC (entrada, usuário) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |
 | Reflex e Frame Generation | os SDKs públicos da NVIDIA, com a licença deles | nada escrito; Frame Gen ainda precisa de profundidade e vetores de movimento, que só o jogo tem |
 
@@ -134,7 +135,7 @@ Em novembro de 2026 a Microsoft abriu folhas de várias famílias do console. O 
 |---|---|---|
 | **Direct3D 12 do Xbox (`d3d12_x`)**: tabelas, estruturas, funções próprias | a Microsoft entrega o GDK com as extensões do Xbox [só a parceiros licenciados](https://github.com/microsoft/GDK), e a documentação dessas APIs gráficas [fica sob NDA](https://learn.microsoft.com/en-us/gaming/gdk/docs/gdk-dev/development-downloads/access-resources). Há [exemplos públicos](https://github.com/microsoft/Xbox-GDK-Samples) (MIT) que rodam no console: mostram a fonte que chama a API, mas incluem `d3d12_xs.h` e `gxdk.h`, que não vêm no repositório (commit `b1e77b6`) | **bloqueia**: sem as tabelas não há como responder ao programa |
 | **Shaders já compilados para o console** | o conjunto de instruções RDNA 2 [é público](https://www.amd.com/system/files/TechDocs/rdna2-shader-instruction-set-architecture.pdf); o invólucro, os metadados e a ligação com os recursos não são | **bloqueia**: dá para ler a instrução, não para saber a que recurso ela se refere |
-| Bibliotecas de sistema do console | [parte tem folha pública](contratos/CONTRATOS.md); o nome da DLL e a forma de exportar, não | bloqueia o carregamento |
+| Bibliotecas de sistema do console | [parte tem folha pública](contratos/CONTRATOS.md); a forma de exportar, não; o nome da DLL, só o da `xgameruntime.dll` | bloqueia o carregamento |
 | Pacote e proteção do jogo | - | **fora do projeto**: a Fruki não abre, não contorna e não procura caminho |
 
 Observar o jogo do dono por fora (o que aparece na tela, tempos, memória, FPS) é autorizado e serve para **comparar qualidade**. Não dá as tabelas nem o invólucro dos shaders.

@@ -4,11 +4,13 @@ A `XPersistentLocalStorage`, na mesma biblioteca, está em [README-local.md](REA
 
 As 27 funções de [XGameSave](https://docs.xbox.com/reference/system/xgamesave/xgamesave_members) (as outras duas folhas são os tipos dos retornos), escritas das folhas públicas, lidas em 30/12/2026. O cabeçalho do GDK não foi aberto: a licença dele só serve a título de Windows.
 
-**O que não é.** Quem compila a fonte contra `fruki_salvos.h` usa hoje. Um programa **já compilado** não: as folhas dizem `xgameruntime.lib`, e não o que essa biblioteca pede ao sistema (DLL, função, número). Nada foi ligado ao carregador nem ao `fruki.exe`, nem rodou com jogo ou console. Não há nuvem, conta nem direito de uso: é disco local.
+**O que não é.** Quem compila a fonte contra `fruki_salvos.h` usa hoje. Um programa **já compilado** não: a `xgameruntime.lib` que vai dentro dele carrega a `xgameruntime.dll`, e o que uma pede à outra [não é público](../base/README.md). Nada foi ligado ao carregador nem ao `fruki.exe`, nem rodou com jogo ou console. Não há nuvem, conta nem direito de uso: é disco local.
 
 ## O anfitrião
 
 Antes de o programa rodar: `fruki_salvos_configurar(raiz, quem, contexto)`. `quem` recebe a alça de usuário do programa e devolve um número fixo dele, ou 0. A Fruki não inventa usuário: sem isto, ou com 0, abrir dá `E_GS_NO_ACCESS`. Cada par usuário e SCID tem a sua pasta, com formato nosso; a pasta da Microsoft não é lida nem escrita.
+
+Quem usa o [`base`](../base/README.md) passa as funções dele a `fruki_salvos_observar`, e as alças daqui entram no `XSystemHandleTrack`.
 
 As funções `Async` usam o `XAsync` e as filas da libHttpClient (MIT), que o módulo `http` já traz.
 
