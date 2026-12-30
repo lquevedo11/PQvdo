@@ -64,7 +64,9 @@ fn main() -> std::process::ExitCode {
         #[cfg(windows)]
         ["dxgi"] => dxgi::rodar(),
         #[cfg(windows)]
-        ["programa", exe] => programa::rodar(exe.as_ref()),
+        ["programa", exe] => programa::rodar(exe.as_ref(), None),
+        #[cfg(windows)]
+        ["programa", exe, "efeitos", pasta] => programa::rodar(exe.as_ref(), Some(pasta.as_ref())),
         #[cfg(windows)]
         ["dependencias", exe] => dependencias::rodar(exe.as_ref(), false),
         #[cfg(windows)]
@@ -90,6 +92,7 @@ fn main() -> std::process::ExitCode {
                  fruki device10           exercita o ID3D12Device10 e a lista de comandos 8 no sistema e na Fruki\n  \
                  fruki dxgi               abre janelas e apresenta pelo DXGI, no sistema e na Fruki, e compara\n  \
                  fruki programa <exe>     abre um programa D3D12 de PC simples pela Fruki; diz o que falta se não der\n  \
+                 fruki programa <exe> efeitos <pasta>  o mesmo, com a FidelityFX oficial da AMD que está na pasta\n  \
                  fruki dependencias <exe> [nomes]  conta as bibliotecas que ele declara, só lendo o arquivo\n  \
                  fruki medir <pasta>      a mesma carga com e sem o controlador de memória, com os tempos e o ruído\n  \
                  fruki teto <pasta>       ofertas entregues no prazo sob um teto de memória inventado\n  \

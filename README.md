@@ -9,6 +9,7 @@ Runtime próprio para programas Direct3D 12. **Protótipo: não roda jogo nenhum
 | `carregador/` | leitor e mapeador de módulos PE x64 | runtime |
 | `d3d12/` | objetos COM com a disposição pública do `d3d12.h`, e o apresentador com o painel | runtime |
 | `entrada/` | controles: o que é do menu, o que é do jogo, e nunca os dois | runtime |
+| `efeitos/` | confere os pedidos à FidelityFX e os passa às DLLs oficiais da AMD, que não estão aqui ([como](INTERFACES.md#fidelityfx)) | runtime |
 | `app/` | `fruki.exe`: conferência, janela e menu | runtime |
 | `prova/` | a cena de teste, em C++ e HLSL nossos | runtime |
 
@@ -228,6 +229,7 @@ O que impede carregar um jogo: [INTERFACES.md](INTERFACES.md). O que fazer a seg
     fruki.exe interfaces [pasta]  o ID3D12Device1 no sistema e na Fruki, com os mesmos códigos e bytes
     fruki.exe device10            o ID3D12Device10 e a lista 8 no sistema e na Fruki, e o que ela recusa
     fruki.exe medir <pasta>       a mesma carga com e sem o controlador de memória, com os tempos e o ruído
+    fruki.exe programa <exe> efeitos <pasta>  abre um programa que usa a FidelityFX, com as DLLs oficiais da AMD da pasta
     fruki.exe dependencias <exe> [nomes]  conta as bibliotecas que um executável declara; não o mapeia nem as carrega
     fruki.exe teto <pasta>        ofertas entregues no prazo sob um teto de memória inventado
     fruki.exe cache <pasta>       onde vai o tempo de criar pipelines, com e sem o nosso cache

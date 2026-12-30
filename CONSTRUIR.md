@@ -28,11 +28,12 @@ Com as ferramentas da tabela, o mesmo commit dá o mesmo `fruki.exe`, byte a byt
 
 | Comando | Tem de dar |
 |---|---|
-| `cargo test --release --locked -p fruki-core -p fruki-contrato -p fruki-carregador -p fruki-entrada` | tudo passa, em qualquer sistema (depois do `fazer.sh`: o carregador é provado com o módulo) |
-| `cargo test --release --locked -p fruki-carregador -p fruki-d3d12 -p fruki --target x86_64-pc-windows-msvc` | tudo passa, no Windows, com um D3D12 qualquer. A prova do TLS diz o que ficou incompleto; no Windows, rodada com o argumento `windows` e o `tls_crt.exe` ao lado, nada pode ficar |
+| `cargo test --release --locked -p fruki-core -p fruki-contrato -p fruki-carregador -p fruki-entrada -p fruki-efeitos` | tudo passa, em qualquer sistema (depois do `fazer.sh`: o carregador é provado com o módulo) |
+| `cargo test --release --locked -p fruki-carregador -p fruki-d3d12 -p fruki-efeitos -p fruki --target x86_64-pc-windows-msvc` | tudo passa, no Windows, com um D3D12 qualquer. A prova do TLS diz o que ficou incompleto; no Windows, rodada com o argumento `windows` e o `tls_crt.exe` ao lado, nada pode ficar |
 | `fruki.exe dependencias gerado/tls.bin nomes` | `kernel32.dll` presente, `prova.dll` não comprovada, código 0 |
 | `fruki.exe programa excecoes_crt.exe`, feito como diz `prova/excecoes_crt.cpp` | `__except: 1`, depois `ERRO` com o limite, código 1 |
 | `fruki.exe programa tls_crt.exe`, feito como diz `prova/tls_crt.cpp` | `161 threads, 160 destrutores, 0 erros`, código 0 |
+| `fruki.exe programa efeitos.exe efeitos <pasta>`, feito como diz `prova/efeitos.cpp`, com o [`Kits/FidelityFX` do commit `7539ae8`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX) (2.4.0); a pasta é o `signedbin` | `CERTO`, código 0, e as mesmas somas do `efeitos.exe` sozinho |
 | `fruki.exe conferir saida` | última linha `CERTO`, código 0 |
 | `fruki.exe transbordo` | `CERTO`, código 0, numa placa com memória própria. Numa que divide a do PC: `NÃO PROVADO`, código 3 |
 | `fruki.exe interfaces pso` | `CERTO`, código 0. Num driver sem biblioteca de pipelines, ou que recuse prioridade a um bloco ou recurso: `NÃO PROVADO`, código 3 |

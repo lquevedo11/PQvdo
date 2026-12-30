@@ -1,0 +1,9 @@
+[package]
+name = "fruki-efeitos"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "A FidelityFX API de PC, entregue pelas DLLs oficiais da AMD"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_LibraryLoader"] }

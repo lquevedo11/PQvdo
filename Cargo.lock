@@ -10,6 +10,7 @@ dependencies = [
  "fruki-contrato",
  "fruki-core",
  "fruki-d3d12",
+ "fruki-efeitos",
  "fruki-entrada",
  "windows",
 ]
@@ -40,6 +41,13 @@ dependencies = [
  "fruki-core",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "fruki-efeitos"
+version = "0.2.0-dev"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

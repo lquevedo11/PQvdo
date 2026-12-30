@@ -6,7 +6,7 @@ A ordem é a da importância. **A parte 1 decide se há jogo; a parte 2 não a s
 
 ## Direção
 
-Decidida pelo dono do projeto: **o alvo é o Xbox**, com Direct3D 12 nativo e código só da Fruki. Hustler, Suspect, Tequila e Vodka servem de norte pelo que as notas públicas deles descrevem; nenhum código, binário ou tabela deles entra aqui. É uma decisão de desenho, e não diz que algo já funcione.
+Decidida pelo dono do projeto: **o alvo é o Xbox**, com Direct3D 12 nativo e código só da Fruki. Hustler, Suspect, Tequila e Vodka servem de norte pelo que as notas públicas deles descrevem; nenhum código, binário ou tabela deles entrou aqui. É uma decisão de desenho, e não diz que algo já funcione.
 
 "Nativo" quer dizer que os comandos vão para o Direct3D 12 do Windows. A Fruki não redesenha a cena: quem a desenha é o programa.
 
@@ -102,7 +102,8 @@ Importação adiada continua recusada com os nomes. `GetProcAddress` e a identid
 - mais interfaces ou bancadas de D3D12 de PC sem um programa autorizado que precise delas;
 - adivinhar tabelas do `d3d12_xs.h`, ou responder com as de PC;
 - traduzir shader do console sem documentação do invólucro;
-- abrir pacote, contornar proteção, usar material vazado ou código de outros ports.
+- abrir pacote, contornar proteção, usar material vazado;
+- pôr aqui componente de outro projeto, a não ser que a documentação não baste e que a licença pública e a proveniência dele estejam conferidas, com o aviso que a licença pede. Até hoje nenhum entrou.
 
 ## Ordem
 

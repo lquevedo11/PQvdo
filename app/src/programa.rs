@@ -54,6 +54,9 @@ fn dono(dll: &str, f: Nome) -> Option<u64> {
         // que não conhece os nossos objetos.
         ("d3d12.dll" | "dxgi.dll", Nome::Texto(f)) => fruki_d3d12::nomes(f),
         ("dxgi.dll", Nome::Ordinal(_)) => None,
+        // Nunca a que estiver por perto: só as conferidas, se o usuário deu a pasta.
+        (fruki_efeitos::DLL, Nome::Texto(f)) => fruki_efeitos::nomes(f),
+        (fruki_efeitos::DLL, Nome::Ordinal(_)) => None,
         ("xinput1_4.dll", Nome::Texto("XInputGetState") | Nome::Ordinal(2)) => Some(fruki_entrada::xinput_get_state as *const c_void as u64),
         ("kernel32.dll", Nome::Texto("ExitProcess")) => Some(fim as *const c_void as u64),
         ("kernel32.dll" | "ntdll.dll", Nome::Texto("RtlPcToFileHeader")) => Some(de_que_modulo as *const c_void as u64),
@@ -63,8 +66,9 @@ fn dono(dll: &str, f: Nome) -> Option<u64> {
 }
 
 /// O programa roda com os direitos de quem chamou: só um em que se confia.
-pub fn rodar(exe: &Path) -> ExitCode {
+pub fn rodar(exe: &Path, efeitos: Option<&Path>) -> ExitCode {
     let feito = || {
+        efeitos.map_or(Ok(()), fruki_efeitos::abrir)?;
         let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
         fruki_d3d12::usar_politica(|| Box::new(Admissao::nova(256 << 20, 0)));
         let modulo = Modulo::carregar(&bytes, dono).map_err(|e| e.to_string())?;

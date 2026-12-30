@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["contrato", "carregador", "d3d12", "entrada", "app", "nucleo"]
+members = ["contrato", "carregador", "d3d12", "entrada", "efeitos", "app", "nucleo"]
 
 [workspace.package]
 version = "0.2.0-dev"
@@ -13,6 +13,7 @@ fruki-core = { path = "nucleo" }
 fruki-carregador = { path = "carregador" }
 fruki-d3d12 = { path = "d3d12" }
 fruki-entrada = { path = "entrada" }
+fruki-efeitos = { path = "efeitos" }
 windows = "=0.62.2"
 windows-core = "=0.62.2"
 

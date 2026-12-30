@@ -61,6 +61,33 @@ Que a recusa vem antes de haver memória está em teste (`carregador/src/mapa.rs
 
 As dos dois primeiros grupos já são do Windows: o `programa` as pede a ele, e a Fruki não as refaz. Os limites do carregador valem aqui também: o que ele não lê (.NET, importação adiada) sai como `ERRO`.
 
+## FidelityFX
+
+`fruki.exe programa <exe> efeitos <pasta>` atende os programas de PC que importam a [FidelityFX API](https://gpuopen.com/manuals/fidelityfx_sdk/getting-started/ffx-api/) da `amd_fidelityfx_loader_dx12.dll`. Quem calcula é a DLL oficial da AMD, por cima do Direct3D 12 da Fruki. Sem a pasta, as funções ficam faltando, com o nome, mesmo que haja uma DLL ao lado.
+
+| | |
+|---|---|
+| Versão | [SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0), commit `7539ae8`. Só carregam as duas DLLs do `signedbin` dela com o SHA-256 escrito em `efeitos/src/dll.rs`; outra versão é recusada até ser provada |
+| Funções | `ffxCreateContext(contexto, descritor, memória)`, `ffxDestroyContext(contexto, memória)`, `ffxQuery`, `ffxDispatch` e `ffxConfigure(contexto, descritor)`; devolvem 32 bits, zero é certo |
+| Descritor | tipo de 64 bits e ponteiro para o próximo. A Fruki lê a corrente inteira antes de a passar |
+| Aceitos | só o aumento de imagem: criar, consultas, imagem, máscara de reatividade e ajustes, com o backend de Direct3D 12, a versão escolhida e a versão dos cabeçalhos |
+| Recusados, com o motivo no terminal | geração de quadros, redutor de ruído, cache de radiância, Vulkan, **Xbox**, funções de alocação do programa, tipo desconhecido e corrente em círculo. O programa recebe o código da própria API: 2, ou 6 sem descritor |
+| Licença | o `license.md` da SDK põe os cabeçalhos e o `signedbin` da 2.4.0 sob a MIT; redistribuir pede só o aviso. Mesmo assim nada da AMD está aqui: os números e a disposição foram escritos por nós a partir dos cabeçalhos, e `prova/efeitos.cpp` os confere contra eles |
+
+**Provado por software**, com um programa nosso e os cabeçalhos oficiais: as versões 3.1.6 e 2.3.4 do FSR, escolhidas uma a uma, de 320x180 para 640x360, com quatro quadros cada. A imagem sai igual, byte a byte, com o Direct3D 12 do sistema e com o da Fruki, e a no máximo 1/255 da cena esperada. Não sobra objeto nenhum.
+
+**Não provado:** placa física, HDR, movimento, a máscara de reatividade, e o FSR 4, que a AMD não ofereceu à placa emulada.
+
+### O que falta para o Xbox
+
+Os cabeçalhos públicos dizem que o Xbox existe na API, e pouco mais: o número `FFX_API_BACKEND_ID_XBOX`, separado do Direct3D 12 de PC, e a compilação com o GDK. As quatro funções e o cabeçalho dos descritores são comuns; que o binário do console os use sem mudança **não está provado**. Falta receber, com o GDK:
+
+1. os descritores do backend do Xbox e a versão da SDK usada: o repositório público não os traz;
+2. o que são, no console, o dispositivo, a lista de comandos e os recursos que vão nesses descritores. É o [bloqueio](#o-bloqueio-que-permanece) do `d3d12_xs.h`: sem ele a Fruki não os sabe passar à DLL de PC;
+3. que efeitos o programa pede. Aqui só há o aumento de imagem.
+
+Por isso o nome da biblioteca do console não é aceito como se fosse a de PC, e o número do Xbox é recusado.
+
 ## TLS do módulo
 
 O Windows só dá um bloco de TLS por thread a quem ele mesmo carregou, e não há função pública para pedir um. O `fruki.exe` então reserva o começo do bloco **dele** e o empresta ao módulo, com o índice dele. O Windows continua criando e soltando os blocos; a Fruki copia o modelo do módulo em cada thread nova e repassa os avisos. Nenhum bloco de outra DLL é tocado, e o TEB não é lido.
