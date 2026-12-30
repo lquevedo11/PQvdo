@@ -1,8 +1,10 @@
-//! `XGameSave` por cima de uma pasta nossa, com as assinaturas publicadas em docs.xbox.com.
+//! `XGameSave` por cima de uma pasta nossa, com as assinaturas publicadas em docs.xbox.com, e, em `local`,
+//! a `XPersistentLocalStorage`.
 //!
 //! As alças são números que nunca se repetem, e não ponteiros: usar uma já fechada dá erro, não memória solta.
 
 mod loja;
+pub mod local;
 
 use loja::{Falha, Loja, Mudancas, Resumo};
 use std::collections::HashMap;

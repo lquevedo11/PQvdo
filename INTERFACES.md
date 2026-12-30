@@ -32,6 +32,7 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 | Camada de depuração (`D3D12GetDebugInterface`) | [documentação pública](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-d3d12getdebuginterface) | controladores de configuração de Debug e DRED do sistema; detalhes abaixo |
 | `DXGIGetDebugInterface1` | documentação pública do DXGI | recusado com o nome |
 | `XGameSave`, os salvos | [docs.xbox.com](https://docs.xbox.com/reference/system/xgamesave/xgamesave_members) | [`salvos/`](salvos/README.md): pronta para quem compila a fonte; um programa já compilado ainda não chega nela |
+| `XPersistentLocalStorage`, o armazenamento local | [docs.xbox.com](https://docs.xbox.com/reference/system/xpersistentlocalstorage/xpersistentlocalstorage_members) | [`salvos/`](salvos/README-local.md): idem |
 | Outras partes do GDK para PC (entrada, usuário) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |
 | Reflex e Frame Generation | os SDKs públicos da NVIDIA, com a licença deles | nada escrito; Frame Gen ainda precisa de profundidade e vetores de movimento, que só o jogo tem |
 
