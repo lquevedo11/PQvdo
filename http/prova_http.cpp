@@ -4,6 +4,9 @@
 #include <cctype>
 #include <iostream>
 #include <stdexcept>
+#if defined(FRUKI_LOOPBACK_ONLY)
+#include "fruki_loopback_guard.h"
+#endif
 #if HC_PLATFORM == HC_PLATFORM_GDK
 #include <XGameRuntimeInit.h>
 #endif
@@ -33,9 +36,52 @@ void ok(const fruki::RespostaHttp& r, unsigned status) {
     exigir(SUCCEEDED(r.resultado_async) && SUCCEEDED(r.erro_rede) && r.status == status, "status/transporte divergente");
     exigir(r.tentativas == 1, "contagem de tentativas divergente");
 }
+#if defined(FRUKI_LOOPBACK_ONLY)
+// Na `armadilha` ninguém pode bater: quem confere é o servidor. Tudo o que aqui
+// se passa à biblioteca aponta para este PC, mesmo que o guard falhasse.
+void so_local(fruki::Http& cliente, const std::string& base, const std::string& armadilha) {
+    for (const char* rota : {"/redir", "/redir-fora"}) {
+        const auto r = cliente.solicitar({"GET", base + rota, {}, {}});
+        ok(r, 302);
+        exigir(!cabecalho(r, "Location").empty(), "302 sem Location");
+    }
+    std::cout << "PASS 302 not followed\n";
+
+    const auto proxy = "http://127.0.0.1:" + armadilha;
+    // No Win32, esta versão da libHttpClient não liga a chamada pública ao WinHTTP:
+    // recusa tudo, até o vazio, e a função que o remendo altera nem é alcançada.
+    for (const char* p : {proxy.c_str(), "", static_cast<const char*>(nullptr)})
+        exigir(HCSetGlobalProxy(p) == E_NOTIMPL, "proxy nao recusado");
+    ok(cliente.solicitar({"GET", base + "/texto", {{"X-Fruki-Prova", "teste"}}, {}}), 200);
+    std::cout << "PASS proxy refused\n";
+
+    for (const std::string& url : {
+        "http://localhost:" + armadilha + "/", "http://127.1:" + armadilha + "/", "http://2130706433:" + armadilha + "/",
+        "http://0x7f.0.0.1:" + armadilha + "/", "http://[::1]:" + armadilha + "/", "https://127.0.0.1:" + armadilha + "/",
+        "HTTP://127.0.0.1:" + armadilha + "/", "http://a@127.0.0.1:" + armadilha + "/",
+        "http://127.0.0.1:" + armadilha + "@localhost:" + armadilha + "/", "http://127.0.0.1:" + armadilha,
+        "http://127.0.0.1:" + armadilha + "/a?b", "http://127.0.0.1:" + armadilha + "/%2e", "http://127.0.0.1:" + armadilha + "/a#b"}) {
+        HRESULT hr = S_OK;
+        try { const auto r = cliente.solicitar({"GET", url, {}, {}}); hr = FAILED(r.resultado_async) ? r.resultado_async : r.erro_rede; }
+        // A própria biblioteca recusa algumas ao guardar a URL.
+        catch (const std::runtime_error& e) { hr = std::string(e.what()).find("SetUrl") != std::string::npos ? E_INVALIDARG : S_OK; }
+        if (hr != E_INVALIDARG) throw std::runtime_error("URL nao recusada: " + url);
+    }
+    // As de fora só se perguntam ao guard, nunca à biblioteca.
+    for (const char* url : {static_cast<const char*>(nullptr), "", "http://192.0.2.1:80/", "http://10.0.0.1:80/", "http://exemplo.invalid:80/",
+        "http://127.0.0.1.exemplo.invalid:80/", "http://127.0.0.10:80/", "http://127.0.0.1:0/", "http://127.0.0.1:65536/", "http://127.0.0.1:/"})
+        exigir(!FrukiLoopbackOnlyUrl(url), "guard aceitou URL de fora");
+    std::cout << "PASS other URLs refused\n";
+}
+#endif
 }
 int main(int argc, char** argv) {
     try {
+#if defined(FRUKI_LOOPBACK_ONLY)
+        // Aqui há mais um argumento, no fim: a porta em que ninguém pode bater.
+        exigir(argc > 2, "uso: prova-http-local PORTA_LOOPBACK [sem-timeout] PORTA_PROIBIDA");
+        const std::string armadilha = argv[--argc];
+#endif
         // O WinHTTP do Wine 9 não cumpre o tempo limite: lá este caso fica por provar.
         const bool sem_timeout = argc == 3 && std::string(argv[2]) == "sem-timeout";
         if (argc != 2 && !sem_timeout) throw std::runtime_error("uso: prova-http PORTA_LOOPBACK [sem-timeout]");
@@ -102,6 +148,9 @@ int main(int argc, char** argv) {
         exigir(SUCCEEDED(retry.resultado_async) && SUCCEEDED(retry.erro_rede) && retry.status == 200 &&
             retry.tentativas == 2 && corpo(retry) == "recuperado", "retry nao confirmou duas tentativas");
         std::cout << "PASS retry 503 to 200\n";
+#if defined(FRUKI_LOOPBACK_ONLY)
+        so_local(cliente, base, armadilha);
+#endif
         cliente.encerrar();
         // Uma segunda vida da biblioteca comprova que a inicialização não ficou presa.
         fruki::Http novamente;

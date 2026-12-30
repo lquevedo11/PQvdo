@@ -45,9 +45,9 @@ fn sha256(b: &[u8]) -> String {
 }
 
 /// O pacote inteiro é o do manifesto, ou nada roda.
-fn conferir_pacote(aqui: &Path) -> Result<(), String> {
+pub fn conferir_pacote(aqui: &Path, executaveis: &[&str]) -> Result<(), String> {
     let m = fs::read_to_string(aqui.join("MANIFESTO-SHA256.txt")).map_err(|e| format!("MANIFESTO-SHA256.txt: {e}"))?;
-    let mut faltam = vec!["provar.exe", "prova-http.exe", "prova-dxr.exe", "fruki.exe", "efeitos.exe"];
+    let mut faltam = executaveis.to_vec();
     for l in m.lines().filter(|l| !l.starts_with('#')) {
         let (certo, nome) = l.split_once("  ").ok_or("MANIFESTO-SHA256.txt: linha estranha")?;
         let b = fs::read(aqui.join(nome)).map_err(|e| format!("{nome}: {e}"))?;
@@ -59,23 +59,23 @@ fn conferir_pacote(aqui: &Path) -> Result<(), String> {
     if faltam.is_empty() { Ok(()) } else { Err(format!("fora do manifesto: {faltam:?}")) }
 }
 
-struct Saida {
-    texto: String,
+pub struct Saida {
+    pub texto: String,
     /// `None`: passou do prazo e foi encerrado.
-    codigo: Option<i32>,
+    pub codigo: Option<i32>,
 }
 
 impl Saida {
-    fn tem(&self, l: &str) -> bool {
+    pub fn tem(&self, l: &str) -> bool {
         self.texto.lines().any(|x| x == l)
     }
-    fn motivo(&self) -> String {
+    pub fn motivo(&self) -> String {
         self.codigo.map_or("passou do prazo e foi encerrado".into(), |c| format!("código {c:#x}"))
     }
 }
 
 /// Roda e espera até o prazo. Nenhuma das provas cria outro processo.
-fn rodar(exe: &Path, args: &[&str], em: &Path, prazo: u64) -> Result<Saida, String> {
+pub fn rodar(exe: &Path, args: &[&str], em: &Path, prazo: u64) -> Result<Saida, String> {
     let mut f = Command::new(exe).args(args).current_dir(em).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let ler = |mut r: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
@@ -106,9 +106,18 @@ fn rodar(exe: &Path, args: &[&str], em: &Path, prazo: u64) -> Result<Saida, Stri
     Ok(Saida { texto, codigo })
 }
 
-/// O mesmo que o `http/loopback.py` responde.
-fn atender(mut c: TcpStream, tentativas: &AtomicU32) -> std::io::Result<()> {
+/// O que o servidor viu.
+#[derive(Default)]
+pub struct Visto {
+    pub tentativas: AtomicU32,
+    pub destino: AtomicU32,
+}
+
+/// O mesmo que o `http/loopback.py` responde, e dois 302: para a rota `/destino`
+/// daqui e para a porta `armadilha`.
+pub fn atender(mut c: TcpStream, v: &Visto, armadilha: u16) -> std::io::Result<()> {
     c.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let porta = c.local_addr()?.port();
     loop {
         let mut cab = Vec::new();
         while !cab.ends_with(b"\r\n\r\n") {
@@ -132,11 +141,21 @@ fn atender(mut c: TcpStream, tentativas: &AtomicU32) -> std::io::Result<()> {
                 std::thread::sleep(Duration::from_secs(3));
                 ("200 OK", b"atrasado", "slow")
             }
-            (Some("GET"), Some("/retry")) if tentativas.fetch_add(1, SeqCst) == 0 => ("503 Service Unavailable", b"tente", "retry"),
+            (Some("GET"), Some("/retry")) if v.tentativas.fetch_add(1, SeqCst) == 0 => ("503 Service Unavailable", b"tente", "retry"),
             (Some("GET"), Some("/retry")) => ("200 OK", b"recuperado", "retry"),
+            (Some("GET"), Some("/redir" | "/redir-fora")) => ("302 Found", b"", "redir"),
+            (_, Some("/destino")) => {
+                v.destino.fetch_add(1, SeqCst);
+                ("200 OK", b"seguiu", "destino")
+            }
             _ => ("404 Not Found", b"ausente", "404"),
         };
-        let mut m = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nX-Fruki-Resposta: {marca}\r\n\r\n", r.len()).into_bytes();
+        let mut m = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nX-Fruki-Resposta: {marca}\r\n", r.len()).into_bytes();
+        if marca == "redir" {
+            let (p, rota) = if cab.contains("/redir-fora ") { (armadilha, "") } else { (porta, "destino") };
+            m.extend(format!("Location: http://127.0.0.1:{p}/{rota}\r\n").into_bytes());
+        }
+        m.extend(b"\r\n");
         m.extend(r);
         c.write_all(&m)?;
     }
@@ -166,12 +185,12 @@ fn http(aqui: &Path, tmp: &Path, sem_timeout: bool) -> Result<Fim, String> {
     }
     let s = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let porta = s.local_addr().map_err(|e| e.to_string())?.port().to_string();
-    let tentativas = Arc::new(AtomicU32::new(0));
-    let t = tentativas.clone();
+    let visto = Arc::new(Visto::default());
+    let v = visto.clone();
     std::thread::spawn(move || {
         for c in s.incoming().flatten() {
-            let t = t.clone();
-            std::thread::spawn(move || atender(c, &t));
+            let v = v.clone();
+            std::thread::spawn(move || atender(c, &v, 0));
         }
     });
     let mut args = vec![porta.as_str()];
@@ -180,8 +199,8 @@ fn http(aqui: &Path, tmp: &Path, sem_timeout: bool) -> Result<Fim, String> {
     }
     let r = rodar(&aqui.join("prova-http.exe"), &args, tmp, 60)?;
     let passaram = r.texto.lines().filter(|l| l.starts_with("PASS ")).count();
-    println!("    {passaram} de 9 casos, {} pedidos ao /retry", tentativas.load(SeqCst));
-    Ok(match (r.codigo, passaram, tentativas.load(SeqCst)) {
+    println!("    {passaram} de 9 casos, {} pedidos ao /retry", visto.tentativas.load(SeqCst));
+    Ok(match (r.codigo, passaram, visto.tentativas.load(SeqCst)) {
         (Some(0), 9, 2) if r.tem("FRUKI_HTTP_LOOPBACK_OK") => Passou,
         (Some(0), 8, 2) if sem_timeout && r.tem("FRUKI_HTTP_LOOPBACK_INCOMPLETO") => NaoProvado("o tempo limite foi pulado a pedido".into()),
         _ => Falhou(format!("{}, {passaram} de 9 casos", r.motivo())),
@@ -293,7 +312,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let aqui = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned)).expect("a pasta do pacote");
-    if let Err(e) = conferir_pacote(&aqui) {
+    if let Err(e) = conferir_pacote(&aqui, &["provar.exe", "prova-http.exe", "prova-dxr.exe", "fruki.exe", "efeitos.exe"]) {
         println!("ERRO: {e}. Nada foi rodado");
         return ExitCode::from(2);
     }

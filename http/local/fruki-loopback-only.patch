@@ -1,0 +1,147 @@
+diff --git a/Source/HTTP/WinHttp/winhttp_provider.cpp b/Source/HTTP/WinHttp/winhttp_provider.cpp
+--- a/Source/HTTP/WinHttp/winhttp_provider.cpp
++++ b/Source/HTTP/WinHttp/winhttp_provider.cpp
+@@ -5,7 +5,14 @@
+ #include "winhttp_provider.h"
+ #include "winhttp_connection.h"
+ #include "uri.h"
+-#include <optional>
++#include <optional>
++
++#if defined(FRUKI_LOOPBACK_ONLY)
++#if HC_PLATFORM != HC_PLATFORM_WIN32 || !defined(HC_NOWEBSOCKETS)
++#error Fruki loopback fixture requires Win32 HTTP-only build
++#endif
++#include "fruki_loopback_guard.h"
++#endif
+ 
+ #if HC_PLATFORM == HC_PLATFORM_GDK
+ #include <XGameRuntimeFeature.h>
+@@ -287,8 +294,12 @@
+     }
+ }
+ 
+-HRESULT WinHttpProvider::SetGlobalProxy(_In_ String const& proxyUri) noexcept
+-{
++HRESULT WinHttpProvider::SetGlobalProxy(_In_ String const& proxyUri) noexcept
++{
++#if defined(FRUKI_LOOPBACK_ONLY)
++    // Never permit a proxy or reset through system discovery in this build.
++    return proxyUri.empty() ? S_OK : E_INVALIDARG;
++#else
+     std::lock_guard<std::mutex> lock(m_lock);
+     m_globalProxy = proxyUri;
+     for (auto& e : m_hSessions)
+@@ -307,7 +318,8 @@
+         }
+     }
+ 
+     return S_OK;
++#endif
+ }
+ 
+ #ifndef HC_NOWEBSOCKETS
+@@ -647,9 +659,12 @@
+ 
+ Result<HINTERNET> WinHttpProvider::GetHSession(uint32_t securityProtocolFlags, const char* url)
+ {
+-    // Parse URL to determine scheme
+-    xbox::httpclient::Uri uri(url);
+-    if (!uri.IsValid())
++    // Parse URL to determine scheme
++#if defined(FRUKI_LOOPBACK_ONLY)
++    if (!FrukiLoopbackOnlyUrl(url)) return E_INVALIDARG;
++#endif
++    xbox::httpclient::Uri uri(url);
++    if (!uri.IsValid())
+     {
+         return E_INVALIDARG;
+     }
+@@ -676,8 +691,14 @@
+     xbox::httpclient::Uri proxyUri;
+     DWORD accessType{ WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
+     http_internal_wstring wProxyName;
+-    m_proxyType = get_ie_proxy_info(proxy_protocol::https, proxyUri);
+-    GetProxyName(m_proxyType, proxyUri, accessType, wProxyName);
++    #if defined(FRUKI_LOOPBACK_ONLY)
++    // No WPAD/PAC/system proxy lookup; session starts as a direct connection.
++    m_proxyType = proxy_type::no_proxy;
++    accessType = WINHTTP_ACCESS_TYPE_NO_PROXY;
++    #else
++    m_proxyType = get_ie_proxy_info(proxy_protocol::https, proxyUri);
++    GetProxyName(m_proxyType, proxyUri, accessType, wProxyName);
++    #endif
+ 
+     // Determine WinHTTP flags based on URL scheme
+     // Use WINHTTP_FLAG_SECURE_DEFAULTS for HTTPS and WINHTTP_FLAG_ASYNC for HTTP
+@@ -756,10 +777,12 @@
+         HC_TRACE_WARNING_HR(HTTPCLIENT, hr, "WinHttpProvider WinHttpSetOption WINHTTP_OPTION_IPV6_FAST_FALLBACK");
+     }
+ 
+-    if (!m_globalProxy.empty())
+-    {
+-        (void)SetGlobalProxyForHSession(hSession, m_globalProxy.c_str());
+-    }
++    #if !defined(FRUKI_LOOPBACK_ONLY)
++    if (!m_globalProxy.empty())
++    {
++        (void)SetGlobalProxyForHSession(hSession, m_globalProxy.c_str());
++    }
++    #endif
+ 
+     m_hSessions[sessionKey] = hSession;
+ 
+diff --git a/Source/HTTP/WinHttp/winhttp_connection.cpp b/Source/HTTP/WinHttp/winhttp_connection.cpp
+--- a/Source/HTTP/WinHttp/winhttp_connection.cpp
++++ b/Source/HTTP/WinHttp/winhttp_connection.cpp
+@@ -290,8 +290,18 @@
+             return HRESULT_FROM_WIN32(dwError);
+         }
+ 
+-        uint32_t timeoutInSeconds = 0;
+-        RETURN_IF_FAILED(HCHttpCallRequestGetTimeout(m_call, &timeoutInSeconds));
++        #if defined(FRUKI_LOOPBACK_ONLY)
++        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
++        if (!WinHttpSetOption(m_hRequest, WINHTTP_OPTION_REDIRECT_POLICY,
++            &redirectPolicy, sizeof(redirectPolicy)))
++        {
++            DWORD error = GetLastError();
++            return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
++        }
++        #endif
++
++        uint32_t timeoutInSeconds = 0;
++        RETURN_IF_FAILED(HCHttpCallRequestGetTimeout(m_call, &timeoutInSeconds));
+ 
+         int timeoutInMilliseconds = static_cast<int>(timeoutInSeconds * 1000);
+         // Apply the timeout to this request's handle. A request handle only picks up session
+diff --git a/Source/HTTP/WinHttp/fruki_loopback_guard.h b/Source/HTTP/WinHttp/fruki_loopback_guard.h
+new file mode 100644
+--- /dev/null
++++ b/Source/HTTP/WinHttp/fruki_loopback_guard.h
+@@ -0,0 +1,25 @@
++// Fruki original test-only guard. Applied to a separate MIT upstream test build.
++#pragma once
++
++inline bool FrukiLoopbackOnlyUrl(const char* url) noexcept
++{
++    if (!url) return false;
++    const char prefix[] = "http://127.0.0.1:";
++    const char* p = url;
++    for (const char* q = prefix; *q; ++q, ++p)
++        if (*p != *q) return false;
++    unsigned port = 0;
++    unsigned digits = 0;
++    while (*p >= '0' && *p <= '9')
++    {
++        if (++digits > 5) return false;
++        port = port * 10 + static_cast<unsigned>(*p++ - '0');
++    }
++    if (!digits || !port || port > 65535 || *p++ != '/') return false;
++    // Deliberately constrain fixture paths. No escapes, query, authority or fragment.
++    for (; *p; ++p)
++        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
++              (*p >= '0' && *p <= '9') || *p == '/' || *p == '-' || *p == '_'))
++            return false;
++    return true;
++}
