@@ -1,0 +1,3 @@
+5aafdbf68b1cea0503d14a622d5e9ede6207af07d683ebb6fd052cdb1f280d60  simbolos/polar-0.3.5-intel-pdb.zip
+85f798fdeabd25dc4f19626ae6e6c0775cdf842c35b59d38f7fcbc6ca9dad457  simbolos/polar-0.3.5-ryzen-pdb.zip
+8a814044c2bd080e63e18f1056ddce0de41e77c7727c746e7628a1fd26f6a9e2  testes/polar-testes-iris-0.3.3-x-0.3.5.zip
