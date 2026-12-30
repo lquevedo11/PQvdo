@@ -201,6 +201,14 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
         .map(|most| most_now(generator, most))
 }
 
+/// Initial maximum DLSS generated frames before the first present-thread
+/// `slDLSSGGetState` call runs: avoids calling `slDLSSGGetState` off-thread
+/// during startup while keeping Blackwell / MFG Unlocker at `MOST_GENERATED`
+/// on frame 1 (stepping down if the driver caps lower).
+const fn initial_dlss_most(mfg_unlocker: bool, blackwell: bool) -> u32 {
+    if mfg_unlocker || blackwell { MOST_GENERATED } else { 1 }
+}
+
 /// The most frames DLSS generates to one of the title's, the highest
 /// Streamline has said with its frame generation on (0: not said yet).
 /// [`prepare`] asks before the swap chain is made, when Streamline may not
@@ -567,12 +575,10 @@ fn available_dlss() -> Result<u32, Refusal> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(Refusal { blocked: Blocked::GameBuild, why: NO_CAMERA_HOOK.to_owned() });
     }
-    // The MFG Unlocker generates up to 4x whatever Streamline reports (#198).
-    if crate::streamline::mfg_unlocker_loaded() {
-        return Ok(MOST_GENERATED);
-    }
-    // One until Streamline says more ([`DLSS_MOST`]).
-    Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
+    Ok(initial_dlss_most(
+        crate::streamline::mfg_unlocker_loaded(),
+        crate::vendor::blackwell_gpu(),
+    ))
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
@@ -912,19 +918,26 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let nr_epoch = crate::dlss::nr::epoch();
     let serial = if nr_epoch == 0 { 0 } else { SERIAL.fetch_add(1, Relaxed) + 1 };
+    let camera = title_camera();
+    let pose = camera
+        .as_ref()
+        .and_then(|c| View::validated(c, d.planes, d.fov, d.depth_inverted))
+        .map(|v| v.pose());
+    let frame = crate::frame::current();
+    let before = held(&LAST_DISPATCH).replace((frame, pose));
     let inputs = Inputs {
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
-        vectors_scale: d.vectors_scale,
-        jitter: d.jitter,
-        reset: d.reset,
+        vectors_scale: sanitize_fg_scale(d.vectors_scale),
+        jitter: sanitize_fg_jitter(d.jitter),
+        reset: kept_reset(d.reset, before, frame, pose),
         planes: d.planes,
         fov: d.fov,
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: title_camera(),
+        camera,
         consumed: consumed_input(),
         serial,
         nr_epoch,
@@ -934,6 +947,59 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         (view, inputs.consumed)
     });
     pending_input(epoch, Some(title_list), Some(inputs), warp);
+}
+
+/// Replaces non-finite jitter components with `0.0` before passing them to FG.
+fn sanitize_fg_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// Replaces non-finite or zero motion-vector scales with `1.0` before FG.
+fn sanitize_fg_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if !v.is_finite() || v == 0.0 { 1.0 } else { v })
+}
+
+/// Where a camera stands, its back axis and its vertical field of view
+/// (radians): compared for discontinuous camera cuts (two back axes are as
+/// far apart as the forward ones).
+type Pose = ([f64; 3], [f64; 3], f64);
+
+/// Detects discontinuous camera cuts (teleports, huge rotation jumps, or abrupt FOV changes).
+fn is_camera_cut(
+    prev_pos: [f64; 3],
+    cur_pos: [f64; 3],
+    prev_fwd: [f64; 3],
+    cur_fwd: [f64; 3],
+    prev_fov: f64,
+    cur_fov: f64,
+) -> bool {
+    let dx = cur_pos[0] - prev_pos[0];
+    let dy = cur_pos[1] - prev_pos[1];
+    let dz = cur_pos[2] - prev_pos[2];
+    if dx * dx + dy * dy + dz * dz > 25.0 * 25.0 {
+        return true;
+    }
+    let cos_angle = prev_fwd[0] * cur_fwd[0] + prev_fwd[1] * cur_fwd[1] + prev_fwd[2] * cur_fwd[2];
+    if cos_angle < 0.707 {
+        return true;
+    }
+    (cur_fov - prev_fov).abs() > 0.25 * prev_fov
+}
+
+/// The title's frame ([`crate::frame::current`]) and camera at its last
+/// upscaler dispatch whose inputs were copied ([`kept_reset`]).
+static LAST_DISPATCH: Mutex<Option<(u64, Option<Pose>)>> = Mutex::new(None);
+
+/// Whether frame generation takes the reset the title asked with its
+/// upscaler dispatch. The title asks one with most of its upscales, cut or
+/// not, so it stands only where a cut is not ruled out: no dispatch the
+/// frame before, a camera not known, or a cut since that dispatch. The
+/// upscaler itself still takes every reset the title asks.
+fn kept_reset(asked: bool, before: Option<(u64, Option<Pose>)>, frame: u64, now: Option<Pose>) -> bool {
+    let (Some((then, Some(a))), Some(b)) = (before, now) else {
+        return asked;
+    };
+    asked && (frame > then.saturating_add(1) || is_camera_cut(a.0, b.0, a.1, b.1, a.2, b.2))
 }
 
 /// A miss replaces only this recording. An abandoned list cannot erase
@@ -1291,6 +1357,11 @@ impl View {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
     }
+
+    fn pose(&self) -> Pose {
+        let row = |i: usize| [self.to_world[i][0], self.to_world[i][1], self.to_world[i][2]];
+        (row(3), row(2), f64::from(self.fov))
+    }
 }
 
 /// A list of ours and its allocator, and our fence's value behind its
@@ -1592,6 +1663,28 @@ impl Presenting {
         unsafe { self.fence.GetCompletedValue() }
     }
 
+    /// Bounded CPU wait for this owner's last submitted list (`self.sent`),
+    /// used on DLSS-G `On -> Off` transitions so tagged-resource copies finish
+    /// before Streamline switches to a synchronous `Present`. Never holds
+    /// `host.submitted`.
+    fn wait_pending(&mut self) {
+        let target = self.sent;
+        if target == 0 {
+            return;
+        }
+        let start = Instant::now();
+        let deadline = start.checked_add(Duration::from_millis(50)).unwrap_or(start);
+        if let Ok([done, _]) = preflight(
+            [target, 0],
+            deadline,
+            Instant::now,
+            || [self.observe(), 0],
+            std::thread::sleep,
+        ) {
+            retire_completed(&mut self.retiring, done);
+        }
+    }
+
     fn reap(&mut self) -> Finished {
         let value = self.observe();
         let Some(done) = completion(value) else {
@@ -1776,8 +1869,10 @@ impl Presenting {
         let entered = Instant::now();
         let hr = {
             let _guard = host.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the submitted list fills the current buffer of this swap chain.
-            unsafe { self.swap_chain.Present(sync_interval, flags) }
+            crate::streamline::present_sync(|| {
+                // SAFETY: the submitted list fills the current buffer of this swap chain.
+                unsafe { self.swap_chain.Present(sync_interval, flags) }
+            })
         };
         let returned = Instant::now();
         crate::reflex::present_call_end(reflex_frame);
@@ -2513,8 +2608,39 @@ fn retain_when_off(next: Option<Generator>) -> bool {
     next == Some(Generator::Dlss)
 }
 
+/// Validates that every dimension passed to Streamline DLSS-G is non-zero and
+/// meets Streamline's reported `minWidthOrHeight` (0 before first query).
+fn dlssg_extent_valid(
+    size: [u32; 2],
+    window: [u32; 2],
+    render: [u32; 2],
+    vectors: [u32; 2],
+    min_dim: u32,
+) -> bool {
+    let positive = |d: [u32; 2]| d[0] > 0 && d[1] > 0;
+    positive(size)
+        && positive(window)
+        && positive(render)
+        && positive(vectors)
+        && window[0] >= min_dim
+        && window[1] >= min_dim
+}
+
+/// Only re-arm DLSS-G (`eOn -> eOff -> eOn`) on focus regain when DLSS-G was
+/// on AND actually stalled (`status != 0` or `presented < 2`). Skipping re-arm
+/// when already off (e.g. restored from minimized) or when still actively
+/// presenting generated frames prevents `tid:680` sync-present vs `tid:948`
+/// async-present collisions during transient focus flickers.
+fn should_rearm_on_focus(was_on: bool, state: Option<(u32, u32, u32)>) -> bool {
+    was_on && !matches!(state, Some((0, presented, _)) if presented >= 2)
+}
+
 /// Leave DLSS-G and ask Streamline to release its resources.
 fn streamline_off(next: Option<Generator>) {
+    if let Some(side) = held(&SL_SIDE).as_mut() {
+        side.wait_pending();
+    }
+    crate::streamline::quiesce_before_off(crate::reflex::presenting_frame());
     crate::streamline::dlssg(None, 1, retain_when_off(next));
     forget_streamline();
     SL_EACH.store(0, Relaxed);
@@ -2613,26 +2739,55 @@ fn streamline_frame(
         p.reap();
     }
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
-    let off = |earlier: &mut Option<SlHistory>, counter: &AtomicU64, reason: &'static str| {
+    static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
+    const POST_REARM_GRACE: u32 = 5;
+    static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
+    let off = |earlier: &mut Option<SlHistory>,
+               side: &mut Option<Presenting>,
+               counter: &AtomicU64,
+               reason: &'static str| {
         counter.fetch_add(1, Relaxed);
         pause_streamline();
         *earlier = None;
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
+            crate::host::settle_for_sync();
+            if let Some(p) = side.as_mut() {
+                p.wait_pending();
+            }
+            crate::streamline::quiesce_before_off(frame);
         }
         crate::streamline::dlssg(None, count, retain_when_off(Some(Generator::Dlss)));
         false
     };
-    let failed = |earlier: &mut Option<SlHistory>, reason| {
+    let failed = |earlier: &mut Option<SlHistory>, side: &mut Option<Presenting>, reason| {
         RESERVED_EACH.store(0, Relaxed);
-        off(earlier, &FAILED[Generator::Dlss.index()], reason)
+        off(earlier, side, &FAILED[Generator::Dlss.index()], reason)
     };
-    if plain {
-        return off(&mut earlier, &STEPPED_ASIDE, "plain");
+    static WAS_FOCUSED: AtomicBool = AtomicBool::new(true);
+    // A minimized swap chain has no visible frames to interpolate. Pause before
+    // tagging this frame and keep the DLSS resources for the first frame back.
+    // SAFETY: plain queries on the live chain and its window.
+    let minimized = unsafe { swap_chain.GetHwnd() }.is_ok_and(|hwnd| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool()
+    });
+    if minimized {
+        WAS_FOCUSED.store(false, Relaxed);
+        return off(&mut earlier, &mut side, &STEPPED_ASIDE, "minimized");
     }
-    let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
+    let min_dim = crate::streamline::dlssg_min_extent();
+    if window[0] == 0 || window[1] == 0 || size[0] == 0 || size[1] == 0 || window[0] < min_dim || window[1] < min_dim {
+        return off(&mut earlier, &mut side, &STEPPED_ASIDE, "invalid_extent");
+    }
+    if plain {
+        return off(&mut earlier, &mut side, &STEPPED_ASIDE, "plain");
+    }
+    let Some(inputs) = inputs else { return off(&mut earlier, &mut side, &NO_INPUTS, "no_inputs") };
+    if !dlssg_extent_valid(size, window, inputs.render, inputs.vectors_size, min_dim) {
+        return off(&mut earlier, &mut side, &STEPPED_ASIDE, "invalid_extent");
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
-        return off(&mut earlier, &NO_CAMERA, "no_camera");
+        return off(&mut earlier, &mut side, &NO_CAMERA, "no_camera");
     };
     if frame == 0 {
         // No Reflex marker carries this present: its constants would
@@ -2641,19 +2796,60 @@ fn streamline_frame(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("DLSS frame generation: a present without a Reflex frame; such frames are not generated to (said once)");
         }
-        return failed(&mut earlier, "no_reflex");
+        return failed(&mut earlier, &mut side, "no_reflex");
     }
     // Track window focus so Alt-Tabbing never permanently exhausts SL_STUCK_TRIES
     // and regaining focus immediately re-arms Streamline DLSS-G.
     let front = foreground(swap_chain);
     let focused = front.focused();
-    static WAS_FOCUSED: AtomicBool = AtomicBool::new(true);
     let focus_regained = focus_back(&WAS_FOCUSED, focused);
+    let mut prefetched_state: Option<Option<(u32, u32, u32)>> = None;
     if focus_regained {
-        *earlier = None;
+        let was_on = SL_WAS_ON.load(Relaxed);
+        let state = if was_on {
+            let s = crate::streamline::dlssg_state();
+            prefetched_state = Some(s);
+            s
+        } else {
+            None
+        };
+        if should_rearm_on_focus(was_on, state) {
+            *earlier = None;
+            pause_streamline();
+            SKIP_PREVIOUS.store(true, Relaxed);
+            if let Some(p) = side.as_mut() {
+                p.wait_pending();
+            }
+            crate::streamline::quiesce_before_off(frame);
+            SL_WAS_ON.store(false, Relaxed);
+            match crate::streamline::dlssg_rearm(count) {
+                Some(rearmed) => {
+                    REARM_GRACE.store(POST_REARM_GRACE, Relaxed);
+                    SL_EACH.store(rearmed, Relaxed);
+                    GENERATED_EACH.store(rearmed, Relaxed);
+                    tracing::info!(
+                        generated_each = rearmed,
+                        "DLSS frame generation: window focus regained; DLSS-G re-enable scheduled"
+                    );
+                }
+                None => {
+                    REARM_GRACE.store(0, Relaxed);
+                    RESERVED_EACH.store(0, Relaxed);
+                    FAILED[Generator::Dlss.index()].fetch_add(1, Relaxed);
+                    tracing::warn!(
+                        requested = count,
+                        "DLSS frame generation: window focus regained; re-arm failed, will retry on the next eligible present"
+                    );
+                }
+            }
+            return false;
+        }
+        if !was_on {
+            *earlier = None;
+        }
     }
     let [right, up, forward, position] = view.axes();
-    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let scale = |v: f32| if !v.is_finite() || v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
     constants.view_to_clip = single(&view.to_clip);
     constants.clip_to_view = single(&view.from_clip);
@@ -2692,12 +2888,12 @@ fn streamline_frame(
     constants.motion_vectors_3d = 0;
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
     if !crate::streamline::set_constants(frame, &constants) {
-        return failed(&mut earlier, "set_constants");
+        return failed(&mut earlier, &mut side, "set_constants");
     }
     if side.is_none() {
         *side = Presenting::new(Generator::Dlss, host, swap_chain, (window, format));
     }
-    let Some(p) = side.as_mut() else { return failed(&mut earlier, "presenting_new") };
+    let Some(p) = side.as_mut() else { return failed(&mut earlier, &mut side, "presenting_new") };
     // The HUD-less colour, at the back buffer's size: the title's picture
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
@@ -2819,6 +3015,9 @@ fn streamline_frame(
                 extent: extent(f.size[0], f.size[1]),
             }),
         );
+        if tagged && hudless.is_none() {
+            let _ = crate::streamline::tag_backbuffer(frame, list, extent(window[0], window[1]));
+        }
     });
     work.bind_private(&p.fence, p.sent, ran);
     let has_hudless = hudless.is_some();
@@ -2840,16 +3039,18 @@ fn streamline_frame(
     }
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
-        return failed(&mut earlier, "tag_failed");
+        return failed(&mut earlier, &mut side, "tag_failed");
     }
     *held(&SL_WARPED) = warped_for_present;
-    static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
-    const POST_REARM_GRACE: u32 = 5;
-    static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
     let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
-    let rearm = |requested, grace| {
+    let rearm = |side: &mut Option<Presenting>, requested, grace| {
         pause_streamline();
         SKIP_PREVIOUS.store(true, Relaxed);
+        if let Some(p) = side.as_mut() {
+            p.wait_pending();
+        }
+        crate::streamline::quiesce_before_off(frame);
+        SL_WAS_ON.store(false, Relaxed);
         let result = crate::streamline::dlssg_rearm(requested);
         if let Some(actual) = result {
             SL_EACH.store(actual, Relaxed);
@@ -2861,30 +3062,10 @@ fn streamline_frame(
         REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
         result
     };
-    let active_count = if focus_regained {
-        let Some(rearmed) = rearm(count, POST_REARM_GRACE) else {
-            // Focus recovery already cleared the previous view and tried Off.
-            // Do not send a second slDLSSGSetOptions on this frame (#227).
-            FAILED[Generator::Dlss.index()].fetch_add(1, Relaxed);
-            SL_WAS_ON.store(false, Relaxed);
-            tracing::warn!(
-                requested = count,
-                "DLSS frame generation: window focus regained; re-arm failed, will retry on the next eligible present"
-            );
-            return false;
-        };
-        tracing::info!(
-            generated_each = rearmed,
-            "DLSS frame generation: window focus regained; DLSS-G re-enable scheduled"
-        );
-        rearmed
-    } else {
-        let Some(active) = crate::streamline::dlssg(Some(formats), count, true) else {
-            return failed(&mut earlier, "dlssg_on_failed");
-        };
-        active
+    let Some(active_count) = crate::streamline::dlssg(Some(formats), count, true) else {
+        return failed(&mut earlier, &mut side, "dlssg_on_failed");
     };
-    SL_WAS_ON.store(true, Relaxed);
+    let resumed = !SL_WAS_ON.swap(true, Relaxed);
     if active_count != count {
         SL_EACH.store(active_count, Relaxed);
         GENERATED_EACH.store(active_count, Relaxed);
@@ -2898,7 +3079,7 @@ fn streamline_frame(
     // does: on, asked for 2 or more, yet showing one frame a present for
     // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
     // next frame), at most SL_STUCK_TRIES times until it shows more again.
-    let state = crate::streamline::dlssg_state();
+    let state = prefetched_state.unwrap_or_else(crate::streamline::dlssg_state);
     // This reading covers the preceding interval. Exclude transitions and
     // record it before F9 applies its post-rearm grace estimate.
     note_streamline(active_count, continuous, state);
@@ -2964,9 +3145,9 @@ fn streamline_frame(
         STUCK.store(0, Relaxed);
         TRIES.store(0, Relaxed);
         *held(&LAST_RETRY) = None;
-    } else if !focused {
-        // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
-        // never burn retry attempts while unfocused.
+    } else if resumed || !focused {
+        // DWM can pause pacing while unfocused. The first interval back from
+        // Off is also ineligible. Break the streak without resetting cooldown.
         STUCK.store(0, Relaxed);
     } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
         let stuck = STUCK.fetch_add(1, Relaxed) + 1;
@@ -2975,7 +3156,7 @@ fn streamline_frame(
             let tries = TRIES.fetch_add(1, Relaxed) + 1;
             *held(&LAST_RETRY) = Some(Instant::now());
             // During stuck retries keep reporting only observed presentations.
-            let outcome = if rearm(active_count, 0).is_some() {
+            let outcome = if rearm(&mut side, active_count, 0).is_some() {
                 "DLSS-G re-enable scheduled"
             } else {
                 "DLSS-G re-arm failed"
@@ -2998,7 +3179,7 @@ fn streamline_frame(
             TRIES.store(0, Relaxed);
             *held(&LAST_RETRY) = Some(Instant::now());
             *earlier = None;
-            match rearm(active_count, POST_REARM_GRACE) {
+            match rearm(&mut side, active_count, POST_REARM_GRACE) {
                 Some(rearmed) => tracing::info!(
                     generated_each = rearmed,
                     state_ok = state.is_some(),
@@ -3497,6 +3678,84 @@ mod tests {
         assert_eq!(c.arrive(t + ms(200), true), None);
         assert_eq!(c.arrive(t + ms(216), true), Some(ms(16)));
         assert_eq!(c.interval, Some(ms(16)));
+    }
+
+    #[test]
+    fn the_titles_reset_stands_only_where_a_cut_is_not_ruled_out() {
+        use super::{Pose, kept_reset};
+        let at = |x: f64| -> Pose { ([x, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0) };
+        // The frame after, the camera a step on: dropped.
+        assert!(!kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(at(0.5))));
+        // None where the title asked none, even across a cut.
+        assert!(!kept_reset(false, Some((10, Some(at(0.0)))), 11, Some(at(50.0))));
+        // A cut, a frame without a dispatch, a camera not known, no dispatch before.
+        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(at(50.0))));
+        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 12, Some(at(0.5))));
+        assert!(kept_reset(true, Some((10, None)), 11, Some(at(0.5))));
+        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, None));
+        assert!(kept_reset(true, None, 11, Some(at(0.5))));
+        // A turn past 45 degrees, or the field of view a quarter wider.
+        let turned: Pose = ([0.0; 3], [0.0, 0.0, -1.0], 1.0);
+        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(turned)));
+        let zoomed: Pose = ([0.0; 3], [0.0, 0.0, 1.0], 1.3);
+        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(zoomed)));
+    }
+
+    #[test]
+    fn fg_input_sanitizers_guard_non_finite_jitter_and_motion_scale() {
+        use super::{sanitize_fg_jitter, sanitize_fg_scale};
+        assert_eq!(sanitize_fg_jitter([0.25, -0.5]), [0.25, -0.5]);
+        assert_eq!(sanitize_fg_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+        assert_eq!(sanitize_fg_scale([-1280.0, 720.0]), [-1280.0, 720.0]);
+        assert_eq!(sanitize_fg_scale([0.0, f32::NAN]), [1.0, 1.0]);
+        assert_eq!(sanitize_fg_scale([f32::NEG_INFINITY, 1.0]), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn initial_dlss_most_avoids_off_thread_query_while_preserving_blackwell_and_unlocker() {
+        use super::{MOST_GENERATED, initial_dlss_most};
+        assert_eq!(initial_dlss_most(false, false), 1);
+        assert_eq!(initial_dlss_most(false, true), MOST_GENERATED);
+        assert_eq!(initial_dlss_most(true, false), MOST_GENERATED);
+        assert_eq!(initial_dlss_most(true, true), MOST_GENERATED);
+    }
+
+    #[test]
+    fn dlssg_extent_guard_rejects_zero_and_below_minimum_dimensions() {
+        use super::dlssg_extent_valid;
+        assert!(dlssg_extent_valid([2560, 1440], [2560, 1440], [1706, 960], [1706, 960], 0));
+        assert!(dlssg_extent_valid([2560, 1440], [2560, 1440], [1706, 960], [1706, 960], 64));
+        for (size, window, render, vectors, min_dim) in [
+            ([0, 1440], [2560, 1440], [1706, 960], [1706, 960], 0),
+            ([2560, 0], [2560, 1440], [1706, 960], [1706, 960], 0),
+            ([2560, 1440], [0, 0], [1706, 960], [1706, 960], 0),
+            ([2560, 1440], [2560, 0], [1706, 960], [1706, 960], 0),
+            ([2560, 1440], [2560, 1440], [0, 960], [1706, 960], 0),
+            ([2560, 1440], [2560, 1440], [1706, 960], [1706, 0], 0),
+            ([2560, 1440], [32, 1440], [1706, 960], [1706, 960], 64),
+            ([2560, 1440], [2560, 32], [1706, 960], [1706, 960], 64),
+        ] {
+            assert!(
+                !dlssg_extent_valid(size, window, render, vectors, min_dim),
+                "expected invalid: {size:?} {window:?} {render:?} {vectors:?} min={min_dim}"
+            );
+        }
+    }
+
+    #[test]
+    fn focus_regain_skips_rearm_when_already_off_or_actively_generating() {
+        use super::should_rearm_on_focus;
+        // Returning from minimized/paused (`was_on = false`) takes normal Off -> On.
+        assert!(!should_rearm_on_focus(false, None));
+        assert!(!should_rearm_on_focus(false, Some((0, 1, 3))));
+        // Transient focus flicker while DLSS-G is healthy must not trigger Off -> On race.
+        assert!(!should_rearm_on_focus(true, Some((0, 2, 3))));
+        assert!(!should_rearm_on_focus(true, Some((0, 5, 5))));
+        // Genuine stall or error while unfocused must still re-arm cleanly.
+        assert!(should_rearm_on_focus(true, Some((0, 1, 3))));
+        assert!(should_rearm_on_focus(true, Some((0, 0, 3))));
+        assert!(should_rearm_on_focus(true, Some((2, 4, 3))));
+        assert!(should_rearm_on_focus(true, None));
     }
 
     #[test]

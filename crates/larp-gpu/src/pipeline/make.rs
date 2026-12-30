@@ -40,6 +40,7 @@ use crate::list::{WorkerSlot, pack_owner, unpack_owner};
 use super::{Shader, headroom};
 use super::host::{GraphicsState, HostPipeline};
 
+mod later;
 mod prebind;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
@@ -411,6 +412,8 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Left out at the start for want of memory, or made again since ([`later`]).
+    later: AtomicU8,
     /// A world wait expired. Further requests leave this compile with the
     /// workers. Only lasting work ([`Pending::lasting`]) still waits for it,
     /// within the frame's budget.
@@ -467,6 +470,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            later: AtomicU8::new(later::NO),
             slow: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -491,6 +495,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            later: AtomicU8::new(later::NO),
             slow: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -513,6 +518,9 @@ impl Pending {
     fn should_preload_keep(&self) -> bool {
         if self.computes() {
             return false;
+        }
+        if let Some(keep) = later::keeps(self) {
+            return keep;
         }
         let tier = self.preload_tier();
         if tier == TIER_PREDICTED {
@@ -586,6 +594,9 @@ impl Pending {
         // loaded from disk blobs into RAM at startup, eliminating multi-second
         // mid-gameplay draw-thread stalls.
         let keep_preload = self.should_preload_keep();
+        if !keep_preload {
+            later::left_out(self);
+        }
         // Lazy mode has no obligation to populate a blob for a prediction
         // refused under pressure. A concurrent draw still wins under QUEUE.
         if !keep_preload && self.preload_tier() == TIER_PREDICTED && lazy_pipelines()
@@ -2372,6 +2383,7 @@ pub fn wait_until_all_made() {
     }
     crate::driver_threads::start();
     super::shed_dxil();
+    later::phases_built();
     let held_ms = began.elapsed().as_millis() as u64;
     super::blobs::report_cache_reuse("render phases");
     tracing::info!(
@@ -2736,6 +2748,9 @@ fn progress(baseline: ProgressCounts) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
+                    }
+                    if !phases_pending(&LISTING, &WAITING) && !AT_PHASES.load(Ordering::Relaxed) {
+                        later::tick();
                     }
                     continue;
                 }
@@ -4263,6 +4278,7 @@ fn spawn_worker(
                 };
                 job.prepare();
                 worker_makes(&job.p, asked, |p| p.make(prebind_on_worker));
+                later::note(&job.p);
             }
         });
     spawned

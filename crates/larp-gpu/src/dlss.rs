@@ -1353,6 +1353,37 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     FFX_OK
 }
 
+const SR_MIN_PHASES: i32 = 16;
+const RR_MIN_PHASES: i32 = 32;
+
+/// Halton jitter phase count for a render-to-display width ratio, matching
+/// NVIDIA DLSS Programming Guide section 3.7.1 and DLSS-RR Guide section 3.6:
+/// `ceil(8 * (display / render)^2)` with a floor of 16 under DLSS SR and 32
+/// while Ray Reconstruction is active; `LARP_DLSS_JITTER_32=0|1` pins the
+/// 32-phase floor off or on.
+fn jitter_phase_count_with(render: u32, display: u32, floor_32: bool) -> i32 {
+    let floor = if floor_32 { RR_MIN_PHASES } else { SR_MIN_PHASES };
+    if render == 0 || display == 0 {
+        return floor;
+    }
+    let ratio = f64::from(display) / f64::from(render);
+    let phases = (8.0 * ratio * ratio).ceil().clamp(1.0, f64::from(i32::MAX)) as i32;
+    phases.max(floor)
+}
+
+fn parse_jitter_32(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => Some(true),
+        "0" | "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn jitter_32_override() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| parse_jitter_32(std::env::var("LARP_DLSS_JITTER_32").ok().as_deref()))
+}
+
 /// FSR's Halton number (`ffx_fsr3upscaler.cpp` `halton`).
 fn halton(index: i32, base: i32) -> f32 {
     let (mut f, mut result) = (1.0f32, 0.0f32);
@@ -1399,8 +1430,9 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // NVIDIA DLSS-RR Guide §3.6: >= 32 Halton phases under Ray Reconstruction, >= 16 under DLSS SR.
+            let floor_32 = jitter_32_override().unwrap_or_else(crate::rr::ready);
+            let count = jitter_phase_count_with(render, display, floor_32);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -3189,6 +3221,36 @@ pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dlss_jitter_phases_round_up_with_16_sr_and_32_rr_floors() {
+        for (render, display, sr, rr) in [
+            (2560, 2560, 16, 32),
+            (1972, 2560, 16, 32),
+            // Quality 2560/1707 => 8 * 1.4997^2 = 17.993 -> 18 (not truncated to 17).
+            (1707, 2560, 18, 32),
+            (1712, 2560, 18, 32),
+            (1484, 2560, 24, 32),
+            (1280, 2560, 32, 32),
+            (848, 2560, 73, 73),
+            (8192, 1080, 16, 32),
+            (0, 2560, 16, 32),
+            (2560, 0, 16, 32),
+            (1, u32::MAX, i32::MAX, i32::MAX),
+        ] {
+            assert_eq!(super::jitter_phase_count_with(render, display, false), sr, "{render}->{display} sr");
+            assert_eq!(super::jitter_phase_count_with(render, display, true), rr, "{render}->{display} rr");
+        }
+        assert_eq!(super::parse_jitter_32(None), None);
+        assert_eq!(super::parse_jitter_32(Some("")), None);
+        assert_eq!(super::parse_jitter_32(Some("auto")), None);
+        for word in ["1", " on ", "TRUE"] {
+            assert_eq!(super::parse_jitter_32(Some(word)), Some(true), "{word:?}");
+        }
+        for word in ["0", " off ", "FaLsE"] {
+            assert_eq!(super::parse_jitter_32(Some(word)), Some(false), "{word:?}");
+        }
+    }
+
     #[test]
     fn jitter_overrides_apply_only_to_the_selected_backend() {
         let j = [0.25, -0.5];

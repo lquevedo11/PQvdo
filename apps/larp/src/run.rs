@@ -340,14 +340,26 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
+    // An unchecked kind lookup on the title screen. On by default: it acts
+    // only on the one read that would end the process.
+    if !std::env::var("LARP_KIND_LOOKUP_GUARD").is_ok_and(|value| value.trim() == "0")
+        && larp_loader::enable_kind_lookup_guard(&hash, image.base())
+    {
+        tracing::info!("kind lookup guard enabled (LARP_KIND_LOOKUP_GUARD=0 turns it off)");
+    }
     // On unless 0. The handler only counts; the stall observer's thread asks for what to log.
     if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|value| value.trim() == "0") {
         tracing::info!("script guard off");
-    } else if larp_loader::enable_script_guard(&hash, image.base()) {
-        larp_hle::modules::d3d12x::notices_from(larp_loader::script_guard_notice);
-        tracing::info!("script guard on");
     } else {
-        tracing::info!("script guard off: not the title image it knows");
+        if larp_loader::enable_script_guard(&hash, image.base()) {
+            larp_hle::modules::d3d12x::notices_from(larp_loader::script_guard_notice);
+            tracing::info!("script guard on");
+        } else {
+            tracing::info!("script guard off: not the title image it knows");
+        }
+        if larp_loader::enable_script_list_guard(&hash, image.base()) {
+            tracing::info!("script missing-list guard on");
+        }
     }
     larp_loader::report_script_faults(&hash, image.base(), larp_gpu::list::dstorage_backlog);
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
