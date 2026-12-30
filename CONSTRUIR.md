@@ -30,6 +30,7 @@ Com as ferramentas da tabela, o mesmo commit dá o mesmo `fruki.exe`, byte a byt
 |---|---|
 | `cargo test --release --locked -p fruki-core -p fruki-contrato -p fruki-carregador -p fruki-entrada` | tudo passa, em qualquer sistema (depois do `fazer.sh`: o carregador é provado com o módulo) |
 | `cargo test --release --locked -p fruki-carregador -p fruki-d3d12 -p fruki --target x86_64-pc-windows-msvc` | tudo passa, no Windows, com um D3D12 qualquer. A prova do TLS diz o que ficou incompleto; no Windows, rodada com o argumento `windows` e o `tls_crt.exe` ao lado, nada pode ficar |
+| `fruki.exe dependencias gerado/tls.bin nomes` | `kernel32.dll` presente, `prova.dll` não comprovada, código 0 |
 | `fruki.exe programa excecoes_crt.exe`, feito como diz `prova/excecoes_crt.cpp` | `__except: 1`, depois `ERRO` com o limite, código 1 |
 | `fruki.exe programa tls_crt.exe`, feito como diz `prova/tls_crt.cpp` | `161 threads, 160 destrutores, 0 erros`, código 0 |
 | `fruki.exe conferir saida` | última linha `CERTO`, código 0 |

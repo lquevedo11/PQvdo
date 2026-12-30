@@ -272,6 +272,31 @@ impl Imagem {
         })
     }
 
+    /// Os nomes da tabela de importação, em minúsculas, sem repetir. Só lê `b`.
+    pub fn dependencias(&self, b: &[u8]) -> Res<Vec<String>> {
+        const O: &str = "tabela de importação";
+        let (rva, tam) = self.importacoes;
+        let mut nomes = Vec::new();
+        if tam == 0 {
+            return Ok(nomes);
+        }
+        let tabela = self.bytes_de_rva(b, rva, O)?;
+        for d in tabela[..tabela.len().min(tam as usize)].chunks_exact(20) {
+            if d == [0; 20] {
+                nomes.sort_unstable();
+                nomes.dedup();
+                return Ok(nomes);
+            }
+            let nome = texto_em(self.bytes_de_rva(b, u32_em(d, 12, O)?, O)?, 0, O)?;
+            // Vai para o terminal: nada de sequências de controle.
+            if nome.is_empty() || !nome.bytes().all(|c| (32..=126).contains(&c)) {
+                return Err(Erro::Formato(O));
+            }
+            nomes.push(nome.to_ascii_lowercase());
+        }
+        Err(Erro::Formato(O))
+    }
+
     /// PE Format da Microsoft, "Delay-Load Directory Table", atributos
     /// RvaBased, e "Import Lookup Table" PE32+. Sem resolver nenhuma função,
     /// sem aceitar VAs legados, sem chamar o helper de delay-load.
@@ -793,6 +818,37 @@ pub(crate) mod testes {
     }
 
     #[test]
+    fn dependencias_do_arquivo_sao_as_que_importar_pede() {
+        for modulo in [MODULO, COM_TLS] {
+            let im = Imagem::ler(modulo).unwrap();
+            let mut m = vec![0; im.tamanho as usize];
+            im.montar(modulo, &mut m).unwrap();
+            let mut pedidas = Vec::new();
+            im.importar(&mut m, |dll, _| {
+                pedidas.push(dll.to_owned());
+                Some(7)
+            }).unwrap();
+            pedidas.sort_unstable();
+            pedidas.dedup();
+            assert_eq!(im.dependencias(modulo), Ok(pedidas));
+
+            // Um nome repetido conta uma vez; um com controle de terminal, nenhuma.
+            let s = im.secoes.iter().find(|s| (s.rva..s.rva + s.tamanho).contains(&im.importacoes.0)).unwrap();
+            let t = (im.importacoes.0 - s.rva + s.arquivo) as usize;
+            let nome = |i: usize| u32_em(modulo, t + 20 * i + 12, "").unwrap();
+            let mut b = modulo.to_vec();
+            trocar(&mut b, &[(t + 12, nome(1))]);
+            assert_eq!(im.dependencias(&b).unwrap().len(), im.dependencias(modulo).unwrap().len() - 1);
+            let mut b = modulo.to_vec();
+            b[(nome(0) - s.rva + s.arquivo) as usize] = 0x1b;
+            assert_eq!(im.dependencias(&b), Err(Erro::Formato("tabela de importação")));
+            let mut b = modulo.to_vec();
+            trocar(&mut b, &[(t + 12, im.tamanho)]);
+            assert_eq!(im.dependencias(&b), Err(Erro::Formato("tabela de importação")));
+        }
+    }
+
+    #[test]
     fn cada_checagem_do_tls_recusa_o_seu_e_deixa_o_vizinho() {
         let im = Imagem::ler(COM_TLS).unwrap();
         let t = im.tls.unwrap();
@@ -876,6 +932,7 @@ pub(crate) mod testes {
                 b[onde] = [0, 0xff, 0x7f, 0x80, acaso(256) as u8][acaso(5)];
             }
             let _ = pronta(&b, 0x1000_0000);
+            let _ = Imagem::ler(&b).and_then(|im| im.dependencias(&b));
         }
     }
 }

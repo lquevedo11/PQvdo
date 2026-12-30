@@ -49,6 +49,18 @@ A análise não comprova que o PE seja executável: não executa o delay-load he
 
 Que a recusa vem antes de haver memória está em teste (`carregador/src/mapa.rs`): com a tabela, a reserva não é pedida; sem ela, o mesmo arquivo chega lá. À parte, um EXE nosso compilado com `/DELAYLOAD` deu a mesma lista do `llvm-readobj` e não rodou; o mesmo fonte sem a opção rodou.
 
+## Dependências de um executável
+
+`fruki.exe dependencias <exe>` lê a tabela de importação só do arquivo: não o mapeia, não o executa e não carrega nenhuma das bibliotecas. É para executáveis nossos ou autorizados. Mostra contagens; os nomes, só com `nomes` no fim, para a saída poder ser contada a outros sem dizer de que programa é.
+
+| Grupo | Como se sabe | O que não prova |
+|---|---|---|
+| conjuntos de API | [`IsApiSetImplemented`](https://learn.microsoft.com/en-us/windows/win32/api/apiquery2/nf-apiquery2-isapisetimplemented) | a Microsoft avisa: nem arquivo, nem função, nem que a chamada dê certo |
+| pasta do sistema | o arquivo existe | que seja da Microsoft, nem função, ordinal ou ABI |
+| não comprovadas | o resto, e todo nome que seja um caminho | que falte: só que ninguém respondeu por ela |
+
+As dos dois primeiros grupos já são do Windows: o `programa` as pede a ele, e a Fruki não as refaz. Os limites do carregador valem aqui também: o que ele não lê (.NET, importação adiada) sai como `ERRO`.
+
 ## TLS do módulo
 
 O Windows só dá um bloco de TLS por thread a quem ele mesmo carregou, e não há função pública para pedir um. O `fruki.exe` então reserva o começo do bloco **dele** e o empresta ao módulo, com o índice dele. O Windows continua criando e soltando os blocos; a Fruki copia o modelo do módulo em cada thread nova e repassa os avisos. Nenhum bloco de outra DLL é tocado, e o TEB não é lido.

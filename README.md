@@ -228,6 +228,7 @@ O que impede carregar um jogo: [INTERFACES.md](INTERFACES.md). O que fazer a seg
     fruki.exe interfaces [pasta]  o ID3D12Device1 no sistema e na Fruki, com os mesmos códigos e bytes
     fruki.exe device10            o ID3D12Device10 e a lista 8 no sistema e na Fruki, e o que ela recusa
     fruki.exe medir <pasta>       a mesma carga com e sem o controlador de memória, com os tempos e o ruído
+    fruki.exe dependencias <exe> [nomes]  conta as bibliotecas que um executável declara; não o mapeia nem as carrega
     fruki.exe teto <pasta>        ofertas entregues no prazo sob um teto de memória inventado
     fruki.exe cache <pasta>       onde vai o tempo de criar pipelines, com e sem o nosso cache
     fruki.exe janela              a cena com o menu: F9 e F10
