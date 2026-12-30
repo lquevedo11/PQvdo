@@ -189,15 +189,15 @@
       "pacotes": {
         "intel": {
           "arquivo": "Polar-0.3.7-intel.zip",
-          "tamanho_bytes": 18962485,
+          "tamanho_bytes": 18971425,
           "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.3.7/programas/Polar-0.3.7-intel.zip",
-          "git_blob_sha1": "fa6ddf29b5207e311a9f57f36c02d774c72e568c"
+          "git_blob_sha1": "cfba3c0bdb6aed37b6281ad51d59b03db782102a"
         },
         "ryzen": {
           "arquivo": "Polar-0.3.7-ryzen.zip",
-          "tamanho_bytes": 19146062,
+          "tamanho_bytes": 19156102,
           "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.3.7/programas/Polar-0.3.7-ryzen.zip",
-          "git_blob_sha1": "8b2bfaae4cac065b35670df0c05f0bbedb8939b7"
+          "git_blob_sha1": "3cbe37f37ebe85146b2484711297251ccb59bafd"
         }
       }
     }
