@@ -1,0 +1,11 @@
+[package]
+name = "fruki-salvos"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+# À parte do runtime, como `video` e `transporte`, até haver quem o chame.
+[workspace]

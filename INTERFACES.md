@@ -31,7 +31,8 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 | TLS, importação adiada e `GetProcAddress` do módulo | [PE Format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#delay-load-import-tables-image-only) | TLS **operacional**, um módulo por vez ([abaixo](#tls-do-módulo)). Importação adiada continua recusada. O diagnóstico de importação adiada RVA-based agora lista os símbolos presentes no diretório PE de forma estática, sem mapear o módulo nem resolver símbolos. `GetProcAddress` do módulo continua faltando. Pôr DLLs nossas ao lado do programa está fora do projeto |
 | Camada de depuração (`D3D12GetDebugInterface`) | [documentação pública](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-d3d12getdebuginterface) | controladores de configuração de Debug e DRED do sistema; detalhes abaixo |
 | `DXGIGetDebugInterface1` | documentação pública do DXGI | recusado com o nome |
-| Partes do GDK para PC (entrada, armazenamento, usuário) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |
+| `XGameSave`, os salvos | [docs.xbox.com](https://docs.xbox.com/reference/system/xgamesave/xgamesave_members) | [`salvos/`](salvos/README.md): pronta para quem compila a fonte; um programa já compilado ainda não chega nela |
+| Outras partes do GDK para PC (entrada, usuário) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |
 | Reflex e Frame Generation | os SDKs públicos da NVIDIA, com a licença deles | nada escrito; Frame Gen ainda precisa de profundidade e vetores de movimento, que só o jogo tem |
 
 ### Controladores de diagnóstico de PC
