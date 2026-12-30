@@ -1,13 +1,13 @@
 {
  "versao": "0.3.7",
  "estado": "ainda não testada no jogo",
- "commit": "2d1d312d89ca",
+ "commit": "b4f7890ba96b",
  "compilador": "Rust 1.98.1, MSVC 14.44, release, LTO, sem PGO",
  "pacotes": {
   "intel": {
    "arquivo": "Polar-0.3.7-intel.zip",
-   "tamanho_bytes": 18962485,
-   "sha256": "58117f7efd20bb2f766ed82736e8b14fe220cf872a7d7c860b34bf605106df21",
+   "tamanho_bytes": 18971425,
+   "sha256": "3d84f4eaef803cee805fa7447b67b6a9cc758e6d77c4ea76679eab20606a792b",
    "processador": "-C target-cpu=raptorlake -C target-feature=-kl,-widekl",
    "arquivos_sha256": {
     "shader-replace/8e5d070d8d4793ea.compute.views": "a81f22f176a967040b0cf3218035a6033b7d8bd52f5312cb840a65e0a6623426",
@@ -197,24 +197,24 @@
     "bindings.ini": "a0892f1e6d924d78fe1a22f2f792a9550df633dcd47bdeeaab439f4005576ea5",
     "BAIXAR-BIBLIOTECAS.cmd": "173db9d979bd3a64a5e55c0e94a47be73065c8c319f5a4713ea82c639926e434",
     "LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
-    "licenses/CREDITOS.md": "1ea2c9633f40544b649a085e25efbf90ae3afe57ccfe0fab2aee3e7953402c57",
+    "licenses/CREDITOS.md": "bb023466b12eafa6541afbd9ee6189d9c15021830645e07fda561ad14b5c65e4",
     "licenses/D3D12MA-LICENSE.txt": "5478a2f36b736e13dd3250b9c71a4ab521bc327fb9d112a92c647bf3e69ddb68",
     "licenses/NIS-LICENSE.txt": "2c18479a926a5acc9efe8c5392bedde18848a6c25fecfc79b325bf800f756eb5",
     "licenses/VI-Ultrawide-CREDITS.txt": "93c7c325b5bcca397c0bb87f16e83761536588fe7d555bbb6fc1794b85cce6ca",
     "licenses/D3D12MA-NOTICES.txt": "e23b1d153f251d0faa5be799f44d3845063b07db22287df4006d4416c431abc5",
     "licenses/Archivo-OFL.txt": "1778201b7bd33e8c08a2eda32a4ad2f69bc38ced9731b01cc3fc47f268c8ef3c",
     "scripts/get-runtimes.ps1": "db8f64ae0430e07a7bfeb9a7fb5528b6791a9f49243fad4d8aa0f6b991f7563b",
-    "LEIA-ME.txt": "60df39122f1a963af1c16b8b8a7c67564764aafccefab87efe7c5236054c8d0b",
-    "polar-intel.exe": "e47c232e6f3b505bd23d073b9a96b832076f575cb95b6785fc748cf4c98f4f4e"
+    "LEIA-ME.txt": "0cb84c25f4066303002c5024387dc2f22aabc70534d54d4c3296b3eee1d3f8e3",
+    "polar-intel.exe": "1acddf7d10a5945d8320d0d754fa4271577bb18e6946b8c0d77f9a4da7ed63e0"
    }
   },
   "ryzen": {
    "arquivo": "Polar-0.3.7-ryzen.zip",
-   "tamanho_bytes": 19146062,
-   "sha256": "615bdb1b6cf09607719f63860af4e7a02fe9aba78305db03408c7383e8ee5242",
+   "tamanho_bytes": 19156102,
+   "sha256": "19e6c7d4a26200bcdbe363ad5eee06cb87a9c1447a13aa38536ff8cac67012ad",
    "processador": "-C target-cpu=znver3",
    "arquivos_sha256": {
-    "polar-ryzen.exe": "24aecd44a48524fc99b612c5a1c2d4d15d343578eaded7360abf30d3ff9ab25b",
+    "polar-ryzen.exe": "cad67c6c3f936289f78582578d5a0f31f2d0f4a3e60558e84ca785c9f9e5640b",
     "shader-replace/8e5d070d8d4793ea.compute.views": "a81f22f176a967040b0cf3218035a6033b7d8bd52f5312cb840a65e0a6623426",
     "shader-replace/7c1419b5888b6d38.compute.dxil": "91efa433d6c6d4f8dfdc64f6d43cd6a56503f08f5541b543999d259eb94216af",
     "shader-replace/d50c03da6d935d87.compute.dxil": "04b49cb90ad78491be59d04952abc188f7d3899f99829cb695341975ce7f9d73",
@@ -402,14 +402,14 @@
     "bindings.ini": "a0892f1e6d924d78fe1a22f2f792a9550df633dcd47bdeeaab439f4005576ea5",
     "BAIXAR-BIBLIOTECAS.cmd": "173db9d979bd3a64a5e55c0e94a47be73065c8c319f5a4713ea82c639926e434",
     "LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
-    "licenses/CREDITOS.md": "1ea2c9633f40544b649a085e25efbf90ae3afe57ccfe0fab2aee3e7953402c57",
+    "licenses/CREDITOS.md": "bb023466b12eafa6541afbd9ee6189d9c15021830645e07fda561ad14b5c65e4",
     "licenses/D3D12MA-LICENSE.txt": "5478a2f36b736e13dd3250b9c71a4ab521bc327fb9d112a92c647bf3e69ddb68",
     "licenses/NIS-LICENSE.txt": "2c18479a926a5acc9efe8c5392bedde18848a6c25fecfc79b325bf800f756eb5",
     "licenses/VI-Ultrawide-CREDITS.txt": "93c7c325b5bcca397c0bb87f16e83761536588fe7d555bbb6fc1794b85cce6ca",
     "licenses/D3D12MA-NOTICES.txt": "e23b1d153f251d0faa5be799f44d3845063b07db22287df4006d4416c431abc5",
     "licenses/Archivo-OFL.txt": "1778201b7bd33e8c08a2eda32a4ad2f69bc38ced9731b01cc3fc47f268c8ef3c",
     "scripts/get-runtimes.ps1": "db8f64ae0430e07a7bfeb9a7fb5528b6791a9f49243fad4d8aa0f6b991f7563b",
-    "LEIA-ME.txt": "c27f68c5fa98ca5fe6fcbd325a59866b437f697823bb59bcb1ccac89d3d47758"
+    "LEIA-ME.txt": "f7f7deaddff4460430e5212121dac9910749fece744ef2ff291bde04abeefc1c"
    }
   }
  }
