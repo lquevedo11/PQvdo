@@ -57,11 +57,16 @@ fn dono(dll: &str, f: Nome) -> Option<u64> {
         // Nunca a que estiver por perto: só as conferidas, se o usuário deu a pasta.
         (fruki_efeitos::DLL, Nome::Texto(f)) => fruki_efeitos::nomes(f),
         (fruki_efeitos::DLL, Nome::Ordinal(_)) => None,
-        ("xinput1_4.dll", Nome::Texto("XInputGetState") | Nome::Ordinal(2)) => Some(fruki_entrada::xinput_get_state_programa as *const c_void as u64),
         ("kernel32.dll", Nome::Texto("ExitProcess")) => Some(fim as *const c_void as u64),
         ("kernel32.dll" | "ntdll.dll", Nome::Texto("RtlPcToFileHeader")) => Some(de_que_modulo as *const c_void as u64),
         (_, Nome::Texto("_CxxThrowException")) => Some(lancar as *const c_void as u64),
-        (dll, f) => do_sistema(dll, f),
+        (dll, f) => {
+            let (nome, ordinal) = match f {
+                Nome::Texto(n) => (Some(n), 0),
+                Nome::Ordinal(n) => (None, n),
+            };
+            fruki_entrada::xinput_programa(dll, nome, ordinal).map(|p| p as u64).or_else(|| do_sistema(dll, f))
+        }
     }
 }
 

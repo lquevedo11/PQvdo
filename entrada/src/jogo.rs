@@ -85,10 +85,25 @@ pub(crate) struct ProgramaEntrada {
     rota: crate::Rota,
     publicacao: Publicacao,
     janela: Option<usize>,
+    vibra: Option<u32>,
 }
 
 #[cfg(any(windows, test))]
 impl ProgramaEntrada {
+    /// Onde está, no Windows, o controle que o programa vê na posição 0.
+    pub(crate) fn posicao(&self) -> Option<u32> {
+        self.rota.posicao()
+    }
+
+    pub(crate) fn vibrou(&mut self) {
+        self.vibra = self.posicao();
+    }
+
+    /// O controle que ficou vibrando e já não é o do programa: foi trocado, ou a janela saiu da frente. Diz uma vez.
+    pub(crate) fn parar(&mut self) -> Option<u32> {
+        self.vibra.take_if(|v| self.rota.posicao() != Some(*v))
+    }
+
     pub(crate) fn quadro(&mut self, lido: Option<&[(crate::Fonte, Controle)]>, agora: u64) -> Option<Pacote> {
         if lido.is_none() {
             self.rota = crate::Rota::default();

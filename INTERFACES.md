@@ -37,6 +37,7 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 | Mensagem, erro e texto na tela (`XGameUi`) | [docs.xbox.com](https://docs.xbox.com/reference/system/xgameui/xgameui_members) | [`ui/`](ui/README.md): idem; quem desenha é o anfitrião |
 | Perfil local (`XUser`, sem conta) | [docs.xbox.com](https://docs.xbox.com/reference/system/xuser/xuser_members) | [`usuario/`](usuario/README.md): idem |
 | HDR e apagar da tela (`XDisplay`) | [docs.xbox.com](https://docs.xbox.com/reference/system/xdisplay/xdisplay_members) | [`tela/`](tela/README.md): só informa; adiar é escolha do anfitrião |
+| Controle do programa PC (`XInput` 1.3, 1.4, 9.1.0 e UAP) | [Microsoft Learn](https://learn.microsoft.com/windows/win32/xinput/xinput-game-controller-apis-portal) | `fruki programa`: estado, vibração, capacidades, bateria, teclas e áudio vão todos ao controle ativo, que o programa vê na posição 0, e só com a janela dele na frente. O que ficou vibrando para na próxima consulta. Falta provar com controle ligado |
 | Outras partes do GDK para PC (entrada) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |
 | Reflex e Frame Generation | os SDKs públicos da NVIDIA, com a licença deles | nada escrito; Frame Gen ainda precisa de profundidade e vetores de movimento, que só o jogo tem |
 

@@ -36,6 +36,15 @@ fn parado(c: &Controle) -> bool {
 }
 
 impl Rota {
+    /// A posição do XInput que vale agora; `None` se não há controle ou ele não veio por lá.
+    #[cfg(any(windows, test))]
+    pub(crate) fn posicao(&self) -> Option<u32> {
+        match self.atual {
+            Some(Fonte::XInput(i)) => Some(i),
+            _ => None,
+        }
+    }
+
     /// `ligados` em ordem de preferência para quando ninguém foi usado ainda.
     pub fn escolher(&mut self, ligados: &[(Fonte, Controle)], agora: u64) -> Option<(Fonte, Controle)> {
         let Some(&atual) = ligados.iter().find(|(f, _)| Some(*f) == self.atual) else {

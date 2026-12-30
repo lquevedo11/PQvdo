@@ -11,7 +11,7 @@ mod perfil;
 mod rota;
 
 #[cfg(windows)]
-pub use aparelhos::{Aparelhos, iniciar_programa, xinput_get_state, xinput_get_state_programa};
+pub use aparelhos::{Aparelhos, iniciar_programa, xinput_get_state, xinput_programa};
 pub use jogo::{Pacote, publicar, visivel_ao_jogo, xinput};
 pub use menu_sessao::SessaoMenu;
 pub use perfil::{Familia, Perfil, gravar};

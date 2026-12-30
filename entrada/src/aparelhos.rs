@@ -8,10 +8,10 @@ use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Devices::HumanInterfaceDevice::*;
 use windows::Win32::Foundation::{ERROR_BAD_ARGUMENTS, ERROR_DEVICE_NOT_CONNECTED, ERROR_SUCCESS, HANDLE, HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Input::XboxController::{XINPUT_GAMEPAD, XINPUT_STATE, XInputGetState};
+use windows::Win32::UI::Input::XboxController::*;
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::{GIDC_REMOVAL, GetForegroundWindow, GetWindowThreadProcessId, WM_INPUT, WM_INPUT_DEVICE_CHANGE};
-use windows::core::Result;
+use windows::core::{PWSTR, Result};
 
 use fruki_core::fruki_menu::FrukiButton as B;
 
@@ -258,12 +258,17 @@ impl ProgramaHost {
     fn ler(&mut self) -> Option<crate::Pacote> {
         let agora = self.comeco.elapsed().as_millis() as u64;
         let coletor = &mut self.coletor;
-        self.entrada.amostrar(agora, janela_propria, |reiniciar| {
+        let p = self.entrada.amostrar(agora, janela_propria, |reiniciar| {
             if reiniciar {
                 *coletor = ColetorXInput::default();
             }
             coletor.ler()
-        })
+        });
+        if let Some(v) = self.entrada.parar() {
+            // SAFETY: estrutura nossa. Se o controle já saiu, não há o que parar.
+            unsafe { XInputSetState(v, &XINPUT_VIBRATION::default()) };
+        }
+        p
     }
 }
 
@@ -308,9 +313,128 @@ pub unsafe extern "system" fn xinput_get_state_programa(qual: u32, estado: *mut 
     unsafe { escrever_estado(p, estado) }
 }
 
+/// As outras perguntas do XInput, para o mesmo controle que `xinput_get_state_programa` mostra na posição 0. Sem isto iriam
+/// à posição 0 do Windows, que pode ser outro controle, e com a janela de outro programa na frente.
+fn no_controle_do_programa(qual: u32, pedir: impl FnOnce(&mut crate::jogo::ProgramaEntrada, u32) -> u32) -> u32 {
+    if qual > 3 {
+        return ERROR_BAD_ARGUMENTS.0;
+    }
+    let mut dono = PROGRAMA.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(p) = dono.as_mut().filter(|_| qual == 0) else { return ERROR_DEVICE_NOT_CONNECTED.0 };
+    match p.ler().and_then(|_| p.entrada.posicao()) {
+        Some(real) => pedir(&mut p.entrada, real),
+        None => ERROR_DEVICE_NOT_CONNECTED.0,
+    }
+}
+
+/// # Safety
+/// Como a do Windows.
+pub unsafe extern "system" fn xinput_set_state_programa(qual: u32, vibracao: *const XINPUT_VIBRATION) -> u32 {
+    if vibracao.is_null() {
+        return ERROR_BAD_ARGUMENTS.0;
+    }
+    // SAFETY: o ponteiro de quem chamou, que não é nulo.
+    no_controle_do_programa(qual, |entrada, real| {
+        entrada.vibrou();
+        unsafe { XInputSetState(real, vibracao) }
+    })
+}
+
+/// # Safety
+/// Como a do Windows.
+pub unsafe extern "system" fn xinput_get_capabilities_programa(qual: u32, quais: XINPUT_FLAG, saida: *mut XINPUT_CAPABILITIES) -> u32 {
+    if saida.is_null() {
+        return ERROR_BAD_ARGUMENTS.0;
+    }
+    // SAFETY: o ponteiro de quem chamou, que não é nulo.
+    no_controle_do_programa(qual, |_, real| unsafe { XInputGetCapabilities(real, quais, saida) })
+}
+
+/// # Safety
+/// Como a do Windows.
+pub unsafe extern "system" fn xinput_get_battery_programa(qual: u32, tipo: BATTERY_DEVTYPE, saida: *mut XINPUT_BATTERY_INFORMATION) -> u32 {
+    if saida.is_null() {
+        return ERROR_BAD_ARGUMENTS.0;
+    }
+    // SAFETY: o ponteiro de quem chamou, que não é nulo.
+    no_controle_do_programa(qual, |_, real| unsafe { XInputGetBatteryInformation(real, tipo, saida) })
+}
+
+/// # Safety
+/// Como a do Windows.
+pub unsafe extern "system" fn xinput_get_keystroke_programa(qual: u32, reservado: u32, tecla: *mut XINPUT_KEYSTROKE) -> u32 {
+    if tecla.is_null() {
+        return ERROR_BAD_ARGUMENTS.0;
+    }
+    let qual = if qual == XUSER_INDEX_ANY { 0 } else { qual };
+    // SAFETY: o ponteiro de quem chamou, que não é nulo; o Windows o preenche antes de se mudar a posição.
+    no_controle_do_programa(qual, |_, real| unsafe {
+        let r = XInputGetKeystroke(real, Some(reservado), tecla);
+        if r == ERROR_SUCCESS.0 {
+            (*tecla).UserIndex = 0;
+        }
+        r
+    })
+}
+
+/// # Safety
+/// Como a do Windows.
+pub unsafe extern "system" fn xinput_get_audio_programa(qual: u32, saida: PWSTR, n_saida: *mut u32, captura: PWSTR, n_captura: *mut u32) -> u32 {
+    // SAFETY: os ponteiros de quem chamou, que podem ser nulos.
+    no_controle_do_programa(qual, |_, real| unsafe { XInputGetAudioDeviceIds(real, Some(saida), Some(n_saida), Some(captura), Some(n_captura)) })
+}
+
+/// O que `fruki programa` põe no lugar das funções do XInput; `None` para as que não dependem da posição.
+pub fn xinput_programa(dll: &str, nome: Option<&str>, ordinal: u16) -> Option<*const c_void> {
+    let nome = match (dll, nome) {
+        ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll" | "xinputuap.dll", Some(n)) => n,
+        // A biblioteca do SDK pede a 1_4 só por número. O 10 não há na 1_3.
+        ("xinput1_4.dll" | "xinput1_3.dll", None) => match ordinal {
+            2 => "XInputGetState",
+            3 => "XInputSetState",
+            4 => "XInputGetCapabilities",
+            7 => "XInputGetBatteryInformation",
+            8 => "XInputGetKeystroke",
+            10 if dll == "xinput1_4.dll" => "XInputGetAudioDeviceIds",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(match nome {
+        "XInputGetState" => xinput_get_state_programa as *const c_void,
+        "XInputSetState" => xinput_set_state_programa as *const c_void,
+        "XInputGetCapabilities" => xinput_get_capabilities_programa as *const c_void,
+        "XInputGetBatteryInformation" => xinput_get_battery_programa as *const c_void,
+        "XInputGetKeystroke" => xinput_get_keystroke_programa as *const c_void,
+        "XInputGetAudioDeviceIds" => xinput_get_audio_programa as *const c_void,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod programa_provas {
     use super::*;
+
+    #[test]
+    fn as_quatro_dlls_e_so_o_que_depende_da_posicao() {
+        let get = Some(xinput_get_state_programa as *const c_void);
+        for dll in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll", "xinputuap.dll"] {
+            assert_eq!(xinput_programa(dll, Some("XInputGetState"), 0), get);
+            assert_eq!(xinput_programa(dll, Some("XInputEnable"), 0), None);
+        }
+        assert_eq!(xinput_programa("xinput1_3.dll", None, 2), get);
+        assert_eq!(xinput_programa("xinput9_1_0.dll", None, 2), None);
+        for (n, nome) in [(3, "XInputSetState"), (4, "XInputGetCapabilities"), (7, "XInputGetBatteryInformation"), (8, "XInputGetKeystroke"), (10, "XInputGetAudioDeviceIds")] {
+            let f = xinput_programa("xinput1_4.dll", None, n);
+            assert!(f.is_some() && f == xinput_programa("xinput1_4.dll", Some(nome), 0), "{n}");
+        }
+        assert_eq!(xinput_programa("user32.dll", Some("XInputGetState"), 0), None);
+        let v = XINPUT_VIBRATION::default();
+        // Sem programa, ou noutra posição, não se chega ao controle de ninguém.
+        assert_eq!(unsafe { xinput_set_state_programa(1, &v) }, ERROR_DEVICE_NOT_CONNECTED.0);
+        assert_eq!(unsafe { xinput_set_state_programa(4, &v) }, ERROR_BAD_ARGUMENTS.0);
+        assert_eq!(unsafe { xinput_set_state_programa(0, std::ptr::null()) }, ERROR_BAD_ARGUMENTS.0);
+    }
 
     #[test]
     fn sessao_pode_ter_um_unico_dono_e_limpa_ao_sair() {

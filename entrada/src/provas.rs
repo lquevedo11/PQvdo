@@ -509,3 +509,27 @@ fn programa_so_coleta_com_foco_e_descarta_se_mudar_durante_a_leitura() {
     assert_eq!(amostra(&mut entrada, 8, outra, false, c).unwrap().botoes, 0x1000);
     assert_eq!(entrada.amostrar(9, || None, |_| panic!("coletou após perda de foco")), None);
 }
+
+#[test]
+fn programa_vibra_o_controle_que_ve_e_so_enquanto_o_ve() {
+    use crate::jogo::ProgramaEntrada;
+    let mut e = ProgramaEntrada::default();
+    let (um, dois) = (Fonte::XInput(1), Fonte::XInput(2));
+    let ver = |e: &mut ProgramaEntrada, t, lido: &[(Fonte, Controle)]| {
+        e.amostrar(t, || Some(1), |_| lido.to_vec());
+        (e.posicao(), e.parar())
+    };
+    let nada = Controle::default();
+    assert_eq!((e.posicao(), e.parar()), (None, None));
+    // O primeiro controle está na posição 1 do Windows, e é o 0 do programa.
+    assert_eq!(ver(&mut e, 0, &[(um, nada), (dois, nada)]), (Some(1), None));
+    e.vibrou();
+    assert_eq!(ver(&mut e, 10, &[(um, nada), (dois, nada)]), (Some(1), None));
+    // Desligou-se: o outro toma a vez, e o que vibrava para, uma vez só.
+    assert_eq!(ver(&mut e, 20, &[(dois, nada)]), (Some(2), Some(1)));
+    assert_eq!(ver(&mut e, 30, &[(dois, nada)]), (Some(2), None));
+    e.vibrou();
+    // Outra janela na frente.
+    assert_eq!(e.amostrar(40, || None, |_| panic!("leu sem foco")), None);
+    assert_eq!((e.posicao(), e.parar(), e.parar()), (None, Some(2), None));
+}
