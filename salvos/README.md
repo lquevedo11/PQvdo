@@ -8,7 +8,7 @@ As 27 funções de [XGameSave](https://docs.xbox.com/reference/system/xgamesave/
 
 ## O anfitrião
 
-Antes de o programa rodar: `fruki_salvos_configurar(raiz, quem, contexto)`. `quem` recebe a alça de usuário do programa e devolve um número fixo dele, ou 0. A Fruki não inventa usuário: sem isto, ou com 0, abrir dá `E_GS_NO_ACCESS`. Cada par usuário e SCID tem a sua pasta, com formato nosso; a pasta da Microsoft não é lida nem escrita.
+Antes de o programa rodar: `fruki_salvos_configurar(raiz, quem, contexto)`. `quem` recebe a alça de usuário do programa e devolve um número fixo dele, ou 0. O [perfil local](../usuario/README.md) tem uma pronta, `fruki_usuario_numero`. A Fruki não inventa usuário: sem isto, ou com 0, abrir dá `E_GS_NO_ACCESS`. Cada par usuário e SCID tem a sua pasta, com formato nosso; a pasta da Microsoft não é lida nem escrita.
 
 Quem usa o [`base`](../base/README.md) passa as funções dele a `fruki_salvos_observar`, e as alças daqui entram no `XSystemHandleTrack`.
 

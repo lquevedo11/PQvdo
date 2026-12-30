@@ -4,6 +4,7 @@
 //   prova <pasta> conferir <n>     depois da queda: geração inteira, e n ou mais nova
 #include "fruki_salvos.h"
 #include "fruki_base.h"
+#include "fruki_usuario.h"
 #include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
@@ -177,6 +178,28 @@ static void assincrono() {
     puts("assincrono OK");
 }
 
+// O caminho de um programa de verdade: entra o perfil, abre o espaço dele, grava, e o outro perfil não vê.
+static void com_usuario(const char* pasta) {
+    DA(fruki_salvos_configurar(pasta, fruki_usuario_numero, nullptr), S_OK);
+    XTaskQueueHandle fila; DA(XTaskQueueCreate(XTaskQueueDispatchMode::ThreadPool, XTaskQueueDispatchMode::ThreadPool, &fila), S_OK);
+    XUserHandle us[2]; XGameSaveProviderHandle p;
+    for (uint64_t k : {0, 1, 0}) { // o primeiro volta
+        DA(fruki_usuario_entrar(100 + k, k ? "Segundo" : "Primeiro"), S_OK);
+        XAsyncBlock a{}; a.queue = fila; DA(XUserAddAsync(XUserAddOptions::AddDefaultUserSilently, &a), S_OK); DA(XAsyncGetStatus(&a, true), S_OK); DA(XUserAddResult(&a, &us[k]), S_OK);
+        DA(XGameSaveInitializeProvider(us[k], SCID, false, &p), S_OK);
+        static int volta = 0;
+        CONFERE(contar(p, nullptr) == (volta++ == 2 ? 1 : 0));
+        XGameSaveContainerHandle c; XGameSaveUpdateHandle u;
+        DA(XGameSaveCreateContainer(p, "Dele", &c), S_OK); DA(XGameSaveCreateUpdate(c, "x", &u), S_OK); DA(XGameSaveSubmitBlobWrite(u, "a", (const uint8_t*)"abc", 3), S_OK); DA(XGameSaveSubmitUpdate(u), S_OK);
+        XGameSaveCloseUpdate(u); XGameSaveCloseContainer(c); XGameSaveCloseProvider(p);
+        fruki_usuario_sair();
+        DA(XGameSaveInitializeProvider(us[k], SCID, false, &p), E_GS_NO_ACCESS); // saiu
+        XUserCloseHandle(us[k]);
+    }
+    XTaskQueueCloseHandle(fila);
+    puts("com usuario OK");
+}
+
 int main(int n, char** v) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (n < 2) return 2;
@@ -186,11 +209,11 @@ int main(int n, char** v) {
         fruki_salvos_observar(fruki_base_alca, fruki_base_erro);
         DA(XGameRuntimeInitialize(), S_OK);
         XSystemHandleTrack([](XSystemHandle a, XSystemHandleType t, XSystemHandleCallbackReason r, void*) {
-            CONFERE(a && (t == GameSaveProvider || t == GameSaveContainer || t == GameSaveUpdate) && XSystemIsHandleValid(a) == (r == Created));
+            CONFERE(a && (t == User || t == GameSaveProvider || t == GameSaveContainer || t == GameSaveUpdate) && XSystemIsHandleValid(a) == (r == Created));
             abertas += r == Created ? 1 : -1; criadas += r == Created;
         }, nullptr);
         XErrorSetCallback([](HRESULT hr, const char*, void*) { CONFERE(hr == E_GAMERUNTIME_INVALID_HANDLE); invalidas++; return true; }, nullptr);
-        sincrono(v[1]); assincrono();
+        sincrono(v[1]); assincrono(); com_usuario(v[1]);
         printf("%d alcas, %d ficaram abertas, %d invalidas\n", criadas.load(), abertas.load(), invalidas.load());
         CONFERE(criadas > 20 && abertas == 0 && invalidas > 0);
         XGameRuntimeUninitialize(); DA(XGameRuntimeInitialize(), S_OK);

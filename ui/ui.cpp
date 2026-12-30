@@ -1,5 +1,5 @@
 #include "fruki_ui.h"
-#include "../base/fruki_base.h"
+#include "fruki_base.h"
 #include <XAsyncProvider.h>
 #include <map>
 #include <memory>

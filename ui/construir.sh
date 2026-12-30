@@ -9,8 +9,8 @@ if [ "${4:-}" = win32 ]; then
   objetos=$(ls "$hc"/*.obj | grep -vE '/(fruki_http|prova_http)\.obj$')
   mkdir -p "$saida/ui" "$saida/base"; cp *.h *.cpp "$saida/ui"; cp ../base/fruki_base.h ../base/base.cpp "$saida/base"
   inc=$(realpath --relative-to="$saida" "$inc"); hc=$(realpath --relative-to="$saida" "$hc"); cd "$saida"
-  clang-cl -nologo -std:c++17 -EHsc -MT -O2 -W4 -WX -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS -utf-8 -imsvc "$inc" ui/prova.cpp ui/ui.cpp base/base.cpp $(printf "$hc/%s " $(basename -a $objetos)) \
+  clang-cl -nologo -std:c++17 -EHsc -MT -O2 -W4 -WX -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS -utf-8 -imsvc "$inc" -Ibase ui/prova.cpp ui/ui.cpp base/base.cpp $(printf "$hc/%s " $(basename -a $objetos)) \
     -Feprova-ui.exe -fuse-ld=lld -link winhttp.lib ws2_32.lib crypt32.lib shlwapi.lib advapi32.lib ole32.lib
 else
-  g++ -std=c++17 -O1 -g ${SAN:-} -Wall -Wextra -Werror -pthread -isystem "$inc" prova.cpp ui.cpp ../base/base.cpp "$hc/libHttpClient.Linux.so" -Wl,-rpath,"$hc" -o "$saida/prova-ui"
+  g++ -std=c++17 -O1 -g ${SAN:-} -Wall -Wextra -Werror -pthread -isystem "$inc" -I../base prova.cpp ui.cpp ../base/base.cpp "$hc/libHttpClient.Linux.so" -Wl,-rpath,"$hc" -o "$saida/prova-ui"
 fi

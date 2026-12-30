@@ -12,18 +12,18 @@ export CARGO_TARGET_DIR=$saida/cargo
 if [ "${4:-}" = win32 ]; then
   RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target x86_64-pc-windows-msvc
   objetos=$(ls "$hc"/*.obj | grep -vE '/(fruki_http|prova_http)\.obj$')
-  cp *.h *.cpp ../base/fruki_base.h ../base/base.cpp "$saida"; inc=$(realpath --relative-to="$saida" "$inc"); hc=$(realpath --relative-to="$saida" "$hc"); cd "$saida"
-  clang-cl -nologo -std:c++17 -EHsc -MT -O2 -W4 -WX -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS -utf-8 -imsvc "$inc" -c prova.cpp assincrono.cpp prova_local.cpp local.cpp base.cpp
-  for p in "salvos prova.obj assincrono.obj base.obj" "local prova_local.obj local.obj"; do
+  cp *.h *.cpp ../base/fruki_base.h ../base/base.cpp ../usuario/fruki_usuario.h ../usuario/usuario.cpp "$saida"; inc=$(realpath --relative-to="$saida" "$inc"); hc=$(realpath --relative-to="$saida" "$hc"); cd "$saida"
+  clang-cl -nologo -std:c++17 -EHsc -MT -O2 -W4 -WX -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS -utf-8 -imsvc "$inc" -c prova.cpp assincrono.cpp prova_local.cpp local.cpp base.cpp usuario.cpp
+  for p in "salvos prova.obj assincrono.obj base.obj usuario.obj" "local prova_local.obj local.obj"; do
     set -- $p
     clang-cl -nologo -Feprova-$1.exe ${@:2} $(printf "$hc/%s " $(basename -a $objetos)) cargo/x86_64-pc-windows-msvc/release/fruki_salvos.lib \
       -fuse-ld=lld -link winhttp.lib ws2_32.lib crypt32.lib shlwapi.lib advapi32.lib ole32.lib ntdll.lib userenv.lib
   done
 else
   cargo build --release --locked
-  for p in "salvos prova.cpp assincrono.cpp ../base/base.cpp" "local prova_local.cpp local.cpp"; do
+  for p in "salvos prova.cpp assincrono.cpp ../base/base.cpp ../usuario/usuario.cpp" "local prova_local.cpp local.cpp"; do
     set -- $p
-    g++ -std=c++17 -O1 -g ${SAN:-} -Wall -Wextra -Werror -pthread -isystem "$inc" -I../base ${@:2} \
+    g++ -std=c++17 -O1 -g ${SAN:-} -Wall -Wextra -Werror -pthread -isystem "$inc" -I../base -I../usuario ${@:2} \
       "$CARGO_TARGET_DIR/release/libfruki_salvos.a" "$hc/libHttpClient.Linux.so" -Wl,-rpath,"$hc" -o "$saida/prova-$1"
   done
 fi

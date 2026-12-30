@@ -37,7 +37,7 @@ typedef void CALLBACK XGameUiShowErrorDialogUiCallback(XGameUiCallbackHandle cal
 typedef void CALLBACK XGameUiShowTextEntryUiCallback(XGameUiCallbackHandle callbackHandle, XTaskQueueHandle queue, const char* titleText, const char* descriptionText, const char* defaultText, XGameUiTextEntryInputScope inputScope, uint32_t maxTextLength, void* context);
 }
 
-// A Fruki só chama os três últimos: os outros dependem do XUser, que ela não tem.
+// A Fruki só chama os três últimos: os outros falam de contas Xbox, e ela não tem nenhuma.
 struct XGameUiUiCallbacks {
     void* context;
     XGameUiShowPlayerProfileCardUiCallback* showPlayerProfileCardCallback;

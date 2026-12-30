@@ -1,7 +1,7 @@
 // prova-ui: o anfitrião é uma thread à parte que faz o papel do menu: recebe a tela, segue nos próprios quadros, fecha a
 // que o programa cancelou e responde como o usuário responderia. Não abre janela nem lê aparelho nenhum.
 #include "fruki_ui.h"
-#include "../base/fruki_base.h"
+#include "fruki_base.h"
 #include <atomic>
 #include <chrono>
 #include <functional>

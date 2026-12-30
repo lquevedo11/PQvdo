@@ -26,7 +26,7 @@ O que o programa recebe quando o usuário fecha a caixa de texto sem responder, 
 
 ## O que ficou de fora
 
-- **Jogadores, perfil, convites, conquistas:** pedem `XUserHandle`, que a Fruki não tem. A estrutura guarda o lugar deles, e ninguém os chama.
+- **Jogadores, perfil, convites, conquistas:** falam de contas Xbox (XUID), e o [perfil local](../usuario/README.md) não tem uma. A estrutura guarda o lugar deles, e ninguém os chama.
 - **Teclado sem caixa de texto** (`XGameUiTextEntryOpen` e companhia): a folha diz que no PC não existe, e o valor de `E_GAMEUI_TEXTENTRY_NOT_SHOWN` não está publicado.
 - **Entrar em sites** (`XGameUiShowWebAuthentication…`), partilha de estado e a posição dos avisos.
 - O modo de menos recursos que o console impõe com uma tela aberta: o programa não recebe aviso nenhum.
