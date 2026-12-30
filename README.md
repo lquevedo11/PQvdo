@@ -17,7 +17,7 @@ O passo a passo está no LEIA-ME de cada zip. As somas SHA-256 estão em [Polar-
 
 ## 0.3.7 (em desenvolvimento, só código)
 
-Parte da 0.3.5-fg1. **Ainda não foi compilada nem testada no jogo.** Os programas da tabela acima são da 0.3.5. Vai sair em dois pacotes: Raptor Lake (Intel) e Zen 3 (Ryzen).
+Parte da 0.3.5-fg1. **Ainda não foi testada no jogo.** Os programas da tabela acima são da 0.3.5. No Windows, `scripts\compilar.ps1 intel` ou `ryzen` compila cada pacote. Vai sair em dois pacotes: Raptor Lake (Intel) e Zen 3 (Ryzen).
 
 | Mudança | Onde | Chave que volta ao que era |
 | --- | --- | --- |
