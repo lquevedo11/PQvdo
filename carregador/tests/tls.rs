@@ -1,5 +1,8 @@
 //! TLS de um módulo nosso, `prova/tls.cpp`, carregado pela Fruki. Cada caso é um
 //! processo: um módulo que rodou fica até o fim dele.
+//!
+//! Com `windows` de argumento, exige também o que o Windows promete e o Wine 9
+//! não faz: alinhar o bloco a 64 bytes e avisar do fim do processo.
 
 #[cfg(not(all(windows, target_env = "msvc")))]
 fn main() {}
@@ -25,6 +28,7 @@ mod windows_msvc {
     const FIO_NASCE: u32 = 2;
     const FIO_ACABA: u32 = 3;
     const RESERVA: u32 = 64 << 10;
+    const SEM_ALINHAR: &str = "o sistema não alinha o bloco a 64, nem para o executável";
 
     /// Quem, por quê, o que viu, e em que thread.
     static DIARIO: Mutex<Vec<(i32, u32, i32, usize)>> = Mutex::new(Vec::new());
@@ -43,7 +47,10 @@ mod windows_msvc {
             SOLTAS.fetch_add(1, SeqCst);
         }
     }
+    #[repr(align(64))]
+    struct Larga(Cell<u8>);
     thread_local! {
+        static LARGA: Larga = const { Larga(Cell::new(1)) };
         static VIZINHA: Cell<[u8; 256]> = const { Cell::new(PADRAO) };
         /// O Windows repete os números de thread, e o Rust ainda não deu o dele no nascimento.
         static NUMERO: Cell<usize> = const { Cell::new(0) };
@@ -219,6 +226,36 @@ mod windows_msvc {
         NO_FIM.store(true, SeqCst);
     }
 
+    /// O controle é nosso e sem módulo nenhum: o sistema alinha uma variável do
+    /// próprio executável? Só então o módulo pode pedir o mesmo.
+    fn alinhada() {
+        // O `black_box` porque o compilador, crente no tipo, daria a conta por certa.
+        let certa = || LARGA.with(|l| l.0.get() == 1 && std::hint::black_box(&raw const *l as usize).is_multiple_of(64));
+        let fios: Vec<_> = (0..16).map(|_| std::thread::spawn(certa)).collect();
+        if !fios.into_iter().map(|t| t.join().unwrap()).fold(certa(), |a, b| a & b) {
+            println!("{SEM_ALINHAR}");
+            return;
+        }
+        vida_inteira(&com(36, 7 << 20));
+    }
+
+    /// `prova/tls_crt.cpp`, com a CRT de verdade, sozinho ou carregado.
+    fn com_crt() {
+        let m = carregar(&std::fs::read(ao_lado()).unwrap()).unwrap();
+        // SAFETY: quem pôs o arquivo ao lado do teste o escolheu.
+        unsafe { m.executar() };
+        unreachable!("a CRT acaba o processo");
+    }
+    fn ao_lado() -> std::path::PathBuf {
+        std::env::current_exe().unwrap().with_file_name("tls_crt.exe")
+    }
+    fn rodar(c: &mut std::process::Command) -> String {
+        let s = c.output().unwrap();
+        let (texto, erro) = (String::from_utf8_lossy(&s.stdout), String::from_utf8_lossy(&s.stderr));
+        assert!(s.status.success(), "{c:?}: {} {texto}{erro}", s.status);
+        texto.replace("\r\n", "\n")
+    }
+
     pub fn tudo() {
         assert!(vizinhas_certas());
         let t = Imagem::ler(MODULO).unwrap().tls.unwrap();
@@ -228,19 +265,39 @@ mod windows_msvc {
             Some("recusas") => return recusas(),
             Some("solto") => return solto_com_thread(),
             Some("fim") => return fim_do_processo(),
+            Some("alinhada") => return alinhada(),
+            Some("crt") => return com_crt(),
             _ => {}
         }
+        let exige = std::env::args().nth(1).as_deref() == Some("windows");
         println!("módulo: {} bytes de modelo, alinhado a {}", t.dados, t.alinhar);
-        for caso in ["inteira", "cheia", "recusas", "solto", "fim"] {
-            let s = std::process::Command::new(std::env::current_exe().unwrap()).arg(caso).output().unwrap();
-            let (texto, erro) = (String::from_utf8_lossy(&s.stdout), String::from_utf8_lossy(&s.stderr));
-            assert!(s.status.success(), "{caso}: {} {texto}{erro}", s.status);
-            let chegou = match &*texto {
-                "" => "não veio do sistema",
-                "fim: aviso 1, motivo 0, viu 77\nfim: aviso 2, motivo 0, viu 0\n" if caso != "fim" => "veio do sistema, certo",
+        let mut faltou = false;
+        let eu = std::env::current_exe().unwrap();
+        for caso in ["inteira", "cheia", "recusas", "solto", "fim", "alinhada"] {
+            let texto = rodar(std::process::Command::new(&eu).arg(caso));
+            // O aviso de que o processo acabou só vem quando ele acaba.
+            let (falta, disse) = match &*texto {
+                "fim: aviso 1, motivo 0, viu 77\nfim: aviso 2, motivo 0, viu 0\n" if caso != "fim" => (false, "aviso de fim do processo veio do sistema, certo"),
+                "" if caso == "fim" => (false, "aviso de fim do processo dado à mão, uma vez só"),
+                "" => (true, "aviso de fim do processo não veio do sistema"),
+                t if caso == "alinhada" && t.trim_end() == SEM_ALINHAR => (true, SEM_ALINHAR),
                 _ => panic!("{caso}: {texto}"),
             };
-            println!("{caso}: ok; aviso de fim do processo {chegou}");
+            faltou |= falta;
+            println!("{caso}: {}; {disse}", if falta { "incompleto" } else { "ok" });
+        }
+        if ao_lado().exists() {
+            let so = rodar(&mut std::process::Command::new(ao_lado()));
+            assert_eq!(so, "161 threads, 160 destrutores, 0 erros\n", "o controle: tls_crt.exe sozinho");
+            assert_eq!(rodar(std::process::Command::new(&eu).arg("crt")), so, "tls_crt.exe carregado");
+            println!("crt: ok; sozinho e carregado, {}", so.trim_end());
+        } else {
+            faltou = true;
+            println!("crt: incompleto; pede o tls_crt.exe ao lado");
+        }
+        if exige && faltou {
+            println!("ERRO: num Windows, nada podia ficar incompleto");
+            std::process::exit(1);
         }
         println!("test result: ok. (tls)");
     }

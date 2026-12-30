@@ -33,5 +33,11 @@ llvm-lib -nologo -machine:x64 -def:gerado/meio/tls.def -out:gerado/meio/tls.lib
 clang-cl -nologo -c -O2 -GS- -W3 -Wno-unused-command-line-argument -Fogerado/meio/tls.obj prova/tls.cpp
 lld-link -nologo -entry:Principal -subsystem:console -nodefaultlib -dynamicbase -Brepro \
   -out:gerado/tls.bin gerado/meio/tls.obj gerado/meio/tls.lib kernel32.lib
+# O ntdll exporta o tratador do `__try`; as bibliotecas do SDK não o listam.
+printf 'LIBRARY ntdll.dll\nEXPORTS\n __C_specific_handler\n' > gerado/meio/excecoes.def
+llvm-lib -nologo -machine:x64 -def:gerado/meio/excecoes.def -out:gerado/meio/excecoes.lib
+clang-cl -nologo -c -O2 -GS- -W3 -Wno-unused-command-line-argument -Fogerado/meio/excecoes.obj prova/excecoes.cpp
+lld-link -nologo -entry:Principal -subsystem:console -nodefaultlib -dynamicbase -Brepro \
+  -out:gerado/excecoes.bin gerado/meio/excecoes.obj gerado/meio/excecoes.lib kernel32.lib
 sha256sum -c --quiet prova/gerado.sha256 ||
   echo "Hash diferente: outra versão das ferramentas (as de referência estão no CONSTRUIR.md) ou fonte mudada. Quem decide é o 'fruki conferir'."

@@ -64,7 +64,22 @@ Por causa da última linha, o carregador lê o diretório que o Windows usou e c
 
 Recusado com o motivo, antes de haver memória: mais de 64 KiB por thread, alinhamento acima de 64 bytes, um segundo módulo com TLS, e carregar com outras threads já criadas ou fora da inicial (as que existem não teriam o modelo). Um módulo que rodou fica na memória até o fim do processo: uma thread dele pode ainda não ter chegado ao primeiro aviso, e não há como saber.
 
-Provado por software, com módulos nossos: `carregador/tests/tls.rs` e `prova/tls_crt.cpp`. **Ainda não rodou num Windows de verdade**, e duas coisas dependem disso: o alinhamento acima de 16 bytes, que [a Microsoft promete](https://learn.microsoft.com/en-us/cpp/cpp/align-cpp) e o Wine 9 não cumpre, e o aviso de fim do processo, que o Wine 9 não dá a nenhum programa. O repasse dele foi provado chamando-o à mão.
+Provado por software, com módulos nossos: `carregador/tests/tls.rs` e `prova/tls_crt.cpp`; com o argumento `windows`, o primeiro exige também as duas coisas abaixo. **Ainda não rodou num Windows de verdade**, e duas coisas dependem disso: o alinhamento acima de 16 bytes, que [a Microsoft promete](https://learn.microsoft.com/en-us/cpp/cpp/align-cpp) e o Wine 9 não cumpre, e o aviso de fim do processo, que o Wine 9 não dá a nenhum programa. O repasse dele foi provado chamando-o à mão.
+
+## Exceções do módulo
+
+| O que o programa faz | Resultado, por software |
+|---|---|
+| `__try`, `__except`, `__finally`, falta de página, `RaiseException`, em qualquer thread | **operacional**: a tabela de desempilhamento chega ao Windows por [`RtlAddFunctionTable`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtladdfunctiontable), feita para código que não veio do carregador dele |
+| `throw` de C++, com a CRT estática ou em DLL | **para com `ERRO` e o motivo**, código 1 |
+| `std::thread`, ou o que mais traga o `exception_ptr`, com a CRT estática que temos | **para igual, antes do `main`**: a biblioteca faz a mesma pergunta ao preparar as variáveis globais |
+| `std::thread` com a CRT em DLL | funciona, se nada for lançado |
+
+A pergunta é [`RtlPcToFileHeader`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlpctofileheader): de que módulo é este endereço. O `throw` soma a base que volta aos endereços do tipo lançado. Pelo contrato, ela procura entre os módulos mapeados no processo; na prática, só entre os que o Windows carregou, e para um nosso volta nulo. **Não achamos função pública que apresente um módulo ao Windows.** `LoadLibraryEx` [não liga as importações de um executável](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw). Sobram inventar a resposta ou mexer nas listas internas do carregador, e a Fruki não faz nenhuma das duas: repassa a resposta do sistema e, quando ela é nula para um endereço do programa, para ali. Antes ele morria calado.
+
+O que resolveria: uma função que a Microsoft documente; ou o próprio Windows carregar o programa, compilado para chamar a Fruki por quem tem o fonte dele.
+
+Provado com `carregador/tests/excecoes.rs` e, à mão, `prova/excecoes_crt.cpp`; os dois também rodam sozinhos, como controle. Não provado: apanhar no programa uma exceção lançada dentro de uma DLL do sistema.
 
 ## Não tem fonte pública
 
@@ -86,7 +101,7 @@ Nada do que a Fruki oferece muda isto: `ID3D12Device10`, listas novas, `Fence1`,
 3. as chamadas gráficas seguem o `d3d12_xs.h`, que não é público: sem ele não se sabe em que tabelas e estruturas diferem das do `d3d12.h`, e responder com as de PC seria chute;
 4. shader já compilado para a placa do console não entra: o Direct3D do PC só aceita DXIL e DXBC. Se os do jogo vêm assim, não se sabe.
 
-Os quatro têm a mesma saída legítima, a de baixo. Num jogo **de PC** nenhum existe; ali o que falta é o carregador (exceções, importação adiada, `GetProcAddress`), e quem carrega um programa protegido tem de ser o Windows, não a Fruki.
+Os quatro têm a mesma saída legítima, a de baixo. Num jogo **de PC** nenhum existe; ali o que falta é o carregador (exceções de C++, importação adiada, `GetProcAddress`), e quem carrega um programa protegido tem de ser o Windows, não a Fruki.
 
 ## O que destrava
 

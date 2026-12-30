@@ -30,6 +30,7 @@ fn protecao(s: &Secao) -> PAGE_PROTECTION_FLAGS {
 /// Um módulo mapeado, com as importações ligadas e as proteções aplicadas.
 pub struct Modulo {
     base: *mut c_void,
+    tamanho: usize,
     entrada: u32,
     excecoes: Option<*const IMAGE_RUNTIME_FUNCTION_ENTRY>,
     tls: Option<Vaga>,
@@ -50,7 +51,7 @@ impl Modulo {
             return Err(sistema(windows::core::Error::from_thread()));
         }
         // Daqui em diante, um erro solta a reserva pelo `Drop`.
-        let mut modulo = Self { base, entrada: im.entrada, excecoes: None, tls: vaga };
+        let mut modulo = Self { base, tamanho: im.tamanho as usize, entrada: im.entrada, excecoes: None, tls: vaga };
         // SAFETY: a reserva acima, inteira, zerada e só nossa.
         let m = unsafe { std::slice::from_raw_parts_mut(base.cast::<u8>(), im.tamanho as usize) };
         im.montar(arquivo, m)?;
@@ -78,6 +79,11 @@ impl Modulo {
             }
         }
         Ok(modulo)
+    }
+
+    /// Os endereços que são do módulo.
+    pub fn faixa(&self) -> std::ops::Range<usize> {
+        self.base as usize..self.base as usize + self.tamanho
     }
 
     /// Chama o ponto de entrada, sem argumentos, e espera ele voltar.

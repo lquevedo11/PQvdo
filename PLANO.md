@@ -37,9 +37,9 @@ Só o carregador. Serve a programas de PC já, e qualquer módulo que venha a se
 | Passo | Estado de hoje | Como | Pronto quando |
 |---|---|---|---|
 | **2.1 Variáveis por thread (TLS)** | **feito, por software**, com limites | [INTERFACES.md](INTERFACES.md#tls-do-módulo) | falta rodar uma vez num Windows de verdade |
-| **2.2 Exceções de C++** | **defeito**: um programa que lança uma exceção morre sem aviso; um que usa `std::thread` com a CRT estática também cai | `RtlPcToFileHeader` [só procura entre os módulos que o Windows carregou](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlpctofileheader), e o nosso não é um. Responder a essa importação com a base do módulo; com a CRT em DLL não basta, e isso tem de ser recusado ou resolvido | lançar e apanhar funciona com a CRT estática; com a outra, o limite está escrito |
+| **2.2 Exceções** | as estruturadas, **feitas, por software**; as de C++, **impedidas** | [INTERFACES.md](INTERFACES.md#exceções-do-módulo) | as de C++, só com uma via documentada ou com o programa carregado pelo próprio Windows |
 
-No 2.2, a causa é inferida: a função devolve nulo para o nosso módulo, e a morte é silenciosa. A do `std::thread` parece ser a mesma (cai lendo perto do endereço zero, com ou sem TLS). A correção não foi experimentada.
+O 2.2 fecha o que a documentação pública dá ao carregador. As exceções de C++ passam a ser mais um motivo para pedir ao titular uma versão que o Windows carregue sozinho.
 
 Importação adiada continua recusada com os nomes. `GetProcAddress` e a identidade do módulo ficam para quando um programa autorizado pedir.
 
@@ -53,5 +53,5 @@ Importação adiada continua recusada com os nomes. `GetProcAddress` e a identid
 ## Ordem
 
 1. O dono do projeto decide se pede 1.1, e a quem. Só isso aproxima do jogo.
-2. Em paralelo, 2.2.
+2. Em paralelo, só a prova do 2.1 num Windows de verdade.
 3. Com 1.1 e 1.2 respondidos, decide-se 1.3 e se refaz este plano: até lá, prazo ou desempenho seria invenção.

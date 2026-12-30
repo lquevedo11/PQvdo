@@ -4,11 +4,14 @@
 //! `GetModuleHandle(NULL)` ainda respondem pelo `fruki.exe`.
 
 use std::ffi::c_void;
+use std::ops::Range;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use fruki_carregador::{Modulo, Nome};
 use fruki_contrato::Admissao;
+use windows::Win32::System::Diagnostics::Debug::RtlPcToFileHeader;
 
 use crate::conferir::{do_sistema, sair};
 
@@ -16,6 +19,32 @@ use crate::conferir::{do_sistema, sair};
 extern "system" fn fim(codigo: u32) {
     println!("o programa saiu com o código {codigo}; objetos da Fruki ainda vivos: {}, memória retida: {}", fruki_d3d12::vivos(), fruki_d3d12::retidas());
     std::process::exit(codigo as i32);
+}
+
+/// Onde o programa está.
+static FAIXA: OnceLock<Range<usize>> = OnceLock::new();
+
+/// `throw` pede ao Windows a base do módulo que lança, e ele só conhece os que
+/// ele mesmo carregou; não há função pública para apresentar outro. Seguir
+/// leria endereços sem a base: melhor parar com o motivo.
+fn sem_identidade() -> ! {
+    eprintln!("ERRO: o programa lançou uma exceção de C++, ou perguntou ao Windows de que módulo ele é. O Windows não o conhece, porque quem o carregou foi a Fruki, e isso ainda não é suportado");
+    std::process::exit(1)
+}
+
+/// A resposta é sempre a do sistema.
+unsafe extern "system" fn de_que_modulo(endereco: *const c_void, base: *mut *mut c_void) -> *mut c_void {
+    // SAFETY: os argumentos de quem chamou.
+    let r = unsafe { RtlPcToFileHeader(endereco, base) };
+    if r.is_null() && FAIXA.get().is_some_and(|f| f.contains(&(endereco as usize))) {
+        sem_identidade();
+    }
+    r
+}
+
+/// Com a CRT em DLL, a pergunta sai de dentro dela; para-se um passo antes.
+extern "system" fn lancar(_: *mut c_void, _: *const c_void) {
+    sem_identidade()
 }
 
 fn dono(dll: &str, f: Nome) -> Option<u64> {
@@ -27,6 +56,8 @@ fn dono(dll: &str, f: Nome) -> Option<u64> {
         ("dxgi.dll", Nome::Ordinal(_)) => None,
         ("xinput1_4.dll", Nome::Texto("XInputGetState") | Nome::Ordinal(2)) => Some(fruki_entrada::xinput_get_state as *const c_void as u64),
         ("kernel32.dll", Nome::Texto("ExitProcess")) => Some(fim as *const c_void as u64),
+        ("kernel32.dll" | "ntdll.dll", Nome::Texto("RtlPcToFileHeader")) => Some(de_que_modulo as *const c_void as u64),
+        (_, Nome::Texto("_CxxThrowException")) => Some(lancar as *const c_void as u64),
         (dll, f) => do_sistema(dll, f),
     }
 }
@@ -37,9 +68,28 @@ pub fn rodar(exe: &Path) -> ExitCode {
         let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
         fruki_d3d12::usar_politica(|| Box::new(Admissao::nova(256 << 20, 0)));
         let modulo = Modulo::carregar(&bytes, dono).map_err(|e| e.to_string())?;
+        let _ = FAIXA.set(modulo.faixa());
         // SAFETY: quem chamou escolheu o programa.
         fim(unsafe { modulo.executar() });
         Ok(())
     };
     sair(feito())
+}
+
+#[cfg(test)]
+mod provas {
+    use super::*;
+
+    /// Parar é provado à mão, com `prova/excecoes_crt.cpp`: acaba o processo.
+    #[test]
+    fn de_que_modulo_responde_o_que_o_sistema_responde() {
+        let local = 0u8;
+        for a in [dono as *const c_void, RtlPcToFileHeader as *const c_void, (&raw const local).cast(), std::ptr::null()] {
+            let (mut x, mut y) = (std::ptr::dangling_mut(), std::ptr::dangling_mut());
+            // SAFETY: o endereço só é procurado, e a saída é nossa.
+            unsafe { assert_eq!((de_que_modulo(a, &mut x), x), (RtlPcToFileHeader(a, &mut y), y)) };
+        }
+        // SAFETY: como acima.
+        assert!(!unsafe { de_que_modulo(dono as *const c_void, &mut std::ptr::null_mut()) }.is_null());
+    }
 }
