@@ -108,7 +108,8 @@ Os quatro têm a mesma saída legítima, a de baixo. Num jogo **de PC** nenhum e
 O plano, passo a passo, está em [PLANO.md](PLANO.md). Uma destas, e é decisão do dono do projeto:
 
 1. acesso licenciado ao GDK com as extensões do Xbox, dentro do que o contrato dele permitir publicar;
-2. documentação que a Microsoft venha a abrir;
-3. mudar o alvo para um programa D3D12 de PC, que a Fruki já sabe carregar em parte.
+2. documentação que a Microsoft venha a abrir.
+
+O alvo continua a ser o Xbox.
 
 Sem isso a Fruki continua sendo um runtime de D3D12 de PC, e não se deve chamar de jogável.
