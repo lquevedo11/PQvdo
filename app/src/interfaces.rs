@@ -429,7 +429,7 @@ fn correr(quem: &'static str, criar: Criar, obter: Obter, pula: bool) -> R<Corri
     // SAFETY: consultas e descrições nossas.
     let (raiz, c, g) = unsafe {
         p.nota("CheckFeatureSupport", codigo(&d.CheckFeatureSupport(D3D12_FEATURE_SHADER_CACHE, (&raw mut f).cast(), size_of_val(&f) as u32)));
-        p.nota("formas de cache que o driver diz ter", HRESULT(f.SupportFlags.0));
+        p.nota(FORMAS, HRESULT(f.SupportFlags.0));
         let raiz: ID3D12RootSignature = d.CreateRootSignature(0, CS).map_err(no("assinatura"))?;
         let c: ID3D12PipelineState = d.CreateComputePipelineState(&desc_c(&raiz)).map_err(no("computação"))?;
         let g: ID3D12PipelineState = d.CreateGraphicsPipelineState(&desc_g(&raiz)).map_err(no("gráfico"))?;
@@ -543,6 +543,22 @@ fn com_cache(criar: Criar, pasta: &Path, certa: &[Vec<u8>; 2]) -> R<()> {
     certo(vivos() == 0, "cache: sobrou objeto vivo")
 }
 
+/// O passo que não é um código: os bits de `D3D12_FEATURE_SHADER_CACHE`.
+const FORMAS: &str = "formas de cache que o driver diz ter";
+
+/// Tudo igual, menos um bit: a Fruki não cria sessão de cache de shader, e por
+/// isso não pode anunciar que apaga uma. Os outros bits têm de ser os do sistema.
+fn comparar(sistema: &Placar, fruki: &Placar) -> R<()> {
+    for ((nome, x), (_, y)) in sistema.1.iter().zip(&fruki.1) {
+        let quer = if nome == FORMAS { x & !D3D12_SHADER_CACHE_SUPPORT_SHADER_SESSION_DELETE.0 } else { *x };
+        certo(*y == quer, &format!("{nome}: o sistema deu {x:#010x} e a Fruki {y:#010x}, no lugar de {quer:#010x}"))?;
+        if quer != *x {
+            println!("{nome}: o sistema diz {x:#010x} e a Fruki {y:#010x}, de propósito: ela não cria sessão de cache de shader");
+        }
+    }
+    certo(sistema.1.len() == fruki.1.len(), "passos a mais ou a menos")
+}
+
 /// Volta com o que esta máquina não deixou provar.
 fn tudo(pasta: Option<&Path>) -> R<Vec<String>> {
     // SAFETY: a função tem esta assinatura nos dois.
@@ -560,12 +576,9 @@ fn tudo(pasta: Option<&Path>) -> R<Vec<String>> {
     } else {
         println!("NÃO EXERCITADO na Fruki: esperar por todas as cercas sem evento, porque o D3D12 desta máquina não volta");
     }
-    for ((nome, x), (_, y)) in a.placar.1.iter().zip(&b.placar.1) {
-        certo(x == y, &format!("{nome}: o sistema deu {x:#010x} e a Fruki {y:#010x}"))?;
-    }
-    certo(a.placar.1.len() == b.placar.1.len(), "passos a mais ou a menos")?;
+    comparar(&a.placar, &b.placar)?;
     certo(a.imagens == b.imagens, "as imagens não são as mesmas")?;
-    println!("sistema e fruki: {} códigos iguais, computação e desenho idênticos, 0 vivos", a.placar.1.len());
+    println!("sistema e fruki: {} respostas como se espera, computação e desenho idênticos, 0 vivos", a.placar.1.len());
     recusas(fruki)?;
     println!("fruki: recusas certas, e um dispositivo só com 8 fios juntos");
     let mut falta = Vec::new();
@@ -637,6 +650,24 @@ pub mod provas {
     }
     unsafe extern "system" fn motivo(_: *mut c_void) -> HRESULT {
         *REMOVIDO.lock().unwrap()
+    }
+
+    #[test]
+    fn so_o_bit_da_sessao_de_cache_pode_faltar() {
+        let da = |nome: &str, sistema: i32, fruki: i32| {
+            let p = |v| Placar("teste", vec![("antes".to_owned(), 0), (nome.to_owned(), v)]);
+            comparar(&p(sistema), &p(fruki)).is_ok()
+        };
+        // O que a RTX 4050 disse, e um driver que não tem a sessão.
+        assert!(da(FORMAS, 0x7f, 0x3f) && da(FORMAS, 0x3f, 0x3f) && da(FORMAS, 0x40, 0));
+        assert!(!da(FORMAS, 0x7f, 0x7f), "anunciou a sessão que não tem");
+        for bit in (0..31).map(|b| 1 << b) {
+            assert!(!da(FORMAS, 0x7f, 0x3f ^ bit), "bit {bit:#x} a mais ou a menos passou");
+            assert!(!da(FORMAS, 0x3f, 0x3f ^ bit), "bit {bit:#x} a mais ou a menos passou");
+        }
+        assert!(!da("outro passo", 0x7f, 0x3f), "a exceção vale só para este campo");
+        let um = |n| Placar("teste", vec![(FORMAS.to_owned(), 0); n]);
+        assert!(comparar(&um(2), &um(1)).is_err() && comparar(&um(1), &um(2)).is_err());
     }
 
     #[test]

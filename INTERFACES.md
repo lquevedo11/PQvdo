@@ -62,12 +62,12 @@ Observar o jogo do dono por fora (o que aparece na tela, tempos, memória, FPS) 
 
 ## O bloqueio que permanece
 
-O `ID3D12Device10` não muda nada aqui: é API de PC. Um jogo compilado para o console para em quatro pontos, nesta ordem:
+Nada do que a Fruki oferece muda isto: `ID3D12Device10`, listas novas, `Fence1`, DXGI e diagnóstico são API de PC. Mais bancada sintética também não. Um programa compilado para o console para em quatro pontos, nesta ordem. Eles vêm da documentação e dos exemplos públicos; **nenhum foi verificado no jogo**, que nunca foi aberto aqui:
 
 1. o pacote é protegido, e abri-lo está fora do projeto;
 2. o módulo importa bibliotecas do console (`d3d12_xs` e as do sistema dele), sem comportamento documentado;
 3. as chamadas gráficas seguem o `d3d12_xs.h`, que não é público: sem ele não se sabe em que tabelas e estruturas diferem das do `d3d12.h`, e responder com as de PC seria chute;
-4. os shaders podem vir já compilados para a placa do console, e o Direct3D do PC só aceita DXIL e DXBC.
+4. shader já compilado para a placa do console não entra: o Direct3D do PC só aceita DXIL e DXBC. Se os do jogo vêm assim, não se sabe.
 
 Os quatro têm a mesma saída legítima, a de baixo. Num jogo **de PC** nenhum existe; ali o que falta é o carregador (TLS, importação adiada, `GetProcAddress`), e quem carrega um programa protegido tem de ser o Windows, não a Fruki.
 

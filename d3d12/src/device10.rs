@@ -561,6 +561,32 @@ pub(crate) mod provas {
     }
 
     #[test]
+    fn das_formas_de_cache_so_a_sessao_deixa_de_ser_anunciada() {
+        static DIZ: Mutex<i32> = Mutex::new(0);
+        unsafe extern "system" fn consulta(_: *mut c_void, f: D3D12_FEATURE, d: *mut c_void, n: u32) -> HRESULT {
+            if (f, n as usize) != (D3D12_FEATURE_SHADER_CACHE, size_of::<D3D12_FEATURE_DATA_SHADER_CACHE>()) {
+                return E_INVALIDARG;
+            }
+            // SAFETY: a estrutura deste pedido, do tamanho conferido.
+            unsafe { (*d.cast::<D3D12_FEATURE_DATA_SHADER_CACHE>()).SupportFlags.0 = *DIZ.lock().unwrap() };
+            HRESULT(0)
+        }
+        let _um = crate::UM_POR_VEZ.lock().unwrap_or_else(PoisonError::into_inner);
+        let hosp = do_sistema();
+        let d = nosso(&hosp);
+        let espia = |t: &mut ID3D12Device10_Vtbl| t.base__.base__.base__.base__.base__.base__.base__.base__.base__.base__.CheckFeatureSupport = consulta;
+        com_tabela(hosp.as_raw(), espia, || {
+            for diz in (0..31).map(|b| 1 << b).chain([0, 0x3f, 0x7f, i32::MAX]) {
+                *DIZ.lock().unwrap() = diz;
+                let mut f = D3D12_FEATURE_DATA_SHADER_CACHE::default();
+                // SAFETY: estrutura nossa, do tamanho dito.
+                unsafe { d.CheckFeatureSupport(D3D12_FEATURE_SHADER_CACHE, (&raw mut f).cast(), size_of_val(&f) as u32) }.unwrap();
+                assert_eq!(f.SupportFlags.0, diz & !0x40, "o sistema disse {diz:#x}");
+            }
+        });
+    }
+
+    #[test]
     fn niveis_da_lista_intermediarios_repassam_comando_sem_qi() {
         use crate::comum::IFruki;
         use crate::lista::NivelLista;
