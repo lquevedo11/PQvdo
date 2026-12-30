@@ -15,9 +15,14 @@ A Polar é uma versão modificada da VODKA 0.9.2 com peças da larp-more-better 
 
 O passo a passo está no LEIA-ME de cada zip. As somas SHA-256 estão em [Polar-0.3.5-SHA256SUMS.txt](programas/Polar-0.3.5-SHA256SUMS.txt) e, arquivo por arquivo, no [manifesto](programas/Polar-0.3.5-manifesto.json).
 
-## 0.3.7 (em desenvolvimento, só código)
+## 0.3.7
 
-Parte da 0.3.5-fg1. **Ainda não foi testada no jogo.** Os programas da tabela acima são da 0.3.5. No Windows, `scripts\compilar.ps1 intel` ou `ryzen` compila cada pacote. Vai sair em dois pacotes: Raptor Lake (Intel) e Zen 3 (Ryzen).
+| Programa | Para quem |
+| --- | --- |
+| [Polar-0.3.7-intel.zip](programas/Polar-0.3.7-intel.zip) | Alienware, Core 5 210H (Raptor Lake). |
+| [Polar-0.3.7-ryzen.zip](programas/Polar-0.3.7-ryzen.zip) | Ryzen 7 5700X (Zen 3). |
+
+Parte da 0.3.5-fg1; nada da 0.3.6 entrou aqui. **Ainda não foi testada no jogo.** Somas em [Polar-0.3.7-SHA256SUMS.txt](programas/Polar-0.3.7-SHA256SUMS.txt) e, arquivo por arquivo, no [manifesto](programas/Polar-0.3.7-manifesto.json). No Windows, `scripts\compilar.ps1 intel` ou `ryzen` compila cada pacote.
 
 | Mudança | Onde | Chave que volta ao que era |
 | --- | --- | --- |
