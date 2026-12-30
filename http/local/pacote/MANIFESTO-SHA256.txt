@@ -1,12 +1,13 @@
 # Fruki, prova HTTP presa a 127.0.0.1. Teste sintético; não roda jogo.
-# fonte: branch fruki-http-local-exp, commit c84781799336565b67563522e2477f3a9679f90b
-# libHttpClient 6240847ef7aeef195baa87f1d0927bbb64f8c855 com o remendo daqui, só para este teste
+# fonte: branch fruki-http-local-timeout-exp, commit 045c5aba17bdd893fcf0f4b1ad43a5e2b83c0a02
+# libHttpClient 6240847ef7aeef195baa87f1d0927bbb64f8c855 com os dois remendos daqui, só para este teste
 d889d2995fd80a7eddc656e5e782d4755c4344cd2f80a6c7cc4529177829bc5f  AVISOS/Microsoft-libHttpClient-LICENSE.md
 aa431e55f6bd6e6d31012bb27a69a0455f24f6017a3a82803ad08e38698dbf9a  AVISOS/Microsoft-libHttpClient-NOTICE.txt
 e592d978bccea8309bfee37fdb6cdda51152fbf2c55a406f1b9e58ef812e3963  AVISOS/Microsoft-libHttpClient-ThirdPartyNotices.txt
 0ab77d855b944321e750e8b876280d2b66c1e95dd8889b86a0bf2d5824c022f5  AVISOS/Microsoft-windows-rs-MIT.txt
 4516012f246de79351f130c55cc2ca35725babeb9589eee1991220773234bdf6  AVISOS/Rust-MIT.txt
-5bced63a891d795fdd9bc91c56b334188a91564244fd27658eb3a4e7fa699792  LEIA-ME.md
+8e179b79db06fe4546e4486790a63bd234c8e5c07327cf73901218d839734276  LEIA-ME.md
 8a1d2e87fd079f672540eb06d6827865a3a26570120240a557b525c69a7d2695  fruki-loopback-only.patch
-eb4c77b63fa87a5508f980a11f92356efbee42d0cbf64361f017d78d172f795e  prova-http-local.exe
+6fead34d28c6b13a3e55965bdfda8a12a58b188be0f15a3313b2aba671348684  fruki-timeout.patch
+d921e306ec716b9e849e6b646ff4a4817dbeeeaef619cf1274f471bb11903aba  prova-http-local.exe
 39cb21e2f44d21eca8c983ad50cc57edb1af78ba91705888677fbe4068747293  provar-http-local.exe
