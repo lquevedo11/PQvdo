@@ -24,7 +24,7 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 
 | Peça | Fonte | Situação |
 |---|---|---|
-| Traçado de raios por consulta no shader | [especificação do DXR](https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html) | a Fruki monta a **sua** cena com `construir_raios` e o shader a lê: 64 raios provados por software, nenhum numa placa. O programa de fora continua sem: montar estrutura por ele é recusado |
+| Traçado de raios por consulta no shader | [especificação do DXR](https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html) | a Fruki monta a **sua** cena com `construir_raios` e o shader a lê: 64 raios certos, por software e no PC da RTX 4050. O programa de fora continua sem: montar estrutura por ele é recusado |
 | Traçado de raios (objetos de estado), sampler feedback, metacomandos, sessão protegida, sessão de cache de shader, `ID3D12Device11` em diante, listas `9` em diante | documentação do Direct3D 12 e as especificações em [DirectX-Specs](https://github.com/microsoft/DirectX-Specs) | recusado: interface com `E_NOINTERFACE`, método com `E_NOTIMPL`, e a consulta de recursos diz que não tem |
 | Malhas (`DispatchMesh`) e taxa de sombreamento | idem | repassadas ao sistema; **nenhum programa de prova as desenhou** |
 | Shaders DXIL | [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler) | o sistema já aceita; a Fruki só repassa |
@@ -78,7 +78,9 @@ As dos dois primeiros grupos já são do Windows: o `programa` as pede a ele, e 
 
 **Provado por software**, com um programa nosso e os cabeçalhos oficiais: as versões 3.1.6 e 2.3.4 do FSR, escolhidas uma a uma, de 320x180 para 640x360, com quatro quadros cada. A imagem sai igual, byte a byte, com o Direct3D 12 do sistema e com o da Fruki, e a no máximo 1/255 da cena esperada. Não sobra objeto nenhum.
 
-**Não provado:** placa física, HDR, movimento, a máscara de reatividade, e o FSR 4, que a AMD não ofereceu à placa emulada.
+**Provado também na RTX 4050 Laptop** (driver 32.0.16.2147), com o pacote do `4b47f90`; resultado informado por quem rodou. As mesmas duas versões, com e sem a Fruki: somas `4b6dca7232e2787a` (3.1.6) e `eb50f54b34daeaf1` (2.3.4), iguais nos dois lados, e erro máximo de 1/255. As somas diferem das do Direct3D emulado, o que não é defeito: o que se compara são os dois lados na mesma máquina. Alocador do programa recusado com 6, sem ser chamado; descritor repetido, 6; 0 objetos vivos e nenhuma memória retida.
+
+**Não provado:** HDR, movimento, a máscara de reatividade, desempenho, e o FSR 4, que a AMD não ofereceu a nenhuma das duas placas.
 
 ### O que falta para o Xbox
 
