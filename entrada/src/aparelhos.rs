@@ -4,12 +4,13 @@
 
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
+use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Devices::HumanInterfaceDevice::*;
 use windows::Win32::Foundation::{ERROR_BAD_ARGUMENTS, ERROR_DEVICE_NOT_CONNECTED, ERROR_SUCCESS, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::XboxController::{XINPUT_GAMEPAD, XINPUT_STATE, XInputGetState};
 use windows::Win32::UI::Input::*;
-use windows::Win32::UI::WindowsAndMessaging::{GIDC_REMOVAL, WM_INPUT, WM_INPUT_DEVICE_CHANGE};
+use windows::Win32::UI::WindowsAndMessaging::{GIDC_REMOVAL, GetForegroundWindow, GetWindowThreadProcessId, WM_INPUT, WM_INPUT_DEVICE_CHANGE};
 use windows::core::Result;
 
 use fruki_core::fruki_menu::FrukiButton as B;
@@ -34,9 +35,14 @@ struct Sony {
     agora: Controle,
 }
 
-pub struct Aparelhos {
+#[derive(Default)]
+struct ColetorXInput {
     ligados: [bool; 4],
     procurar: Option<Instant>,
+}
+
+pub struct Aparelhos {
+    xinput: ColetorXInput,
     rota: Rota,
     comeco: Instant,
     sonys: Vec<Sony>,
@@ -62,7 +68,7 @@ impl Aparelhos {
         let pedido = RAWINPUTDEVICE { usUsagePage: PAGINA_GERAL, usUsage: USO_GAMEPAD, dwFlags: RIDEV_DEVNOTIFY, hwndTarget: janela };
         // SAFETY: pedido nosso, para uma janela nossa.
         unsafe { RegisterRawInputDevices(&[pedido], size_of::<RAWINPUTDEVICE>() as u32) }?;
-        Ok(Self { ligados: [false; 4], procurar: None, rota: Rota::default(), comeco: Instant::now(), sonys: Vec::new(), proximo: 0 })
+        Ok(Self { xinput: ColetorXInput::default(), rota: Rota::default(), comeco: Instant::now(), sonys: Vec::new(), proximo: 0 })
     }
 
     /// Repassa as mensagens da janela. As que não são de controle são ignoradas.
@@ -123,6 +129,15 @@ impl Aparelhos {
 
     /// Como está o controle agora, e por onde.
     pub fn ler(&mut self) -> Option<(Fonte, Controle)> {
+        let mut todos = self.xinput.ler();
+        todos.extend(self.sonys.iter().map(|s| (Fonte::DualSense(s.numero), s.agora)));
+        self.rota.escolher(&todos, self.comeco.elapsed().as_millis() as u64)
+    }
+}
+
+impl ColetorXInput {
+    /// A mesma coleta XInput usada na janela e no programa PC.
+    fn ler(&mut self) -> Vec<(Fonte, Controle)> {
         let procurar = self.procurar.is_none_or(|p| p.elapsed() >= PROCURAR_A_CADA);
         if procurar {
             self.procurar = Some(Instant::now());
@@ -139,8 +154,7 @@ impl Aparelhos {
                 todos.push((Fonte::XInput(i as u32), do_xinput(&e.Gamepad)));
             }
         }
-        todos.extend(self.sonys.iter().map(|s| (Fonte::DualSense(s.numero), s.agora)));
-        self.rota.escolher(&todos, self.comeco.elapsed().as_millis() as u64)
+        todos
     }
 }
 
@@ -189,16 +203,9 @@ fn ler_sony(descritor: &[u64], rel: &[u8]) -> Option<Controle> {
     Some(dualsense(&usos[..quantos as usize], valor(0x39).unwrap_or(8), eixos, [byte(0x33)?, byte(0x34)?]))
 }
 
-/// `XInputGetState` para o programa: só o que o menu não segurou.
-///
-/// # Safety
-/// `estado` é nulo ou aponta para um `XINPUT_STATE` que se pode escrever.
-#[allow(non_snake_case)] // os nomes dos campos do XInput
-pub unsafe extern "system" fn xinput_get_state(qual: u32, estado: *mut XINPUT_STATE) -> u32 {
-    if estado.is_null() || qual > 3 {
-        return ERROR_BAD_ARGUMENTS.0;
-    }
-    let Some(p) = crate::xinput(qual) else { return ERROR_DEVICE_NOT_CONNECTED.0 };
+/// Escreve uma publicação filtrada conforme a estrutura pública do Windows.
+#[allow(non_snake_case)]
+unsafe fn escrever_estado(p: crate::Pacote, estado: *mut XINPUT_STATE) -> u32 {
     let [sThumbLX, sThumbLY, sThumbRX, sThumbRY] = p.eixos;
     let Gamepad = XINPUT_GAMEPAD {
         wButtons: windows::Win32::UI::Input::XboxController::XINPUT_GAMEPAD_BUTTON_FLAGS(p.botoes),
@@ -206,7 +213,118 @@ pub unsafe extern "system" fn xinput_get_state(qual: u32, estado: *mut XINPUT_ST
         bRightTrigger: p.gatilhos[1],
         sThumbLX, sThumbLY, sThumbRX, sThumbRY,
     };
-    // SAFETY: conforme o contrato da função.
+    // SAFETY: conforme o contrato da função chamadora.
     unsafe { estado.write(XINPUT_STATE { dwPacketNumber: p.numero, Gamepad }) };
     ERROR_SUCCESS.0
+}
+
+/// `XInputGetState` para a janela de prova: só o que o menu não segurou.
+///
+/// # Safety
+/// `estado` é nulo ou aponta para um `XINPUT_STATE` que se pode escrever.
+pub unsafe extern "system" fn xinput_get_state(qual: u32, estado: *mut XINPUT_STATE) -> u32 {
+    if estado.is_null() || qual > 3 {
+        return ERROR_BAD_ARGUMENTS.0;
+    }
+    let Some(p) = crate::xinput(qual) else { return ERROR_DEVICE_NOT_CONNECTED.0 };
+    // SAFETY: o destino foi validado como não nulo, e o chamador garante seu tamanho.
+    unsafe { escrever_estado(p, estado) }
+}
+
+/// Verifica a janela que de fato está na frente e pertence a este processo.
+/// Nunca inscreve Raw Input na janela do programa, nem consulta outro processo.
+fn janela_propria() -> Option<usize> {
+    // SAFETY: consultas Win32, PID de saída nosso e janela observada pelo sistema.
+    let janela = unsafe { GetForegroundWindow() };
+    if janela.0.is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(janela, Some(&mut pid)) };
+    (thread != 0 && pid == std::process::id()).then_some(janela.0 as usize)
+}
+
+struct ProgramaHost {
+    coletor: ColetorXInput,
+    entrada: crate::jogo::ProgramaEntrada,
+    comeco: Instant,
+}
+
+impl ProgramaHost {
+    fn novo() -> Self {
+        Self { coletor: ColetorXInput::default(), entrada: crate::jogo::ProgramaEntrada::default(), comeco: Instant::now() }
+    }
+
+    fn ler(&mut self) -> Option<crate::Pacote> {
+        let agora = self.comeco.elapsed().as_millis() as u64;
+        let coletor = &mut self.coletor;
+        self.entrada.amostrar(agora, janela_propria, |reiniciar| {
+            if reiniciar {
+                *coletor = ColetorXInput::default();
+            }
+            coletor.ler()
+        })
+    }
+}
+
+static PROGRAMA: Mutex<Option<ProgramaHost>> = Mutex::new(None);
+
+/// Um único dono por execução do programa PC; nunca o snapshot da janela.
+/// Ao sair normalmente, inclusive falha, o estado fica indisponível.
+#[must_use]
+pub struct SessaoPrograma(());
+
+impl Drop for SessaoPrograma {
+    fn drop(&mut self) {
+        *PROGRAMA.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+pub fn iniciar_programa() -> std::result::Result<SessaoPrograma, &'static str> {
+    let mut p = PROGRAMA.lock().unwrap_or_else(PoisonError::into_inner);
+    if p.is_some() {
+        return Err("entrada do programa já está em uso");
+    }
+    *p = Some(ProgramaHost::novo());
+    Ok(SessaoPrograma(()))
+}
+
+/// Entrada de um programa PC com janela própria na frente. Sem painel: não
+/// há captura nem remapeamento neste modo ainda. O jogo vê a publicação
+/// filtrada do controle ativo (posição 0), nunca a resposta bruta do host.
+///
+/// # Safety
+/// `estado` é nulo ou aponta para um `XINPUT_STATE` que se pode escrever.
+pub unsafe extern "system" fn xinput_get_state_programa(qual: u32, estado: *mut XINPUT_STATE) -> u32 {
+    if estado.is_null() || qual > 3 {
+        return ERROR_BAD_ARGUMENTS.0;
+    }
+    if qual != 0 {
+        return ERROR_DEVICE_NOT_CONNECTED.0;
+    }
+    let mut dono = PROGRAMA.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(p) = dono.as_mut().and_then(ProgramaHost::ler) else { return ERROR_DEVICE_NOT_CONNECTED.0 };
+    // SAFETY: o destino foi validado como não nulo, e o chamador garante seu tamanho.
+    unsafe { escrever_estado(p, estado) }
+}
+
+#[cfg(test)]
+mod programa_provas {
+    use super::*;
+
+    #[test]
+    fn sessao_pode_ter_um_unico_dono_e_limpa_ao_sair() {
+        let mut estado = XINPUT_STATE::default();
+        // Sem sessão, uma consulta válida não tenta ler controle/foreground.
+        assert_eq!(unsafe { xinput_get_state_programa(0, &mut estado) }, ERROR_DEVICE_NOT_CONNECTED.0);
+        {
+            let _dono = iniciar_programa().unwrap();
+            assert!(iniciar_programa().is_err());
+            assert_eq!(unsafe { xinput_get_state_programa(4, &mut estado) }, ERROR_BAD_ARGUMENTS.0);
+            assert_eq!(unsafe { xinput_get_state_programa(0, std::ptr::null_mut()) }, ERROR_BAD_ARGUMENTS.0);
+            assert_eq!(unsafe { xinput_get_state_programa(1, &mut estado) }, ERROR_DEVICE_NOT_CONNECTED.0);
+        }
+        assert_eq!(unsafe { xinput_get_state_programa(0, &mut estado) }, ERROR_DEVICE_NOT_CONNECTED.0);
+        assert!(iniciar_programa().is_ok());
+    }
 }

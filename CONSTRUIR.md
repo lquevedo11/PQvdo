@@ -83,3 +83,86 @@ A pasta do Opus que o `build-host.sh` pede sai do tarball oficial com
 
 Em 30/12/2026, feito assim: core com áudio 1/1 e fronteira Rust 3/3, em Linux e no
 Windows x64 por Wine; `fruki.exe` com a opção compila. Windows real, não.
+
+## Validações host adicionais (30/12, 09h19 BRT)
+
+- Áudio opt-in: prova real Windows x64, três testes de fronteira e decoder pelo core aprovados (sem dispositivo de áudio).
+- Entrada XInput: rota de estado próprio ativa somente em janela do processo com foco verificado. Quatro regressões Windows aprovadas; controle físico pendente.
+- Menu: a janela cooperante renova a sessão após Present S_OK; cinco regressões Windows aprovadas. A aplicação genérica não tem renderer cooperante, portanto não oferece menu/captura. S_OK não prova scanout.
+- XGameSave: a prova host leve salvos/prova-host-leve.cpp executou gravação/leitura local síncrona e assíncrona com dados fictícios de 8 bytes. Não usa saves reais nem autenticação/serviços Xbox. Módulo segue independente, não ligado a fruki.exe ou ao jogo.
+- A build integrada completa x64 foi recompilada; o código não é uma versão jogável.
+
+## Preferências de ajustes da janela própria (opt-in)
+`fruki.exe janela ajustes <pasta absoluta>` carrega e guarda unicamente
+`ajustes-fruki.txt` na pasta explícita do usuário. Sem essa opção, o fluxo
+anterior não toca arquivo de ajustes. Esta sessão isolada usa atalhos do
+controle de fábrica temporários e não lê nem grava o perfil pessoal de controle.
+Nada acessa saves, armazenamento Xbox, configuração de jogo ou launcher.
+
+O arquivo versionado registra observações anteriores e, quando há um backend
+real de reinício, o alvo ainda pendente. Na abertura, cada entrada é validada
+contra a especificação registrada pelo backend; o padrão original, capacidade
+e valor efetivamente observado não vêm do arquivo. Configuração só dispara
+nova intenção (não um ack falso). Para o VSync real da janela, só se confirma
+e guarda uma mudança após Present devolver S_OK; ocultação deixa o pedido
+pendente e a fila conserva uma única revisão por id. DX12 é a única API
+disponível e não há alternativa de restart para ativar. O painel indica
+config salvo/não salvo quando a pasta foi explicitada; arquivo estranho,
+versão desconhecida ou inválida gera erro, nunca substituição silenciosa.
+`cargo test --locked -p fruki-core fruki_settings` verifica as regras e leitura
+limitada em arquivos fictícios temporários. A prova não exige GPU.
+
+## Consolidação host explícita (30/12, 10h00 BRT)
+
+A compilação Win64 com `audio-host,base-host,perfil-host` combina o
+alicerce C++ próprio via ligação estática, o controlador de recursos, os
+ajustes da janela e uma operação real de consulta da cota de um perfil local.
+As opções continuam desligadas por padrão. Para construir os arquivos nativos,
+veja `base/HOST-LINK.md`, `base/perfil-host/README.md` e
+`audio-host/README.md`. As bibliotecas do SDK/CRT não fazem parte da entrega.
+
+- RAM: contabilizar corretamente recursos nativos UPLOAD/READBACK que não
+  passaram pelo livro de reservas. Folga conservadora, sem inventar orçamento
+  DXGI nem prometer aumento de performance; a correção passou cinco regressões
+  e duas verificações de domínios de heap em Windows real. Nenhuma alocação
+  grande real foi feita nesses testes.
+- Sessão do alicerce: RAII exclusiva da janela, com apenas XError, XThread e
+  XSystem anunciados pelo host; ligação e reabertura verificadas no Windows.
+- Perfil e salvos: duas identidades fictícias no módulo de perfil local,
+  sem XUID, conta, token, serviços ou privilégios de rede. Um save de três
+  bytes foi recuperado pelo perfil de origem e permaneceu invisível ao outro.
+  A operação `fruki.exe perfil-local <numero> <nome> <pasta dedicada local absoluta existente>`
+  consulta a cota; não integra saves do jogo nem UI de login. A loja não
+  suporta reset durante o processo. A pasta deve ser local, fixa e dedicada;
+  nunca utilizar pasta do jogo, dados reais ou compartilhamento.
+- Diagnóstico opt-in: `fruki.exe diagnostico <pasta absoluta existente> janela`
+  registra somente identidade da build, início e resultado da janela própria.
+  Não grava payloads de exceção nem memória. PDB de cada compilação fica
+  separado e deve coincidir com GUID e Age do executável. A captura automática
+  de minidumps em falha nativa ainda não está implementada.
+
+O marco de pré-alpha solicitado é **GTA VI abrindo e jogável pela Fruki**,
+mesmo com bugs. Esta integração host não alcança esse marco: as interfaces
+específicas do executável de console continuam sem contrato binário autorizado.
+
+## Diálogo real do host (ui-host)
+
+O recurso opt-in `ui-host` liga o consumidor de mensagens/erros à janela
+Fruki própria, com TaskDialog modal pertencente ao HWND da própria janela.
+Apenas a escolha explícita de um botão é confirmada; fechar, cancelar, perder
+foco ou indisponibilidade gera cancelamento. A fila tem limite, encerra os
+pedidos por geração e não captura teclado global nem aceita entrada de texto
+ou autenticação. A família de UI do console continua parcial, indisponível.
+Sete categorias passaram com XAsync real em Linux; o executável completo
+Windows x64 combinado e seu manifesto v6 foram conferidos. A aparência e
+interação física do diálogo ainda requerem prova visual.
+
+Para combinar todos os quatro recursos, compile um único conjunto limpo
+libHttpClient no pin MIT indicado anteriormente (sem variante HTTP V3),
+use `ui/ligar-host-win64.sh` para o arquivo UI que inclui HC/XAsync,
+`base/perfil-host/ligar.sh ... win32-sem-hc` para o arquivo reduzido de
+perfil, além de `base/ligar-host.sh` e receita de áudio. Somente UI contém
+os objetos clean HC; perfil isolado requer seu arquivo completo, separado.
+Exporte FRUKI_BASE_LIB_DIR, FRUKI_PERFIL_LIB_DIR, FRUKI_UI_LIB_DIR,
+FRUKI_AUDIO_LIB_DIR e compile com
+`cargo build --offline --locked --release -p fruki --features audio-host,base-host,perfil-host,ui-host --target x86_64-pc-windows-msvc`.

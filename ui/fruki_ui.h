@@ -62,6 +62,9 @@ void fruki_ui_configurar(const XGameUiUiCallbacks* telas) noexcept;
 bool fruki_ui_aberto(XGameUiCallbackHandle alca) noexcept;
 // O usuário fechou sem responder, ou o anfitrião vai sair: o programa recebe E_ABORT. Falso se já tinha acabado.
 bool fruki_ui_desistir(XGameUiCallbackHandle alca) noexcept;
+// Cancela somente pedidos que escolheram as telas do anfitrião desta geração (inclusive antes de DoWork).
+// O host primeiro retira seus callbacks; nunca usa um contexto de programa.
+void fruki_ui_desistir_anfitriao(void* contexto) noexcept;
 
 HRESULT XGameUiSetUiCallbacks(const XGameUiUiCallbacks* callbacks, bool useSystemUiIfAvailable) noexcept;
 HRESULT XGameUiSetMessageDialogUiResponse(XGameUiCallbackHandle callbackHandle, XGameUiMessageDialogButton response) noexcept;

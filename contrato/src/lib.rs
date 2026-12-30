@@ -8,7 +8,7 @@ mod admissao;
 mod anel;
 mod transbordo;
 
-pub use admissao::{Admissao, Decisao, Negada, Retrato};
+pub use admissao::{Admissao, ContabilidadePc, Decisao, Negada, Retrato};
 pub use anel::Anel;
 pub use fruki_core::fruki_memory::{FrukiClass, FrukiHostState, FrukiMemoryError};
 pub use fruki_core::fruki_spill::FrukiSpillError;

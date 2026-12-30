@@ -6,12 +6,14 @@
 #[cfg(windows)]
 mod aparelhos;
 mod jogo;
+mod menu_sessao;
 mod perfil;
 mod rota;
 
 #[cfg(windows)]
-pub use aparelhos::{Aparelhos, xinput_get_state};
+pub use aparelhos::{Aparelhos, iniciar_programa, xinput_get_state, xinput_get_state_programa};
 pub use jogo::{Pacote, publicar, visivel_ao_jogo, xinput};
+pub use menu_sessao::SessaoMenu;
 pub use perfil::{Familia, Perfil, gravar};
 pub use rota::Rota;
 
@@ -236,7 +238,13 @@ impl Entrada {
     /// usa o controle, já contando o teclado deste quadro. O rápido só mostra,
     /// e não conta.
     pub fn quadro(&mut self, lido: Option<(Fonte, Controle)>, foco: bool, menu: bool, agora_ms: u64) -> Quadro {
+        self.quadro_com_atalhos(lido, foco, menu, true, agora_ms)
+    }
+
+    /// Sem renderer cooperante, nenhum atalho reservado captura um botão.
+    pub(crate) fn quadro_com_atalhos(&mut self, lido: Option<(Fonte, Controle)>, foco: bool, menu: bool, atalhos: bool, agora_ms: u64) -> Quadro {
         let mut q = Quadro::default();
+        if !atalhos { self.desistir(); }
         let Some((fonte, c)) = lido.filter(|_| foco) else {
             // Sem foco o jogo ainda tem um controle, mas parado.
             q.jogo = lido.map(|_| Controle::default());
@@ -264,21 +272,22 @@ impl Entrada {
         let botoes = c.botoes | self.gatilhos;
         // Só os atalhos interessam fora de uma troca: o resto pode estar
         // apertado, que jogar é isso.
-        let atalho = botoes & self.reservados();
+        let reservados = if atalhos { self.reservados() } else { 0 };
+        let atalho = botoes & reservados;
         self.esperar_soltar &= atalho != 0;
 
         let mut nosso = menu || self.trocando.is_some();
         let mut navega = menu && self.trocando.is_none();
         if self.trocando.is_some() {
             self.trocar_agora(botoes, fonte.familia(), agora_ms, &mut q);
-        } else if !self.esperar_soltar {
+        } else if atalhos && !self.esperar_soltar {
             q.atalho = self.atalhos.observe(atalho).hotkey;
             // O painel completo toma o controle já neste quadro.
             nosso |= q.atalho == Some(FrukiHotkey::F10);
             navega &= q.atalho.is_none();
         }
         // Um botão de atalho não navega.
-        let sem_atalho = Controle { botoes: c.botoes & !self.reservados(), ..c };
+        let sem_atalho = Controle { botoes: c.botoes & !reservados, ..c };
         q.acao = self.navegar(&sem_atalho, navega, voltou, agora_ms);
 
         if nosso {
@@ -289,7 +298,8 @@ impl Entrada {
             q.jogo = Some(self.presos.tirar(c));
         }
         if let Some(j) = &mut q.jogo {
-            let fora = self.reservados();
+            // Recalcula: uma troca pode ter acabado neste quadro.
+            let fora = if atalhos { self.reservados() } else { 0 };
             j.botoes &= !fora;
             for (i, b) in [FrukiButton::Lt, FrukiButton::Rt].into_iter().enumerate() {
                 if fora & b.mask() != 0 {

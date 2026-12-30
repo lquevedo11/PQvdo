@@ -8,6 +8,8 @@ mod conferir;
 mod dependencias;
 #[cfg(windows)]
 mod device10;
+#[cfg(any(windows, test))]
+mod diagnostico;
 #[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
@@ -24,6 +26,8 @@ mod medir;
 mod painel;
 #[cfg(windows)]
 mod perfil_cache;
+#[cfg(all(windows, feature = "perfil-host"))]
+mod perfil_local;
 #[cfg(windows)]
 mod placa;
 #[cfg(windows)]
@@ -37,7 +41,7 @@ fn main() -> std::process::ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let qual = args.iter().position(|a| a == "--placa").map(|i| args.drain(i..args.len().min(i + 2)).nth(1).unwrap_or_default());
     #[cfg(windows)]
-    if matches!(args.first().map(String::as_str), Some("conferir" | "janela" | "ensaio" | "transbordo" | "interfaces" | "device10" | "dxgi" | "programa" | "medir" | "teto" | "cache"))
+    if matches!(args.first().map(String::as_str), Some("conferir" | "janela" | "diagnostico" | "ensaio" | "transbordo" | "interfaces" | "device10" | "dxgi" | "programa" | "medir" | "teto" | "cache"))
         && let Err(e) = placa::escolher(qual.as_deref())
     {
         return conferir::sair(Err(e));
@@ -51,6 +55,10 @@ fn main() -> std::process::ExitCode {
         ["conferir", saida] => conferir::tudo(Some(saida.as_ref())),
         #[cfg(windows)]
         ["janela"] => conferir::sair(janela::rodar(None)),
+        #[cfg(windows)]
+        ["diagnostico", pasta, "janela"] => diagnostico::rodar(pasta.as_ref(), || conferir::sair(janela::rodar(None))),
+        #[cfg(windows)]
+        ["janela", "ajustes", pasta] => conferir::sair(janela::rodar_com_ajustes(pasta.into())),
         #[cfg(windows)]
         ["ensaio", saida] => conferir::sair(janela::rodar(Some(saida.into()))),
         #[cfg(windows)]
@@ -77,6 +85,8 @@ fn main() -> std::process::ExitCode {
         ["teto", pasta] => teto::rodar(pasta.as_ref()),
         #[cfg(windows)]
         ["cache", pasta] => perfil_cache::rodar(pasta.as_ref()),
+        #[cfg(all(windows, feature = "perfil-host"))]
+        ["perfil-local", numero, nome, pasta] => perfil_local::rodar(numero, nome, pasta),
         ["--version"] => {
             println!("Fruki {}", env!("CARGO_PKG_VERSION"));
             std::process::ExitCode::SUCCESS
@@ -86,6 +96,8 @@ fn main() -> std::process::ExitCode {
                 "Fruki {}: protótipo, ainda não roda jogo nenhum.\n\n  \
                  fruki conferir [pasta]   desenha a cena de prova pelo D3D12 do sistema e pela Fruki, e compara\n  \
                  fruki janela             a cena numa janela, com o menu (F9 e F10)\n  \
+                 fruki janela ajustes <pasta absoluta> guarda apenas ajustes Fruki nesta pasta\n  \
+                 fruki diagnostico <pasta absoluta existente> janela  registra inicio/fim local; nao gera minidump\n  \
                  fruki ensaio <pasta>     usa o menu sozinho, confere o efeito e guarda as telas\n  \
                  fruki transbordo         prova a reserva de memória do PC com uma textura pequena\n  \
                  fruki interfaces [pasta] exercita o ID3D12Device1 no sistema e na Fruki; com pasta, prova o cache\n  \

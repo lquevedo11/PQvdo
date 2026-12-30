@@ -58,6 +58,29 @@ pub struct Retrato {
     pub watermark_pc: u64,
 }
 
+/// Contabilidade lógica do PC separada da última amostra física do sistema.
+/// As quantidades de recursos em Retrato/vivos continuam só os livros de
+/// admissão, não um inventário de todos os objetos D3D12.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContabilidadePc {
+    pub ultima_medida: Option<Conta>,
+    pub idade_ms: Option<u64>,
+    /// A amostra efetivamente aceita pelo livro de spill, separada da última
+    /// consulta porque duas leituras podem chegar no mesmo milissegundo.
+    pub amostra_spill: Option<Conta>,
+    pub idade_spill_ms: Option<u64>,
+    pub estado_pc: FrukiHostState,
+    /// Headroom para spill após suas reservas e dívida lógica nativa.
+    pub folga_conservadora: Result<u64, FrukiSpillError>,
+    pub reservas_spill: usize,
+    pub bytes_spill: u64,
+    pub nativos_vivos: usize,
+    /// Tamanhos de alocação alinhados, NÃO bytes fisicamente residentes.
+    pub bytes_nativos_alinhados: u64,
+    pub bytes_nativos_saturados: bool,
+    pub nativos_sem_tamanho: usize,
+}
+
 /// Liga os livros de memória da `fruki-core` às chamadas do runtime: o que não
 /// cabe no orçamento da placa nasce na memória do PC, com a mesma imagem, se lá
 /// houver folga medida e reservada.
@@ -184,6 +207,26 @@ impl Admissao {
         }
     }
 
+    pub fn contabilidade_pc(&self) -> ContabilidadePc {
+        let d = self.dentro();
+        let agora = d.agora();
+        let estado_pc = d.pc.state(agora);
+        ContabilidadePc {
+            ultima_medida: d.medido_em.map(|_| d.conta),
+            idade_ms: d.medido_em.map(|em| agora.saturating_sub(em)),
+            amostra_spill: d.transbordo.amostra_aceita().map(|(_, c)| c),
+            idade_spill_ms: d.transbordo.amostra_aceita().map(|(em, _)| agora.saturating_sub(em)),
+            estado_pc,
+            folga_conservadora: d.transbordo.folga(agora, estado_pc),
+            reservas_spill: d.transbordo.vivos(),
+            bytes_spill: d.transbordo.reservado(),
+            nativos_vivos: d.transbordo.nativos(),
+            bytes_nativos_alinhados: d.transbordo.bytes_nativos(),
+            bytes_nativos_saturados: d.transbordo.bytes_nativos_saturados(),
+            nativos_sem_tamanho: d.transbordo.nativos_sem_tamanho(),
+        }
+    }
+
     /// Quantos recursos os livros contam agora, na placa e no PC.
     pub fn vivos(&self) -> usize {
         let d = self.dentro();
@@ -250,7 +293,7 @@ impl Politica for Admissao {
     fn criado(&self, p: &Pedido, onde: Onde) {
         let d = &mut *self.dentro();
         if onde == Onde::Pc {
-            d.transbordo.criado(p.id);
+            d.transbordo.criado(p.id, p.bytes, ALINHAMENTO);
             return;
         }
         // O sistema pode ter recusado o PC que reservamos.
@@ -413,6 +456,29 @@ mod testes {
     }
 
     #[test]
+    fn alocacao_nativa_pc_nao_pode_reutilizar_a_folga_da_mesma_amostra() {
+        let a = Admissao::com_teto(0, 0, 0);
+        let c = no_pc(0);
+        assert_eq!(a.pc(&|| c), FrukiHostState::Healthy);
+        // O upload que o programa já conseguiu criar não passou por colocar.
+        // A amostra continua igual; 7424 MiB úteis menos 7000 = 424 MiB.
+        let nativo = Pedido { id: 1, bytes: 7000 * MIB, uso: Uso::Buffer, classe: FrukiClass::Visible, adiavel: false };
+        a.criado(&nativo, Onde::Pc);
+        let info = a.contabilidade_pc();
+        assert_eq!(info.ultima_medida, Some(c));
+        assert_eq!(info.amostra_spill, Some(c));
+        assert_eq!((info.nativos_vivos, info.bytes_nativos_alinhados, info.bytes_spill), (1, 7000 * MIB, 0));
+        assert_eq!(info.folga_conservadora, Ok(424 * MIB));
+        let opcional = Pedido { adiavel: true, ..textura(2, 512) };
+        assert_eq!(a.colocar(&opcional, &|| c), None, "upload nativo não pode dar crédito de novo na mesma amostra");
+        a.liberado(nativo.id);
+        assert_eq!(a.contabilidade_pc().bytes_nativos_alinhados, 0);
+        assert_eq!(a.colocar(&opcional, &|| c), Some(Onde::Pc));
+        a.desfeito(opcional.id);
+        assert_eq!(a.vivos(), 0);
+    }
+
+    #[test]
     fn o_transbordo_reserva_e_para_na_folga_do_pc() {
         // 8192 livres menos 768 de margem: cabem 74 de 100, com a medida parada.
         let a = Admissao::nova(0, 0);
@@ -445,8 +511,8 @@ mod testes {
         let mut t = Transbordo::default();
         t.medir(250, &no_pc(0));
         t.reservar(1, 100 * MIB, ALINHAMENTO, 250, FrukiHostState::Healthy).unwrap();
-        t.criado(1);
-        t.criado(9); // um buffer de envio, sem reserva
+        t.criado(1, 100 * MIB, ALINHAMENTO);
+        t.criado(9, MIB, ALINHAMENTO); // buffer de envio, sem reserva
         // Os três contadores caem o tanto certo, ou muito mais: podia ser outro.
         for (i, mib) in [100, 3000, 0].into_iter().enumerate() {
             t.medir(500 + 250 * i as u64, &no_pc(mib));

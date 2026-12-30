@@ -3,7 +3,7 @@
 
 use fruki_contrato::Conta;
 use fruki_core::fruki_menu::{FrukiHotkey, FrukiMenu, FrukiPanel};
-use fruki_core::fruki_settings::{FrukiApply, FrukiSettingId, FrukiSettingState, FrukiSettingStatus, FrukiSettings, FrukiValue};
+use fruki_core::fruki_settings::{FrukiApply, FrukiDomain, FrukiSettingId, FrukiSettingState, FrukiSettingStatus, FrukiSettings, FrukiValue};
 use fruki_core::fruki_telemetry::FrukiFrameWindow;
 use fruki_d3d12::Painel;
 use fruki_entrada::{Entrada, Familia, Perfil, Troca, por_extenso, visivel_ao_jogo};
@@ -37,6 +37,7 @@ pub struct Dados<'a> {
     pub entrada: &'a Entrada,
     pub aviso: Option<(FrukiHotkey, Troca)>,
     pub guardado: &'static str,
+    pub ajustes_guardados: Option<bool>,
 }
 
 impl Dados<'_> {
@@ -316,9 +317,17 @@ impl Pintor {
                     ("Padrão", valor(id, s.spec.default)),
                 ],
                 estado: estado(s),
-                quando: match s.spec.apply {
-                    FrukiApply::Immediate => "Muda na hora",
-                    FrukiApply::Restart => "Muda ao reiniciar",
+                quando: if matches!(&s.spec.domain, FrukiDomain::Choices(c) if c.len() == 1) {
+                    "Única opção disponível"
+                } else {
+                    match (s.spec.apply, d.ajustes_guardados) {
+                        (FrukiApply::Immediate, None) => "Muda na hora",
+                        (FrukiApply::Restart, None) => "Muda ao reiniciar",
+                        (FrukiApply::Immediate, Some(true)) => "Muda na hora · config salvo",
+                        (FrukiApply::Immediate, Some(false)) => "Muda na hora · não salvo",
+                        (FrukiApply::Restart, Some(true)) => "Ao reiniciar · pedido salvo",
+                        (FrukiApply::Restart, Some(false)) => "Ao reiniciar · não salvo",
+                    }
                 },
             });
         }

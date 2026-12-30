@@ -2,7 +2,7 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use fruki_contrato::Conta;
-use windows::Win32::Foundation::{E_INVALIDARG, HWND, RECT};
+use windows::Win32::Foundation::{E_INVALIDARG, HWND, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -66,6 +66,8 @@ pub struct Apresentador {
 
 /// O que um quadro fez de fato.
 pub struct Feito {
+    /// Present aceitou a composição com S_OK (não prova scanout).
+    pub apresentado: bool,
     /// O intervalo que o `Present` recebeu: 1 espera a tela, 0 não.
     pub intervalo: u32,
     /// A tela pronta, quando pedida: linhas sem folga, no formato da imagem.
@@ -270,7 +272,8 @@ impl Apresentador {
             self.marco.enviar(lista)?;
             let intervalo = u32::from(vsync);
             let sem_espera = if self.rasga && !vsync { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
-            self.corrente.Present(intervalo, sem_espera).ok()?;
+            let hr = self.corrente.Present(intervalo, sem_espera);
+            hr.ok()?;
             let tela = match &self.quadros[vez].foto {
                 Some(foto) => {
                     self.marco.esperar(self.marco.enviado)?;
@@ -278,7 +281,7 @@ impl Apresentador {
                 }
                 None => None,
             };
-            Ok(Feito { intervalo, tela })
+            Ok(Feito { apresentado: hr == S_OK, intervalo, tela })
         }
     }
 

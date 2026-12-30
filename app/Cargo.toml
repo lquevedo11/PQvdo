@@ -6,10 +6,14 @@ publish.workspace = true
 
 [features]
 default = []
+base-host = ["fruki-core/base-host"]
+ui-host = ["base-host", "fruki-core/ui-host"]
+perfil-host = ["base-host", "dep:fruki-perfil-host"]
 # Apenas disponibiliza a interface no core; ainda não há consumidor no app.
 audio-host = ["fruki-core/audio-host"]
 
 [target.'cfg(windows)'.dependencies]
+fruki-perfil-host = { path = "../base/perfil-host/rust", optional = true }
 fruki-contrato.workspace = true
 fruki-core.workspace = true
 fruki-carregador.workspace = true

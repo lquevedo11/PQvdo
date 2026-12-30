@@ -445,7 +445,67 @@ fn o_programa_ve_a_forma_do_xinput() {
     assert_eq!((p.botoes, p.gatilhos, p.eixos), (0x1010, [1, 2], [3, 4, 5, 6]));
     publicar(Some(c));
     assert_eq!(xinput(0), Some(p), "sem mudança o número não anda");
+    publicar(None);
+    assert_eq!(xinput(0), None);
     publicar(Some(Controle::default()));
-    assert_ne!(xinput(0).unwrap().numero, p.numero);
+    assert_ne!(xinput(0).unwrap().numero, p.numero, "reconectar não pode repetir número de estado distinto");
     assert_eq!(xinput(1), None);
+}
+
+#[test]
+fn entrada_programa_nao_depende_do_snapshot_da_janela_e_retem_na_volta() {
+    use crate::jogo::ProgramaEntrada;
+    let mut entrada = ProgramaEntrada::default();
+    let nada = Controle::default();
+    let c = Controle { botoes: B::South.mask(), gatilhos: [255, 0], eixos: [32_000, 0, 0, 0] };
+    let neutro = |p: Pacote| (p.botoes, p.gatilhos, p.eixos) == (0, [0; 2], [0; 4]);
+    assert_eq!(entrada.quadro(None, 0), None);
+    assert!(neutro(entrada.quadro(Some(&[(X, c)]), 1).unwrap()), "primeiro aperto já vinha antes do foco");
+    let solto = entrada.quadro(Some(&[(X, nada)]), 2).unwrap();
+    assert!(neutro(solto));
+    let ativo = entrada.quadro(Some(&[(X, c)]), 3).unwrap();
+    assert_eq!((ativo.botoes, ativo.gatilhos, ativo.eixos), (0x1000, [255, 0], [32_000, 0, 0, 0]));
+    assert_eq!(entrada.quadro(Some(&[(X, c)]), 4), Some(ativo));
+    // Sem foco e sem controle são indisponíveis, com o mesmo filtro na volta.
+    assert_eq!(entrada.quadro(None, 5), None);
+    let volta = entrada.quadro(Some(&[(X, c)]), 6).unwrap();
+    assert!(neutro(volta));
+    assert_ne!(volta.numero, ativo.numero);
+    assert!(neutro(entrada.quadro(Some(&[(X, c)]), 7).unwrap()));
+    entrada.quadro(Some(&[(X, nada)]), 8);
+    assert_eq!(entrada.quadro(Some(&[(X, c)]), 9).unwrap().botoes, 0x1000);
+    assert_eq!(entrada.quadro(Some(&[]), 10), None);
+    // Nova fonte já apertada não vira ação do jogador; só novo aperto chega.
+    let outro = Fonte::XInput(1);
+    assert!(neutro(entrada.quadro(Some(&[(outro, c)]), 11).unwrap()));
+    entrada.quadro(Some(&[(outro, nada)]), 12);
+    assert_eq!(entrada.quadro(Some(&[(outro, c)]), 13).unwrap().botoes, 0x1000);
+}
+
+#[test]
+fn programa_so_coleta_com_foco_e_descarta_se_mudar_durante_a_leitura() {
+    use crate::jogo::ProgramaEntrada;
+    let mut entrada = ProgramaEntrada::default();
+    assert_eq!(entrada.amostrar(0, || None, |_| panic!("coletou sem janela própria")), None);
+    let c = com(&[B::South]);
+    let amostra = |e: &mut ProgramaEntrada, t, janelas: [Option<usize>; 2], reiniciar, c| {
+        let mut j = janelas.into_iter();
+        e.amostrar(t, || j.next().unwrap(), |r| {
+            assert_eq!(r, reiniciar);
+            vec![(X, c)]
+        })
+    };
+    let janela = [Some(1), Some(1)];
+    // A janela sumiu durante a chamada; a leitura não é publicada.
+    assert_eq!(amostra(&mut entrada, 1, [Some(1), None], true, c), None);
+    assert_eq!(amostra(&mut entrada, 2, janela, true, c).unwrap().botoes, 0);
+    amostra(&mut entrada, 3, janela, false, Controle::default());
+    assert_eq!(amostra(&mut entrada, 4, janela, false, c).unwrap().botoes, 0x1000);
+    // Mudou para outra janela própria durante a coleta: descarta e retém na volta.
+    assert_eq!(amostra(&mut entrada, 5, [Some(1), Some(2)], false, c), None);
+    let outra = [Some(2), Some(2)];
+    assert_eq!(amostra(&mut entrada, 6, outra, true, c).unwrap().botoes, 0);
+    amostra(&mut entrada, 7, outra, false, Controle::default());
+    assert_eq!(amostra(&mut entrada, 8, outra, false, c).unwrap().botoes, 0x1000);
+    assert_eq!(entrada.amostrar(9, || None, |_| panic!("coletou após perda de foco")), None);
 }

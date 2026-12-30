@@ -148,7 +148,7 @@ impl Ensaio {
                 if self.quadros < 2 {
                     return Ok(false);
                 }
-                let e = (t.menu.panel(), t.menu.drawer_is_open());
+                let e = (t.controle_menu.menu().panel(), t.controle_menu.menu().drawer_is_open());
                 certo(e == (*painel, *gaveta), format!("o menu está em {e:?}"))?;
                 Ok(true)
             }
@@ -184,19 +184,19 @@ impl Ensaio {
                 Ok(true)
             }
             Trocando(qual) => {
-                certo(t.entrada.trocando() == *qual, format!("trocando {:?}", t.entrada.trocando()))?;
+                certo(t.controle_menu.entrada().trocando() == *qual, format!("trocando {:?}", t.controle_menu.entrada().trocando()))?;
                 Ok(true)
             }
             Atalho(b, guardado) => {
-                let a = t.entrada.atalho(FrukiHotkey::F9);
+                let a = t.controle_menu.entrada().atalho(FrukiHotkey::F9);
                 certo(a == *b, format!("o atalho é {a:?}"))?;
                 let no_arquivo = Perfil::ler(&self.pasta.join("controle.txt")).map_err(|e| e.to_string())?;
-                certo(no_arquivo == guardado.then_some(*t.entrada.perfil()), format!("no arquivo está {no_arquivo:?}"))?;
+                certo(no_arquivo == guardado.then_some(*t.controle_menu.entrada().perfil()), format!("no arquivo está {no_arquivo:?}"))?;
                 Ok(true)
             }
             Passo::Tela(nome) => {
                 let (lisa, com) = telas.ok_or("a tela não veio")?;
-                self.comparar(nome, &lisa, &com, onde, t.menu.panel() != FrukiPanel::Closed)?;
+                self.comparar(nome, &lisa, &com, onde, t.controle_menu.menu().panel() != FrukiPanel::Closed)?;
                 Ok(true)
             }
         }

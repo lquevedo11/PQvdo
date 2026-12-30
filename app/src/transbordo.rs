@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use fruki_contrato::{Admissao, Conta, Decisao, Epocas, FrukiClass, FrukiHostState, FrukiSpillError, Negada, Onde, Pedido, Politica, Retrato};
+use fruki_contrato::{Admissao, Conta, ContabilidadePc, Decisao, Epocas, FrukiClass, FrukiHostState, FrukiSpillError, Negada, Onde, Pedido, Politica, Retrato};
 use fruki_d3d12::{Envios, envolver, lugar_real, medir, vivos};
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -124,6 +124,12 @@ fn retrato(r: &Retrato) -> String {
     )
 }
 
+fn contabilidade_pc(c: &ContabilidadePc) -> String {
+    format!("nativos PC vivos {}, bytes lógicos alinhados {} (saturado: {}, sem tamanho: {}); spill {} reservas / {} bytes; folga conservadora {:?}, idade amostra spill aceita {:?} ms; não é residência DXGI",
+        c.nativos_vivos, c.bytes_nativos_alinhados, c.bytes_nativos_saturados, c.nativos_sem_tamanho,
+        c.reservas_spill, c.bytes_spill, c.folga_conservadora, c.idade_spill_ms)
+}
+
 /// Por que a memória do PC não recebeu.
 fn sem_pc(d: &Decisao) -> String {
     match d.pc {
@@ -189,6 +195,7 @@ fn rota(nome: &str, teto: Option<u64>) -> Result<Fim, String> {
     diz("placa", &motivo(dec));
     let folga_pc = dec.folga_pc.map_or_else(|e| format!("{e:?}"), |f| format!("{} KB", kb(f)));
     diz("PC", &format!("{:?}, folga {folga_pc}, reserva {}", dec.estado_pc, dec.pc.map_or("não tentada".to_owned(), |r| format!("{r:?}"))));
+    diz("contabilidade PC", &contabilidade_pc(&v.livro.contabilidade_pc()));
     diz("política", &format!("{}; adiou {adiados} vezes", dec.onde.map_or("agora não".to_owned(), |o| format!("{o:?}"))));
     let recusas: Vec<_> = fatos.iter().filter_map(|(_, f)| if let Fato::Recusado(o, c) = f { Some(format!("{o:?} {c:#010x}")) } else { None }).collect();
     diz("driver", &if recusas.is_empty() { "não recusou nada".to_owned() } else { format!("recusou {}", recusas.join(", ")) });
@@ -200,7 +207,7 @@ fn rota(nome: &str, teto: Option<u64>) -> Result<Fim, String> {
         let r = v.livro.retrato();
         diz("depois", &retrato(&r));
         drop((e, disp));
-        certo(r.reservado_pc == 0 && r.confirmados_pc == 0 && v.livro.vivos() == 0 && vivos() == 0, "adiou e deixou sobra")?;
+        certo(r.reservado_pc == 0 && r.confirmados_pc == 0 && v.livro.vivos() == 0 && vivos() == 0 && v.livro.contabilidade_pc().nativos_vivos == 0, "adiou e deixou sobra")?;
         return Ok(Fim::Adiado(format!("{}; {}", motivo(dec), sem_pc(dec))));
     };
     let r = x.recurso.map_err(do_driver)?;
@@ -244,7 +251,9 @@ fn rota(nome: &str, teto: Option<u64>) -> Result<Fim, String> {
         "fora de ordem",
     )?;
     drop((e, disp));
-    certo(vivos() == 0 && v.livro.vivos() == 0, "sobrou recurso vivo")?;
+    let pc_fim = v.livro.contabilidade_pc();
+    diz("PC após soltar envios", &contabilidade_pc(&pc_fim));
+    certo(vivos() == 0 && v.livro.vivos() == 0 && pc_fim.nativos_vivos == 0, "sobrou recurso vivo")?;
     Ok(Fim::Provado)
 }
 

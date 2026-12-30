@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use fruki_contrato::Admissao;
-use fruki_core::fruki_menu::{FrukiAction, FrukiHotkey, FrukiMenu, FrukiMenuIntent, FrukiPanel};
+use fruki_core::fruki_menu::{FrukiAction, FrukiHotkey, FrukiMenuIntent, FrukiPanel};
 use fruki_core::fruki_settings::*;
 use fruki_core::fruki_telemetry::FrukiFrameWindow;
 use fruki_d3d12::Apresentador;
-use fruki_entrada::{Aparelhos, Entrada, Fonte, Perfil, Troca, publicar};
+use fruki_entrada::{Aparelhos, Fonte, Perfil, SessaoMenu, Troca, publicar};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Resource};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -41,9 +41,10 @@ pub struct Tela {
     pub janela: HWND,
     apresentador: Option<Apresentador>,
     pintor: Pintor,
-    pub menu: FrukiMenu,
+    pub controle_menu: SessaoMenu,
+    #[cfg(feature = "ui-host")]
+    ui_host: fruki_core::fruki_ui_host::Consumer,
     pub ajustes: FrukiSettings,
-    pub entrada: Entrada,
     /// `None` no ensaio, que traz o próprio controle.
     aparelhos: Option<Aparelhos>,
     /// Como acabou a última troca de atalho.
@@ -51,6 +52,9 @@ pub struct Tela {
     /// Onde ficam os atalhos do controle; `None` se o Windows não diz.
     perfil: Option<PathBuf>,
     guardado: &'static str,
+    /// Preferências próprias de ajustes, apenas com pasta explícita.
+    config_ajustes: Option<PathBuf>,
+    ajustes_guardados: Option<bool>,
     comeco: Instant,
     /// Pedidos de efeito imediato ainda não vistos valendo.
     pedidos: Vec<FrukiSettingIntent>,
@@ -58,6 +62,7 @@ pub struct Tela {
     ultimo: Option<Instant>,
     exibido: Option<(u32, i64)>,
     pintado: Option<Instant>,
+    pintado_painel: FrukiPanel,
     contagens_por_s: i64,
     ensaio: Option<Ensaio>,
     pub fim: Option<std::result::Result<(), String>>,
@@ -151,18 +156,24 @@ fn seguinte(s: &FrukiSettingState, sobe: Option<bool>) -> FrukiValue {
 }
 
 impl Tela {
+    /// A janela sintética do ensaio já tem entrada própria; fora dele só foco
+    /// do nosso HWND, nunca teclado global.
+    fn foco(&self) -> Option<usize> {
+        // SAFETY: consulta Win32.
+        (self.ensaio.is_some() || unsafe { GetForegroundWindow() } == self.janela).then_some(self.janela.0 as usize)
+    }
+
     fn tecla(&mut self, vk: u16, repete: bool) {
+        let foco = self.foco();
+        let agora = self.agora();
+        if !self.controle_menu.validar(foco, agora) { return; }
         let acao = match VIRTUAL_KEY(vk) {
-            // O teclado manda sempre, com qualquer coisa acontecendo no controle.
             tecla @ (VK_F9 | VK_F10) => {
-                if !repete {
-                    self.entrada.desistir();
-                }
-                return self.menu.key_down(if tecla == VK_F9 { FrukiHotkey::F9 } else { FrukiHotkey::F10 }, repete);
+                self.controle_menu.tecla(foco, agora, if tecla == VK_F9 { FrukiHotkey::F9 } else { FrukiHotkey::F10 }, repete);
+                return;
             }
-            // O painel rápido só mostra: o resto do teclado não é dele.
             _ if !self.usa_o_controle() => return,
-            VK_ESCAPE if !repete && self.entrada.desistir() => return,
+            VK_ESCAPE if !repete && self.controle_menu.desistir() => return,
             VK_UP => FrukiAction::Up,
             VK_DOWN => FrukiAction::Down,
             VK_LEFT => FrukiAction::AdjustLeft,
@@ -175,32 +186,40 @@ impl Tela {
         self.agir(acao, repete);
     }
 
-    /// Só o painel completo é para mexer; o rápido fica por cima do jogo.
-    fn usa_o_controle(&self) -> bool {
-        self.menu.panel() == FrukiPanel::Advanced
-    }
+    /// Só o painel completo apresentado é para mexer.
+    fn usa_o_controle(&self) -> bool { self.controle_menu.interativo() }
 
     fn guardar(&mut self) {
-        let certo = self.perfil.as_ref().is_some_and(|p| self.entrada.perfil().guardar(p).is_ok());
+        let certo = self.perfil.as_ref().is_some_and(|p| self.controle_menu.entrada().perfil().guardar(p).is_ok());
         self.guardado = if certo { "neste PC" } else { "não deu: só até fechar" };
     }
 
+    fn guardar_ajustes(&mut self) {
+        let Some(path) = &self.config_ajustes else { return };
+        let r = self.ajustes.check_config_destination(path)
+            .and_then(|()| fruki_entrada::gravar(path, self.ajustes.config_text().as_bytes()));
+        self.ajustes_guardados = Some(r.is_ok());
+        if let Err(e) = r {
+            eprintln!("Preferências Fruki não guardadas: {e}");
+        }
+    }
+
     fn agir(&mut self, acao: FrukiAction, repete: bool) {
-        if self.entrada.trocando().is_some() {
+        if self.controle_menu.entrada().trocando().is_some() {
             return;
         }
         let ajustes = self.ajustes.entries().count();
         let linhas = if self.usa_o_controle() { ajustes + ATALHOS.len() } else { 0 };
-        let (linha, sobe) = match self.menu.navigate(acao, repete, &[linhas]).intent {
+        let (linha, sobe) = match self.controle_menu.navegar(self.foco(), self.agora(), acao, repete, &[linhas]).intent {
             Some(FrukiMenuIntent::Activate { row, .. }) => (row, None),
             Some(FrukiMenuIntent::Adjust { row, increase, .. }) => (row, Some(increase)),
             None => return,
         };
         if let Some(&qual) = linha.checked_sub(ajustes).and_then(|i| ATALHOS.get(i)) {
-            if sobe.is_none() && self.entrada.fonte().is_some() {
+            if sobe.is_none() && self.controle_menu.entrada().fonte().is_some() {
                 self.aviso = None;
-                self.entrada.trocar(qual, self.agora());
-            } else if sobe == Some(false) && self.entrada.tirar(qual) {
+                self.controle_menu.trocar(self.foco(), qual, self.agora());
+            } else if sobe == Some(false) && self.controle_menu.tirar(self.foco(), self.agora(), qual) {
                 self.aviso = None;
                 self.guardar();
             }
@@ -211,10 +230,18 @@ impl Tela {
         if novo == s.requested {
             return;
         }
-        if let Ok(p) = self.ajustes.request(id, novo)
-            && p.apply == FrukiApply::Immediate
-        {
-            self.pedidos.push(p);
+        if let Ok(p) = self.ajustes.request(id, novo) {
+            if self.config_ajustes.is_some() {
+                self.ajustes_guardados = Some(false);
+            }
+            match p.apply {
+                FrukiApply::Immediate => {
+                    // Coalesce during occlusion: only the latest revision for each id.
+                    self.pedidos.retain(|old| old.id != p.id);
+                    self.pedidos.push(p);
+                }
+                FrukiApply::Restart => self.guardar_ajustes(),
+            }
         }
     }
 
@@ -225,15 +252,17 @@ impl Tela {
     /// Lê o controle, dá ao menu o que é do menu e publica o resto para o
     /// programa. `true` se algo mudou no painel.
     fn controle(&mut self) -> bool {
-        // SAFETY: consulta.
-        let frente = unsafe { GetForegroundWindow() } == self.janela;
+        let janela = self.foco();
+        let frente = janela.is_some();
+        let antes = self.controle_menu.menu().panel();
         let (lido, foco) = match (&self.ensaio, &mut self.aparelhos) {
             (Some(e), _) => (Some((Fonte::DualSense(0), e.controle())), true),
-            (None, Some(a)) => (a.ler(), frente),
-            (None, None) => (None, frente),
+            // Não faz consulta de controle fora do nosso HWND focado.
+            (None, Some(a)) if frente => (a.ler(), true),
+            (None, _) => (None, frente),
         };
-        let (trocava, tinha) = (self.entrada.trocando(), self.entrada.fonte());
-        let q = self.entrada.quadro(lido, foco, self.usa_o_controle(), self.agora());
+        let (trocava, tinha) = (self.controle_menu.entrada().trocando(), self.controle_menu.entrada().fonte());
+        let q = self.controle_menu.quadro(lido, foco, janela, self.agora());
         publicar(q.jogo);
         if let Some((qual, t)) = trocava.zip(q.troca) {
             self.aviso = Some((qual, t));
@@ -241,13 +270,10 @@ impl Tela {
                 self.guardar();
             }
         }
-        if let Some(a) = q.atalho {
-            self.menu.key_down(a, false);
-        }
         if let Some((a, repete)) = q.acao {
             self.agir(a, repete);
         }
-        q.atalho.is_some() || q.acao.is_some() || q.troca.is_some() || tinha != self.entrada.fonte()
+        q.atalho.is_some() || q.acao.is_some() || q.troca.is_some() || tinha != self.controle_menu.entrada().fonte() || antes != self.controle_menu.menu().panel()
     }
 
     fn medir(&mut self) {
@@ -288,8 +314,24 @@ impl Tela {
                 a.mensagem(WM_INPUT_DEVICE_CHANGE, w, l);
             }
         }
+        #[cfg(feature = "ui-host")]
+        if self.ensaio.is_none() && self.foco().is_some() && self.ui_host.pendente() {
+            // Só a janela própria tem consumidor. O modal nativo é dono do
+            // input enquanto aberto; não deixa snapshot antigo nem atalhos.
+            self.controle_menu.revogar();
+            self.pintado = None;
+            TECLAS.with_borrow_mut(VecDeque::clear);
+            publicar(None);
+            let _ = self.ui_host.apresentar(self.janela.0 as usize);
+            TECLAS.with_borrow_mut(VecDeque::clear);
+            publicar(None);
+        }
         self.medir();
-        let mut mudou = false;
+        let painel_antes = self.controle_menu.menu().panel();
+        if !self.controle_menu.validar(self.foco(), self.agora()) {
+            TECLAS.with_borrow_mut(VecDeque::clear);
+        }
+        let mut mudou = painel_antes != self.controle_menu.menu().panel();
         while let Some((vk, repete)) = TECLAS.with_borrow_mut(VecDeque::pop_front) {
             self.tecla(vk, repete);
             mudou = true;
@@ -300,29 +342,48 @@ impl Tela {
             vazio => vazio.insert(Apresentador::novo(fila, imagem, self.janela)?),
         };
         let velho = self.pintado.is_none_or(|p| p.elapsed() >= REFAZER);
-        if mudou || self.menu.panel() != FrukiPanel::Closed && velho {
+        if mudou || self.pintado.is_none() || self.controle_menu.menu().panel() != FrukiPanel::Closed && velho {
             let dados = Dados {
-                menu: &self.menu,
+                menu: self.controle_menu.menu(),
                 ajustes: &self.ajustes,
                 quadros: &self.quadros,
                 conta: ap.conta(),
-                entrada: &self.entrada,
+                entrada: self.controle_menu.entrada(),
                 aviso: self.aviso,
                 guardado: self.guardado,
+                ajustes_guardados: self.ajustes_guardados,
             };
             self.pintor.pintar(&dados);
             self.pintado = Some(Instant::now());
+            self.pintado_painel = self.controle_menu.menu().panel();
         }
         let vsync = self.ajustes.get(FrukiSettingId::VSync).is_some_and(|s| s.requested == FrukiValue::Toggle(true));
         let painel = self.pintor.painel();
         let capturar = self.ensaio.as_ref().is_some_and(Ensaio::quer_tela);
         let lisa = if capturar { ap.apresentar(imagem, None, vsync, true)?.tela } else { None };
         let feito = ap.apresentar(imagem, painel.as_ref(), vsync, capturar)?;
-        for p in self.pedidos.drain(..) {
-            // Vale o que o `Present` recebeu, não o que foi pedido. Um pedido
-            // já trocado por outro mais novo é recusado, e está certo.
-            let visto = (p.id == FrukiSettingId::VSync).then_some(FrukiValue::Toggle(feito.intervalo == 1));
-            let _ = self.ajustes.acknowledge(p, visto);
+        let pedido = self.controle_menu.menu().panel();
+        let desenhado = painel.as_ref().is_some_and(|p| p.largura != 0 && p.altura != 0);
+        let confirma = (feito.apresentado && self.pintado_painel == pedido && (desenhado == (pedido != FrukiPanel::Closed))).then_some(pedido);
+        // Só a composição real aceita pelo nosso apresentador renova a lease.
+        let foco = self.foco();
+        let agora = self.agora();
+        if !self.controle_menu.confirmar_apresentacao(foco, agora, confirma) {
+            self.pintado = None;
+            TECLAS.with_borrow_mut(VecDeque::clear);
+            publicar(None);
+        } else if let Some(neutro) = self.controle_menu.bloquear_publicacao() {
+            // O módulo lê XInput logo ao retornar de apresentar; não pode
+            // observar a amostra anterior à abertura aceita do painel.
+            publicar(neutro);
+        }
+        // O intervalo só é confirmado por Present S_OK, não pelo valor enviado
+        // a uma tentativa oclusa. A sessão de entrada/lease continua separada.
+        let visto = feito.apresentado.then_some((
+            FrukiSettingId::VSync, FrukiValue::Toggle(feito.intervalo == 1),
+        ));
+        if self.ajustes.observe_immediate(&mut self.pedidos, visto) {
+            self.guardar_ajustes();
             self.pintado = None;
         }
         let telas = lisa.zip(feito.tela);
@@ -355,11 +416,15 @@ pub extern "system" fn apresentar(fila: *mut c_void, imagem: *mut c_void) -> i32
             Ok(true) => 1,
             Ok(false) => {
                 t.apresentador = None;
+                t.controle_menu.revogar();
+                publicar(None);
                 0
             }
             Err(e) => {
                 t.fim = Some(Err(format!("apresentação: {e}")));
                 t.apresentador = None;
+                t.controle_menu.revogar();
+                publicar(None);
                 0
             }
         }
@@ -368,6 +433,34 @@ pub extern "system" fn apresentar(fila: *mut c_void, imagem: *mut c_void) -> i32
 
 /// Abre a janela e roda a cena até fechar, ou até o ensaio acabar.
 pub fn rodar(ensaio: Option<PathBuf>) -> std::result::Result<(), String> {
+    rodar_config(ensaio, None)
+}
+
+/// Apenas a janela própria, com nome fixo em pasta absoluta explicitamente escolhida.
+pub fn rodar_com_ajustes(pasta: PathBuf) -> std::result::Result<(), String> {
+    if !pasta.is_absolute() {
+        return Err("use uma pasta absoluta para os ajustes Fruki".to_owned());
+    }
+    rodar_config(None, Some(pasta.join("ajustes-fruki.txt")))
+}
+
+fn rodar_config(ensaio: Option<PathBuf>, config_ajustes: Option<PathBuf>) -> std::result::Result<(), String> {
+    // A sessão do alicerce próprio vive até depois da destruição dos objetos da cena.
+    // Sem a feature, não há dependência nem inicialização.
+    #[cfg(feature = "base-host")]
+    let _base_host = fruki_core::fruki_base_host::Session::open()
+        .map_err(|e| format!("base Fruki: {e}"))?;
+    #[cfg(feature = "ui-host")]
+    let ui_host = fruki_core::fruki_ui_host::Session::open(&_base_host)
+        .map_err(|e| format!("UI Fruki: {e}"))?;
+    let mut ajustes = ajustes();
+    let (pedidos, ajustes_guardados) = match config_ajustes.as_deref() {
+        None => (Vec::new(), None),
+        Some(path) => match ajustes.load_config(path).map_err(|e| format!("ajustes Fruki: {e}"))? {
+            Some(pedidos) => (pedidos.into_iter().filter(|p| p.apply == FrukiApply::Immediate).collect(), Some(true)),
+            None => (Vec::new(), Some(false)),
+        },
+    };
     let sistema = |e: windows::core::Error| e.to_string();
     let mut contagens_por_s = 0;
     // SAFETY: consulta.
@@ -380,6 +473,8 @@ pub fn rodar(ensaio: Option<PathBuf>) -> std::result::Result<(), String> {
     // O ensaio tem o perfil dele: não lê nem muda o de quem joga.
     let perfil = match &ensaio {
         Some(pasta) => Some(crate::ensaio::perfil(pasta)?),
+        // A sessão de ajustes explícita não lê ou grava atalhos pessoais.
+        None if config_ajustes.is_some() => None,
         None => std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Fruki").join("controle.txt")),
     };
     let (atalhos, guardado) = match perfil.as_deref().map(Perfil::ler) {
@@ -389,21 +484,25 @@ pub fn rodar(ensaio: Option<PathBuf>) -> std::result::Result<(), String> {
     };
     let tela = Tela {
         janela,
-        entrada: Entrada::com(atalhos),
+        controle_menu: SessaoMenu::com(atalhos),
+        #[cfg(feature = "ui-host")]
+        ui_host: ui_host.consumer(),
         perfil,
         guardado,
+        config_ajustes,
+        ajustes_guardados,
         aparelhos,
         aviso: None,
         comeco: Instant::now(),
         apresentador: None,
         pintor: Pintor::novo(TAMANHO.1).map_err(sistema)?,
-        menu: FrukiMenu::default(),
-        ajustes: ajustes(),
-        pedidos: Vec::new(),
+        ajustes,
+        pedidos,
         quadros: FrukiFrameWindow::new(240),
         ultimo: None,
         exibido: None,
         pintado: None,
+        pintado_painel: FrukiPanel::Closed,
         contagens_por_s,
         ensaio: ensaio.map(Ensaio::novo),
         fim: None,

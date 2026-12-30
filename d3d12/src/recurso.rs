@@ -110,6 +110,18 @@ fn uso(d: &D3D12_RESOURCE_DESC) -> Uso {
     }
 }
 
+/// Domínio lógico solicitado, não residência física. O Windows pode mover
+/// páginas (inclusive GPU_UPLOAD pode cair no PC); DXGI mede o real.
+fn onde_heap(p: &D3D12_HEAP_PROPERTIES, unificada: bool) -> Onde {
+    match p.Type {
+        D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK => Onde::Pc,
+        D3D12_HEAP_TYPE_CUSTOM if !unificada && p.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 => Onde::Pc,
+        // GPU_UPLOAD prefere L1 no discreto e L0 local em UMA; não se deve
+        // deduzir não-local só porque o CPU pode escrever. Não movemos nada.
+        _ => Onde::Placa,
+    }
+}
+
 /// Um recurso com memória própria. `criar_em` cria com as propriedades dadas.
 /// `None` só para o que é adiável, quando a política prefere esperar.
 pub(crate) fn proprio(
@@ -151,8 +163,8 @@ pub(crate) fn proprio(
             (feito?, false)
         }
     };
-    let do_pc = deslocado || !matches!(p.Type, D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_CUSTOM);
-    let registro = Registro::novo(nucleo, pedido, if do_pc { Onde::Pc } else { Onde::Placa });
+    let onde = if deslocado { Onde::Pc } else { onde_heap(p, nucleo.unificada) };
+    let registro = Registro::novo(nucleo, pedido, onde);
     Ok(Some(embrulhar(disp, hosp, Some(registro), deslocado)))
 }
 
@@ -186,7 +198,7 @@ impl ID3D12Heap_Impl for Bloco_Impl {
 pub(crate) fn bloco(nucleo: &Arc<Nucleo>, disp: ID3D12Device, hosp: ID3D12Heap) -> ID3D12Heap {
     // SAFETY: consulta.
     let d = unsafe { hosp.GetDesc() };
-    let onde = if matches!(d.Properties.Type, D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK) { Onde::Pc } else { Onde::Placa };
+    let onde = onde_heap(&d.Properties, nucleo.unificada);
     let registro = Registro::novo(nucleo, Pedido { id: novo_id(), bytes: d.SizeInBytes, uso: Uso::Bloco, classe: FrukiClass::Visible, adiavel: false }, onde);
     com_retorno!(
         Bloco { _registro: registro, hosp, disp, _vivo: Vivo::novo() }.into(),
@@ -603,5 +615,48 @@ mod testes_cerca {
         }
         assert_eq!(Arc::strong_count(&vida), 1);
         assert_eq!(vivos(), antes);
+    }
+}
+
+#[cfg(test)]
+mod dominios_heap_prova {
+    use super::*;
+
+    #[test]
+    fn dominios_logicos_dos_heaps_publicos() {
+        for (tipo, pool, uma, esperado) in [
+            (D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_UNKNOWN, false, Onde::Placa),
+            (D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_UNKNOWN, true, Onde::Placa),
+            (D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN, false, Onde::Pc),
+            (D3D12_HEAP_TYPE_READBACK, D3D12_MEMORY_POOL_UNKNOWN, false, Onde::Pc),
+            (D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN, true, Onde::Pc),
+            (D3D12_HEAP_TYPE_READBACK, D3D12_MEMORY_POOL_UNKNOWN, true, Onde::Pc),
+            (D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN, false, Onde::Placa),
+            (D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN, true, Onde::Placa),
+            (D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, false, Onde::Pc),
+            (D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, true, Onde::Placa),
+            (D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1, false, Onde::Placa),
+            (D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_UNKNOWN, false, Onde::Placa),
+        ] {
+            let p = D3D12_HEAP_PROPERTIES { Type: tipo, MemoryPoolPreference: pool, ..Default::default() };
+            assert_eq!(onde_heap(&p, uma), esperado, "{tipo:?} {pool:?} UMA={uma}");
+        }
+    }
+
+    #[test]
+    fn destino_logico_nao_habilita_deslocar_recursos_essenciais_ou_compartilhados() {
+        let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let d = D3D12_RESOURCE_DESC::default();
+        assert!(deslocavel(&p, D3D12_HEAP_FLAG_NONE, &d));
+        for flags in [D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE] {
+            assert!(!deslocavel(&p, D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC { Flags: flags, ..d }));
+        }
+        for flags in [D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER] {
+            assert!(!deslocavel(&p, flags, &d));
+        }
+        for tipo in [D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_CUSTOM] {
+            assert!(!deslocavel(&D3D12_HEAP_PROPERTIES { Type: tipo, ..p }, D3D12_HEAP_FLAG_NONE, &d));
+        }
     }
 }

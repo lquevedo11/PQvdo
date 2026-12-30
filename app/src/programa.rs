@@ -17,7 +17,7 @@ use crate::conferir::{do_sistema, sair};
 
 /// O fim do programa, que não volta para nós: é aqui que se vê o que sobrou.
 extern "system" fn fim(codigo: u32) {
-    println!("o programa saiu com o código {codigo}; objetos da Fruki ainda vivos: {}, memória retida: {}", fruki_d3d12::vivos(), fruki_d3d12::retidas());
+    println!("o programa saiu com o código {codigo}; objetos da Fruki ainda vivos: {}, eventos de retenção por cerca não confirmada: {}", fruki_d3d12::vivos(), fruki_d3d12::retidas());
     std::process::exit(codigo as i32);
 }
 
@@ -57,7 +57,7 @@ fn dono(dll: &str, f: Nome) -> Option<u64> {
         // Nunca a que estiver por perto: só as conferidas, se o usuário deu a pasta.
         (fruki_efeitos::DLL, Nome::Texto(f)) => fruki_efeitos::nomes(f),
         (fruki_efeitos::DLL, Nome::Ordinal(_)) => None,
-        ("xinput1_4.dll", Nome::Texto("XInputGetState") | Nome::Ordinal(2)) => Some(fruki_entrada::xinput_get_state as *const c_void as u64),
+        ("xinput1_4.dll", Nome::Texto("XInputGetState") | Nome::Ordinal(2)) => Some(fruki_entrada::xinput_get_state_programa as *const c_void as u64),
         ("kernel32.dll", Nome::Texto("ExitProcess")) => Some(fim as *const c_void as u64),
         ("kernel32.dll" | "ntdll.dll", Nome::Texto("RtlPcToFileHeader")) => Some(de_que_modulo as *const c_void as u64),
         (_, Nome::Texto("_CxxThrowException")) => Some(lancar as *const c_void as u64),
@@ -73,6 +73,10 @@ pub fn rodar(exe: &Path, efeitos: Option<&Path>) -> ExitCode {
         fruki_d3d12::usar_politica(|| Box::new(Admissao::nova(256 << 20, 0)));
         let modulo = Modulo::carregar(&bytes, dono).map_err(|e| e.to_string())?;
         let _ = FAIXA.set(modulo.faixa());
+        // O programa PC não usa Tela: a entrada tem um dono separado e só
+        // publica na própria consulta, com a janela deste processo na frente.
+        let _entrada = fruki_entrada::iniciar_programa().map_err(str::to_owned)?;
+        eprintln!("controle PC: XInput da janela deste processo, uma posição ativa; sem foco, indisponível; painel/captura e DualSense HID só na janela de prova por enquanto");
         // SAFETY: quem chamou escolheu o programa.
         fim(unsafe { modulo.executar() });
         Ok(())

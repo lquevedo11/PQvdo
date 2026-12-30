@@ -37,6 +37,7 @@ struct Pedido {
     // a resposta
     Botao botao{};
     std::string texto{};
+    bool do_anfitriao = false;
 };
 using Ref = std::shared_ptr<Pedido>;
 
@@ -96,6 +97,12 @@ HRESULT comecar(const Ref& p, XAsyncBlock* bloco) try {
     p->bloco = bloco;
     {
         std::lock_guard<std::mutex> g(trava);
+        // O host pode fechar entre escolher as telas e Begin. A geração e o
+        // callback precisam continuar publicados; não deixa nascer pedido órfão.
+        if (p->do_anfitriao && (p->telas.context != do_anfitriao.context ||
+            (p->tipo == Pedido::Mensagem && p->telas.showMessageDialogCallback != do_anfitriao.showMessageDialogCallback) ||
+            (p->tipo == Pedido::Erro && p->telas.showErrorDialogCallback != do_anfitriao.showErrorDialogCallback) ||
+            (p->tipo == Pedido::Entrada && p->telas.showTextEntryCallback != do_anfitriao.showTextEntryCallback))) return E_ABORT;
         alca = p->alca = reinterpret_cast<XGameUiCallbackHandle>(++ultimo);
         abertos.emplace(alca, p);
     }
@@ -111,7 +118,10 @@ HRESULT CALLBACK provedor(XAsyncOp op, const XAsyncProviderData* d) {
     switch (op) {
     case XAsyncOp::Begin: return comecar(*dono, d->async);
     case XAsyncOp::DoWork:
-        mostrar(**dono);
+        // Um host retirado/cancelamento anterior pode ter concluído o pedido
+        // antes do despacho. O callback do host ainda verifica a geração se
+        // o cancelamento correr entre esta consulta e a chamada.
+        if (fruki_ui_aberto((*dono)->alca)) mostrar(**dono);
         return E_PENDING; // quem conclui é a resposta, que pode ter vindo de dentro da tela
     case XAsyncOp::Cancel: falhar((*dono)->alca, E_ABORT); break;
     case XAsyncOp::GetResult:
@@ -124,15 +134,16 @@ HRESULT CALLBACK provedor(XAsyncOp op, const XAsyncProviderData* d) {
 }
 
 // A tela que vale para este pedido, ou nada.
-template <class T> bool escolher(T XGameUiUiCallbacks::*qual, XGameUiUiCallbacks& telas) {
+template <class T> bool escolher(T XGameUiUiCallbacks::*qual, XGameUiUiCallbacks& telas, bool& do_host) {
     std::lock_guard<std::mutex> g(trava);
     const bool anfitriao = do_anfitriao.*qual && (prefere_anfitriao || !(do_programa.*qual));
     telas = anfitriao ? do_anfitriao : do_programa;
+    do_host = anfitriao;
     return telas.*qual != nullptr;
 }
 
 template <class T> HRESULT pedir(XAsyncBlock* async, T XGameUiUiCallbacks::*qual, const void* identidade, const char* nome, Pedido&& pedido) {
-    if (!escolher(qual, pedido.telas)) return E_NOTIMPL; // não há quem mostre
+    if (!escolher(qual, pedido.telas, pedido.do_anfitriao)) return E_NOTIMPL; // não há quem mostre
     std::unique_ptr<Ref> p(new Ref(std::make_shared<Pedido>(std::move(pedido))));
     if (async->queue) {
         const HRESULT hr = XTaskQueueDuplicateHandle(async->queue, &(*p)->fila.h);
@@ -161,6 +172,25 @@ bool fruki_ui_aberto(XGameUiCallbackHandle alca) noexcept {
 }
 
 bool fruki_ui_desistir(XGameUiCallbackHandle alca) noexcept { return falhar(alca, E_ABORT); }
+
+void fruki_ui_desistir_anfitriao(void* contexto) noexcept {
+    // Sem alocar lista de acertos, e nunca completa sob a trava.
+    for (;;) {
+        Ref p;
+        {
+            std::lock_guard<std::mutex> g(trava);
+            for (auto i = abertos.begin(); i != abertos.end(); ++i) {
+                if (i->second->do_anfitriao && i->second->telas.context == contexto) {
+                    p = i->second;
+                    abertos.erase(i);
+                    break;
+                }
+            }
+        }
+        if (!p) break;
+        XAsyncComplete(p->bloco, E_ABORT, 0);
+    }
+}
 
 HRESULT XGameUiSetUiCallbacks(const XGameUiUiCallbacks* callbacks, bool useSystemUiIfAvailable) noexcept {
     if (!callbacks) return E_INVALIDARG;

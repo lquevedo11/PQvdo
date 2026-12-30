@@ -6,6 +6,8 @@ publish = false
 description = "Original Fruki resource admission, stream scheduling and telemetry core."
 [features]
 default = []
+base-host = []
+ui-host = ["base-host"]
 audio-host = ["dep:fruki-audio-host"]
 
 [dependencies]

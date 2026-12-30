@@ -1,0 +1,8 @@
+Implementação e testes originais destinados a revisão no projeto Fruki.
+Sem código copiado do GDK, headers proprietários, dados de jogos ou de outros
+ports. Os links para documentação oficial Microsoft no README são fontes de
+referência do contrato público e não uma concessão de licença do GDK.
+Microsoft e Xbox são marcas da Microsoft. Não afirmamos certificação,
+aprovação ou compatibilidade com o runtime Xbox.
+Este pacote não adiciona uma licença externa nem altera a licença da Fruki;
+aplicar a política de licença do projeto somente quando houver integração.

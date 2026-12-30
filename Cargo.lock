@@ -12,6 +12,7 @@ dependencies = [
  "fruki-d3d12",
  "fruki-efeitos",
  "fruki-entrada",
+ "fruki-perfil-host",
  "windows",
 ]
 
@@ -64,6 +65,18 @@ dependencies = [
  "fruki-core",
  "windows",
 ]
+
+[[package]]
+name = "fruki-perfil-host"
+version = "0.1.0"
+dependencies = [
+ "fruki-core",
+ "fruki-salvos",
+]
+
+[[package]]
+name = "fruki-salvos"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"

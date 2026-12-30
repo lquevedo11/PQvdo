@@ -21,3 +21,11 @@ pub mod fruki_cpu_memory;
 /// Decodificador Opus host próprio, somente com opt-in explícito. Não liga imports PE.
 #[cfg(feature = "audio-host")]
 pub use fruki_audio_host as fruki_audio;
+
+/// Sessão do alicerce host próprio; não é ABI Xbox.
+#[cfg(feature = "base-host")]
+pub mod fruki_base_host;
+
+/// Fronteira privada de diálogo do host Windows; sem ABI/binário Xbox.
+#[cfg(all(feature = "ui-host", windows))]
+pub mod fruki_ui_host;
