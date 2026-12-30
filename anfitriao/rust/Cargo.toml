@@ -1,0 +1,11 @@
+[package]
+name = "fruki-anfitriao"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fruki-salvos = { path = "../../salvos" }
+
+# À parte do runtime, como o `audio-host`, até o aplicativo o pedir.
+[workspace]
