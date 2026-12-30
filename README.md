@@ -142,7 +142,7 @@ Pedir a mesma tela duas vezes dá o mesmo objeto COM enquanto alguém o segura, 
 `fruki.exe programa <exe>` abre um programa D3D12 de PC pela Fruki. É um diagnóstico, **não um jeito de jogar**:
 
 - Roda código nativo com os direitos de quem chamou: só um programa em que se confia.
-- Só serve o que o nosso carregador aceita, sem importação adiada e com TLS nos [limites de hoje](INTERFACES.md#tls-do-módulo). Exceção de C++ não é suportada: o programa para com o motivo ([o porquê](INTERFACES.md#exceções-do-módulo)).
+- Só serve o que o nosso carregador aceita, sem importação adiada e com TLS nos [limites de hoje](INTERFACES.md#tls-do-módulo), provado também num Windows 11 com módulos nossos. Exceção de C++ não é suportada: o programa para com o motivo ([o porquê](INTERFACES.md#exceções-do-módulo)).
 - Para o Windows o programa ainda é o `fruki.exe`: `GetModuleFileName(NULL)` e os recursos do módulo são os dele. Quem procura arquivos ao lado de si só os acha se o `fruki.exe` estiver na mesma pasta.
 - O que ele pede por `GetProcAddress` vem do sistema, sem passar pela Fruki. O menu ainda não aparece por cima.
 - As placas (`IDXGIAdapter`) são as do sistema, e a fábrica que se pede a uma delas também. Uma cadeia criada por essa fábrica não reconhece a nossa fila.

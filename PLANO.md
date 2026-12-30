@@ -1,6 +1,6 @@
 # Plano até a integração autorizada
 
-O alvo não mudou, e nada aqui promete um jogo jogável. A bancada sintética de PC está encerrada: o que ela podia provar, provou ([README](README.md)). O que falta está em [INTERFACES.md](INTERFACES.md#o-bloqueio-que-permanece).
+O alvo não mudou, e nada aqui promete um jogo jogável. A parte pública está encerrada: o que as bancadas sintéticas podiam provar, provaram ([README](README.md)). O que falta está em [INTERFACES.md](INTERFACES.md#o-bloqueio-que-permanece).
 
 A ordem é a da importância. **A parte 1 decide se há jogo; a parte 2 não a substitui.**
 
@@ -14,7 +14,7 @@ A ordem é a da importância. **A parte 1 decide se há jogo; a parte 2 não a s
 
 O que pedir ao titular, do melhor para o pior:
 
-1. uma versão de PC: os bloqueios 2, 3 e 4 deixam de existir, e 1.3 deixa de ser preciso;
+1. uma versão de PC: os quatro bloqueios deixam de existir, e 1.3 deixa de ser preciso;
 2. uma versão de desenvolvimento sem proteção, com os shaders em HLSL ou DXIL: sobram o 2 e o 3, e 1.3 é obrigatório;
 3. o mesmo, só com shaders já compilados para o console: sobra também o 4. Antes de aceitar, confirmar que o GDK documenta o invólucro deles.
 
@@ -30,13 +30,36 @@ Este repositório é público. Até haver resposta por escrito, nada sob NDA ent
 
 **Se 1.1 for negado, a execução do jogo para.** Não há caminho técnico no lugar dela.
 
+### O que falta receber
+
+Nada disto foi pedido nem recebido. Enquanto a coluna do meio estiver vazia, a integração não começa.
+
+| Contrato | Tem de dizer, por escrito | Sem ele |
+|---|---|---|
+| **A. Titular do jogo** | que versão pode ser executada e adaptada, para que uso, em que máquinas, por quem, e o que pode ser publicado | não se abre, não se carrega, não se testa |
+| **B. GDK com as extensões do Xbox** (só se o entregável for de console) | acesso às extensões, e permissão para implementar essas interfaces num programa de PC | as chamadas gráficas e as bibliotecas do console ficam sem resposta |
+| **C. Publicação** (cláusula de A e de B, ou à parte) | o que do trabalho pode ficar neste repositório público, e se quem leu material sob NDA pode escrever nele | o trabalho autorizado vai para um repositório privado, com outras pessoas |
+
+| Entregável, com A assinado | Vem de | Para quê |
+|---|---|---|
+| 1. O programa sem proteção, na forma que o Windows carregue sozinho e chamando a Fruki por ligação comum | titular, que tem o fonte | tira do caminho o pacote, o carregador e o limite das exceções de C++ |
+| 1b. Se não der: um módulo PE x64 com relocações, sem importação adiada, com o TLS nos [limites](INTERFACES.md#tls-do-módulo) e sem `throw` | titular | o que o carregador de hoje aceita |
+| 2. Os shaders em HLSL ou DXIL, com as assinaturas de raiz | titular | o Direct3D do PC não aceita os do console |
+| 3. A lista das bibliotecas do console que o programa usa, e para quê | titular | saber o tamanho do trabalho antes de prometer |
+| 4. Um trecho pequeno que rode sozinho e a imagem certa dele | titular | dizer "certo" com base em alguma coisa |
+| 5. `d3d12_xs.h`, a documentação dele e a das bibliotecas da lista | Microsoft, com B | implementar sem adivinhar |
+
+Uma versão de PC pronta do titular é outra coisa: roda no Windows sem a Fruki. Para quem joga, é o melhor desfecho; a Fruki deixa de ser necessária para abrir o jogo.
+
+A primeira etapa depois disso é uma só: carregar o item 4 e comparar a imagem. Só então há o que estimar.
+
 ## 2. Dá para fazer com documentação pública
 
 Só o carregador. Serve a programas de PC já, e qualquer módulo que venha a ser autorizado pode precisar.
 
 | Passo | Estado de hoje | Como | Pronto quando |
 |---|---|---|---|
-| **2.1 Variáveis por thread (TLS)** | **feito, por software**, com limites | [INTERFACES.md](INTERFACES.md#tls-do-módulo) | falta rodar uma vez num Windows de verdade |
+| **2.1 Variáveis por thread (TLS)** | **feito**, com limites; provado num Windows 11 | [INTERFACES.md](INTERFACES.md#tls-do-módulo) | pronto |
 | **2.2 Exceções** | as estruturadas, **feitas, por software**; as de C++, **impedidas** | [INTERFACES.md](INTERFACES.md#exceções-do-módulo) | as de C++, só com uma via documentada ou com o programa carregado pelo próprio Windows |
 
 O 2.2 fecha o que a documentação pública dá ao carregador. As exceções de C++ passam a ser mais um motivo para pedir ao titular uma versão que o Windows carregue sozinho.
@@ -53,5 +76,4 @@ Importação adiada continua recusada com os nomes. `GetProcAddress` e a identid
 ## Ordem
 
 1. O dono do projeto decide se pede 1.1, e a quem. Só isso aproxima do jogo.
-2. Em paralelo, só a prova do 2.1 num Windows de verdade.
-3. Com 1.1 e 1.2 respondidos, decide-se 1.3 e se refaz este plano: até lá, prazo ou desempenho seria invenção.
+2. Com 1.1 e 1.2 respondidos, decide-se 1.3 e se refaz este plano: até lá, prazo ou desempenho seria invenção.
