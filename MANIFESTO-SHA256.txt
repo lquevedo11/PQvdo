@@ -1,0 +1,9 @@
+# Fruki, prova do TLS no console. Teste sintético; sem gráficos, não roda jogo.
+# fonte:          fruki-excecoes-exp 2cb49c134c2b1dc7826f983bdc92a4fd14872d14
+# prova-tls.exe:  594432 bytes, PE32+ x86-64, console, sem assinatura
+# tls_crt.exe:    141824 bytes, PE32+ x86-64, console, sem assinatura
+# conferir:       sha256sum -c MANIFESTO-SHA256.txt, ou certutil -hashfile <arquivo> SHA256
+821d397cf8955157babea47bebb9c00453f303ce336e55a981c42141214946b6  prova-tls.exe
+fb9f6700818780f4a353ad776096043248fd87d9cfe7966cb5bfdf67d835751b  tls_crt.exe
+6dc7b76a7986b29f3a3fd3e1b26df68454048e3e056f52e11b51f8412a241e32  LEIA-ME.md
+705fd4d6451a31d36b3df7de96f83f30ac976c9b4a6d1e51671d8e2f33e2d0da  .gitattributes
