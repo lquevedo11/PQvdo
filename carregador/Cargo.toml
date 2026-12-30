@@ -5,4 +5,10 @@ edition.workspace = true
 publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_Memory", "Win32_System_Diagnostics_Debug", "Win32_System_Threading", "Win32_System_SystemServices"] }
+windows = { workspace = true, features = ["Win32_System_Memory", "Win32_System_Diagnostics_Debug", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+
+# Tem `main` próprio: o TLS só é aceito na thread inicial, e o arnês do cargo
+# roda os testes em outras.
+[[test]]
+name = "tls"
+harness = false

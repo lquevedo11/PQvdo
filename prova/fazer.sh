@@ -1,6 +1,6 @@
 #!/bin/bash
 # Faz o que o cargo embute e o repositório não guarda, em gerado/: os shaders e
-# o módulo de prova. Roda antes do cargo, no Linux ou no Git Bash do Windows.
+# os módulos de prova. Roda antes do cargo, no Linux ou no Git Bash do Windows.
 # Pede no PATH: clang-cl, llvm-lib e lld-link; e no ambiente:
 #   DXC      o dxc da Microsoft
 #   INCLUDE  cabeçalhos do SDK do Windows;  LIB  as bibliotecas de importação
@@ -28,5 +28,10 @@ llvm-lib -nologo -machine:x64 -def:gerado/meio/fruki.def -out:gerado/meio/fruki.
 clang-cl -nologo -c -O2 -GS- -W3 -Igerado -Wno-unused-command-line-argument -Fogerado/meio/prova.obj prova/prova.cpp
 lld-link -nologo -entry:Principal -subsystem:console -nodefaultlib -dynamicbase -Brepro \
   -out:gerado/prova.bin gerado/meio/prova.obj gerado/meio/fruki.lib d3d12.lib xinput.lib kernel32.lib dxguid.lib
+printf 'LIBRARY prova.dll\nEXPORTS\n anota\n modo\n' > gerado/meio/tls.def
+llvm-lib -nologo -machine:x64 -def:gerado/meio/tls.def -out:gerado/meio/tls.lib
+clang-cl -nologo -c -O2 -GS- -W3 -Wno-unused-command-line-argument -Fogerado/meio/tls.obj prova/tls.cpp
+lld-link -nologo -entry:Principal -subsystem:console -nodefaultlib -dynamicbase -Brepro \
+  -out:gerado/tls.bin gerado/meio/tls.obj gerado/meio/tls.lib kernel32.lib
 sha256sum -c --quiet prova/gerado.sha256 ||
   echo "Hash diferente: outra versão das ferramentas (as de referência estão no CONSTRUIR.md) ou fonte mudada. Quem decide é o 'fruki conferir'."

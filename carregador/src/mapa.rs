@@ -10,6 +10,7 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::pe::{Erro, Imagem, Nome, Secao};
+use crate::tls::Vaga;
 
 fn sistema(e: windows::core::Error) -> Erro {
     Erro::Sistema(e.to_string())
@@ -31,6 +32,7 @@ pub struct Modulo {
     base: *mut c_void,
     entrada: u32,
     excecoes: Option<*const IMAGE_RUNTIME_FUNCTION_ENTRY>,
+    tls: Option<Vaga>,
 }
 
 impl Modulo {
@@ -42,17 +44,19 @@ impl Modulo {
     /// `reservar` dá `n` bytes de `VirtualAlloc`, zerados, ou nulo.
     fn com(arquivo: &[u8], dono: impl FnMut(&str, Nome) -> Option<u64>, reservar: impl FnOnce(usize) -> *mut c_void) -> Result<Self, Erro> {
         let im = Imagem::ler(arquivo)?;
+        let vaga = im.tls.map(Vaga::pedir).transpose()?;
         let base = reservar(im.tamanho as usize);
         if base.is_null() {
             return Err(sistema(windows::core::Error::from_thread()));
         }
         // Daqui em diante, um erro solta a reserva pelo `Drop`.
-        let mut modulo = Self { base, entrada: im.entrada, excecoes: None };
+        let mut modulo = Self { base, entrada: im.entrada, excecoes: None, tls: vaga };
         // SAFETY: a reserva acima, inteira, zerada e só nossa.
         let m = unsafe { std::slice::from_raw_parts_mut(base.cast::<u8>(), im.tamanho as usize) };
         im.montar(arquivo, m)?;
         im.relocar(m, base as u64)?;
         im.importar(m, dono)?;
+        im.conferir_avisos(m, base as u64)?;
         let mut antes = PAGE_PROTECTION_FLAGS::default();
         // SAFETY: `Imagem::ler` conferiu que cada faixa está dentro da reserva.
         unsafe {
@@ -69,6 +73,9 @@ impl Modulo {
                 }
                 modulo.excecoes = Some(tabela);
             }
+            if let Some(v) = &modulo.tls {
+                v.ligar(base)?;
+            }
         }
         Ok(modulo)
     }
@@ -80,6 +87,9 @@ impl Modulo {
     pub unsafe fn executar(&self) -> u32 {
         // SAFETY: `Imagem::ler` conferiu que a entrada cai em código; o resto é de quem chama.
         unsafe {
+            if let Some(v) = &self.tls {
+                v.comecar();
+            }
             let f: extern "system" fn() -> u32 = std::mem::transmute(self.base.add(self.entrada as usize));
             f()
         }
@@ -88,6 +98,9 @@ impl Modulo {
 
 impl Drop for Modulo {
     fn drop(&mut self) {
+        if self.tls.as_mut().is_some_and(|v| !v.encerrar()) {
+            return; // Uma thread ainda pode estar nele.
+        }
         // SAFETY: a tabela e a reserva são deste objeto e saem uma vez só.
         unsafe {
             if let Some(t) = self.excecoes {

@@ -27,7 +27,7 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 | Traçado de raios (objetos de estado), sampler feedback, metacomandos, sessão protegida, sessão de cache de shader, `ID3D12Device11` em diante, listas `9` em diante | documentação do Direct3D 12 e as especificações em [DirectX-Specs](https://github.com/microsoft/DirectX-Specs) | recusado: interface com `E_NOINTERFACE`, método com `E_NOTIMPL`, e a consulta de recursos diz que não tem |
 | Malhas (`DispatchMesh`) e taxa de sombreamento | idem | repassadas ao sistema; **nenhum programa de prova as desenhou** |
 | Shaders DXIL | [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler) | o sistema já aceita; a Fruki só repassa |
-| TLS, importação adiada e `GetProcAddress` do módulo | [PE Format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#delay-load-import-tables-image-only); como o Windows liga o TLS de um módulo que não foi ele que carregou não é documentado. | TLS e importação adiada continuam recusados. O diagnóstico de importação adiada RVA-based agora lista os símbolos presentes no diretório PE de forma estática, sem mapear o módulo nem resolver símbolos. `GetProcAddress` do módulo continua faltando. Pôr DLLs nossas ao lado do programa está fora do projeto |
+| TLS, importação adiada e `GetProcAddress` do módulo | [PE Format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#delay-load-import-tables-image-only) | TLS **operacional por software**, um módulo por vez ([abaixo](#tls-do-módulo)). Importação adiada continua recusada. O diagnóstico de importação adiada RVA-based agora lista os símbolos presentes no diretório PE de forma estática, sem mapear o módulo nem resolver símbolos. `GetProcAddress` do módulo continua faltando. Pôr DLLs nossas ao lado do programa está fora do projeto |
 | Camada de depuração (`D3D12GetDebugInterface`) | [documentação pública](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-d3d12getdebuginterface) | controladores de configuração de Debug e DRED do sistema; detalhes abaixo |
 | `DXGIGetDebugInterface1` | documentação pública do DXGI | recusado com o nome |
 | Partes do GDK para PC (entrada, armazenamento, usuário) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |
@@ -49,6 +49,23 @@ A análise não comprova que o PE seja executável: não executa o delay-load he
 
 Que a recusa vem antes de haver memória está em teste (`carregador/src/mapa.rs`): com a tabela, a reserva não é pedida; sem ela, o mesmo arquivo chega lá. À parte, um EXE nosso compilado com `/DELAYLOAD` deu a mesma lista do `llvm-readobj` e não rodou; o mesmo fonte sem a opção rodou.
 
+## TLS do módulo
+
+O Windows só dá um bloco de TLS por thread a quem ele mesmo carregou, e não há função pública para pedir um. O `fruki.exe` então reserva o começo do bloco **dele** e o empresta ao módulo, com o índice dele. O Windows continua criando e soltando os blocos; a Fruki copia o modelo do módulo em cada thread nova e repassa os avisos. Nenhum bloco de outra DLL é tocado, e o TEB não é lido.
+
+| Apoio | De onde vem |
+|---|---|
+| diretório, modelo, índice, ordem e motivos dos avisos | [PE Format, ".tls Section"](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section) |
+| `_tls_used` nosso, no lugar do da CRT | o mesmo texto: é o que quem usa TLS com o linker da Microsoft tem de fazer |
+| a reserva cair no byte 0 | "Grouped Sections" do mesmo texto: a ordem é a do nome da seção |
+| os avisos da CRT e do Rust continuarem na lista | **convenção das ferramentas, e não do Windows**: as seções `.CRT$XLA` a `.CRT$XLZ`. Não está no texto da Microsoft |
+
+Por causa da última linha, o carregador lê o diretório que o Windows usou e confere começo, fim, índice, alinhamento e as duas pontas da lista. Se algo não for o esperado, recusa. Isso é da compilação do `fruki.exe`, e não muda com a versão do Windows.
+
+Recusado com o motivo, antes de haver memória: mais de 64 KiB por thread, alinhamento acima de 64 bytes, um segundo módulo com TLS, e carregar com outras threads já criadas ou fora da inicial (as que existem não teriam o modelo). Um módulo que rodou fica na memória até o fim do processo: uma thread dele pode ainda não ter chegado ao primeiro aviso, e não há como saber.
+
+Provado por software, com módulos nossos: `carregador/tests/tls.rs` e `prova/tls_crt.cpp`. **Ainda não rodou num Windows de verdade**, e duas coisas dependem disso: o alinhamento acima de 16 bytes, que [a Microsoft promete](https://learn.microsoft.com/en-us/cpp/cpp/align-cpp) e o Wine 9 não cumpre, e o aviso de fim do processo, que o Wine 9 não dá a nenhum programa. O repasse dele foi provado chamando-o à mão.
+
 ## Não tem fonte pública
 
 | Peça | O que se sabe | Efeito |
@@ -69,7 +86,7 @@ Nada do que a Fruki oferece muda isto: `ID3D12Device10`, listas novas, `Fence1`,
 3. as chamadas gráficas seguem o `d3d12_xs.h`, que não é público: sem ele não se sabe em que tabelas e estruturas diferem das do `d3d12.h`, e responder com as de PC seria chute;
 4. shader já compilado para a placa do console não entra: o Direct3D do PC só aceita DXIL e DXBC. Se os do jogo vêm assim, não se sabe.
 
-Os quatro têm a mesma saída legítima, a de baixo. Num jogo **de PC** nenhum existe; ali o que falta é o carregador (TLS, importação adiada, `GetProcAddress`), e quem carrega um programa protegido tem de ser o Windows, não a Fruki.
+Os quatro têm a mesma saída legítima, a de baixo. Num jogo **de PC** nenhum existe; ali o que falta é o carregador (exceções, importação adiada, `GetProcAddress`), e quem carrega um programa protegido tem de ser o Windows, não a Fruki.
 
 ## O que destrava
 

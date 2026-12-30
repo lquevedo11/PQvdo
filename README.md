@@ -142,7 +142,7 @@ Pedir a mesma tela duas vezes dá o mesmo objeto COM enquanto alguém o segura, 
 `fruki.exe programa <exe>` abre um programa D3D12 de PC pela Fruki. É um diagnóstico, **não um jeito de jogar**:
 
 - Roda código nativo com os direitos de quem chamou: só um programa em que se confia.
-- Só serve o que o nosso carregador aceita, sem TLS nem importação adiada. Quase todo programa grande tem as duas. E um que lance exceção de C++ morre sem aviso: é defeito nosso, em [PLANO.md](PLANO.md).
+- Só serve o que o nosso carregador aceita, sem importação adiada e com TLS nos [limites de hoje](INTERFACES.md#tls-do-módulo). E um que lance exceção de C++, ou use `std::thread` com a CRT estática, morre sem aviso: é defeito nosso, em [PLANO.md](PLANO.md).
 - Para o Windows o programa ainda é o `fruki.exe`: `GetModuleFileName(NULL)` e os recursos do módulo são os dele. Quem procura arquivos ao lado de si só os acha se o `fruki.exe` estiver na mesma pasta.
 - O que ele pede por `GetProcAddress` vem do sistema, sem passar pela Fruki. O menu ainda não aparece por cima.
 - As placas (`IDXGIAdapter`) são as do sistema, e a fábrica que se pede a uma delas também. Uma cadeia criada por essa fábrica não reconhece a nossa fila.
@@ -170,7 +170,7 @@ Pedir a mesma tela duas vezes dá o mesmo objeto COM enquanto alguém o segura, 
 
 ## O que o runtime recusa
 
-Interfaces além das de cima (`E_NOINTERFACE`), objetos divididos entre processos (`E_NOTIMPL`); no carregador, TLS, importação adiada e .NET. O que falta de importação vem numa lista só, e o que um módulo adia também, só para informar.
+Interfaces além das de cima (`E_NOINTERFACE`), objetos divididos entre processos (`E_NOTIMPL`); no carregador, TLS fora dos [limites](INTERFACES.md#tls-do-módulo), importação adiada e .NET. O que falta de importação vem numa lista só, e o que um módulo adia também, só para informar.
 
 ## O que funciona e o que falta
 

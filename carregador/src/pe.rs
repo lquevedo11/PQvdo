@@ -1,6 +1,6 @@
 use std::fmt;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Erro {
     /// O arquivo não segue o formato; o texto diz onde.
     Formato(&'static str),
@@ -49,6 +49,18 @@ pub struct Secao {
     pub executa: bool,
 }
 
+/// O diretório de TLS, com os endereços já em RVA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tls {
+    pub modelo: u32,
+    pub dados: u32,
+    pub zeros: u32,
+    pub indice: u32,
+    /// Zero: o módulo não tem lista de avisos.
+    pub avisos: u32,
+    pub alinhar: u32,
+}
+
 /// O que os cabeçalhos dizem, já conferido.
 #[derive(Clone, Debug)]
 pub struct Imagem {
@@ -60,6 +72,7 @@ pub struct Imagem {
     importacoes: (u32, u32),
     /// Tabela de desempilhamento: RVA e tamanho.
     pub excecoes: (u32, u32),
+    pub tls: Option<Tls>,
     relocacoes: (u32, u32),
 }
 
@@ -113,10 +126,8 @@ impl Imagem {
         let dir = |i: usize| -> Res<(u32, u32)> {
             if i as u32 >= n_dirs { Ok((0, 0)) } else { Ok((campo(112 + 8 * i)?, campo(116 + 8 * i)?)) }
         };
-        for (i, o) in [(9, "variáveis por thread (TLS)"), (14, "código .NET")] {
-            if dir(i)?.0 != 0 {
-                return Err(Erro::SemSuporte(o));
-            }
+        if dir(14)?.0 != 0 {
+            return Err(Erro::SemSuporte("código .NET"));
         }
         let secoes = (0..n_secoes)
             .map(|i| {
@@ -134,7 +145,7 @@ impl Imagem {
                 })
             })
             .collect::<Res<Vec<_>>>()?;
-        let im = Self {
+        let mut im = Self {
             entrada: campo(16)?,
             base: u64_em(b, op + 24, "cabeçalho opcional")?,
             tamanho: campo(56)?,
@@ -142,6 +153,7 @@ impl Imagem {
             secoes,
             importacoes: dir(1)?,
             excecoes: dir(3)?,
+            tls: None,
             relocacoes: dir(5)?,
         };
         let cabe = |rva: u32, tam: u32| rva.checked_add(tam).is_some_and(|fim| fim <= im.tamanho);
@@ -180,7 +192,67 @@ impl Imagem {
             // por `ler` e, portanto, nunca chega à alocação executável.
             return Err(Erro::ImportacoesAdiadas(im.diagnosticar_adiadas(b, adiada)?));
         }
+        im.tls = im.ler_tls(b, dir(9)?)?;
         Ok(im)
+    }
+
+    /// "The TLS Directory". Os campos são endereços, e não RVAs; os do arquivo
+    /// ainda valem para a base preferida.
+    fn ler_tls(&self, b: &[u8], dir: (u32, u32)) -> Res<Option<Tls>> {
+        const O: &str = "diretório de TLS";
+        if dir == (0, 0) {
+            return Ok(None);
+        }
+        if dir.0 == 0 || dir.1 < 40 {
+            return Err(Erro::Formato(O));
+        }
+        let d = self.bytes_de_rva(b, dir.0, O)?;
+        let rva = |em: usize| u64_em(d, em, O)?.checked_sub(self.base).and_then(|r| u32::try_from(r).ok()).ok_or(Erro::Formato(O));
+        let (zeros, bits) = (u32_em(d, 32, O)?, u32_em(d, 36, O)?);
+        if bits & !0x00f0_0000 != 0 || bits >> 20 == 15 {
+            return Err(Erro::SemSuporte("TLS com características reservadas"));
+        }
+        let (modelo, dados) = if u64_em(d, 0, O)? == u64_em(d, 8, O)? {
+            (0, 0) // Só os zeros, ou nada.
+        } else {
+            let (de, ate) = (rva(0)?, rva(8)?);
+            (de, ate.checked_sub(de).ok_or(Erro::Formato(O))?)
+        };
+        let t = Tls {
+            modelo,
+            dados,
+            zeros,
+            indice: rva(16)?,
+            avisos: if u64_em(d, 24, O)? == 0 { 0 } else { rva(24)? },
+            alinhar: 1 << (bits >> 20).saturating_sub(1),
+        };
+        let em = |rva: u32, tam: u32| self.secoes.iter().find(|s| rva >= s.rva && rva.checked_add(tam).is_some_and(|fim| fim <= s.rva + s.tamanho));
+        if (dados != 0 && !em(modelo, dados).is_some_and(|s| s.le))
+            || !em(t.indice, 4).is_some_and(|s| s.le && s.escreve && t.indice.is_multiple_of(4))
+            || (t.avisos != 0 && !em(t.avisos, 8).is_some_and(|s| s.le && t.avisos.is_multiple_of(8)))
+        {
+            return Err(Erro::Formato(O));
+        }
+        Ok(Some(t))
+    }
+
+    /// Confere a lista de avisos na imagem já relocada: acaba num nulo, dentro da
+    /// seção dela, e cada um cai em código.
+    pub fn conferir_avisos(&self, m: &[u8], base: u64) -> Res<()> {
+        const O: &str = "avisos de TLS";
+        let Some(t) = self.tls.filter(|t| t.avisos != 0) else { return Ok(()) };
+        let s = self.secoes.iter().find(|s| (s.rva..s.rva + s.tamanho).contains(&t.avisos)).ok_or(Erro::Formato(O))?;
+        for em in (t.avisos..s.rva + s.tamanho).step_by(8) {
+            let f = u64_em(m, em as usize, O)?;
+            if f == 0 {
+                return Ok(());
+            }
+            let codigo = |s: &Secao| s.executa && (u64::from(s.rva)..u64::from(s.rva) + u64::from(s.tamanho)).contains(&f.wrapping_sub(base));
+            if !self.secoes.iter().any(codigo) {
+                break;
+            }
+        }
+        Err(Erro::Formato(O))
     }
 
     /// A parte de uma seção que existe simultaneamente na imagem e no
@@ -376,6 +448,8 @@ pub(crate) mod testes {
 
     /// O módulo de prova, feito por `prova/fazer.sh`.
     const MODULO: &[u8] = include_bytes!("../../gerado/prova.bin");
+    /// O módulo de prova do TLS, que `tests/tls.rs` executa no Windows.
+    const COM_TLS: &[u8] = include_bytes!("../../gerado/tls.bin");
 
     fn pronta(b: &[u8], base: u64) -> Res<Vec<u8>> {
         let im = Imagem::ler(b)?;
@@ -386,6 +460,7 @@ pub(crate) mod testes {
         im.montar(b, &mut m)?;
         im.relocar(&mut m, base)?;
         im.importar(&mut m, |_, _| Some(7))?;
+        im.conferir_avisos(&m, base)?;
         Ok(m)
     }
 
@@ -718,9 +793,75 @@ pub(crate) mod testes {
     }
 
     #[test]
+    fn cada_checagem_do_tls_recusa_o_seu_e_deixa_o_vizinho() {
+        let im = Imagem::ler(COM_TLS).unwrap();
+        let t = im.tls.unwrap();
+        assert_eq!((t.zeros, t.alinhar), (0, 16));
+        let u32_de = |em| u32_em(COM_TLS, em, "").unwrap();
+        let s_de = |rva: u32| im.secoes.iter().find(|s| (s.rva..s.rva + s.tamanho).contains(&rva)).unwrap();
+        let arq = |rva: u32| (rva - s_de(rva).rva + s_de(rva).arquivo) as usize;
+        let dir = u32_de(0x3c) as usize + 24 + 112 + 9 * 8;
+        let d = arq(u32_de(dir));
+        let va = |rva: u32| im.base as u32 + rva; // A metade de cima não muda.
+        let (modelo, indice, avisos) = (s_de(t.modelo), s_de(t.indice), s_de(t.avisos));
+        let codigo = im.secoes.iter().find(|s| s.executa).unwrap();
+        // O último lugar em que uma lista vazia ainda cabe.
+        let fim = (avisos.rva + avisos.tamanho) & !7;
+        let vazio = (avisos.rva..fim).step_by(8).find(|&r| u64_em(COM_TLS, arq(r), "") == Ok(0)).unwrap();
+
+        let f = Err(Erro::Formato("diretório de TLS"));
+        let a = Err(Erro::Formato("avisos de TLS"));
+        let reservado = Err(Erro::SemSuporte("TLS com características reservadas"));
+        let casos: Vec<(&str, Vec<(usize, u32)>, Res<()>)> = vec![
+            ("sem troca", vec![], Ok(())),
+            ("sem TLS", vec![(dir, 0), (dir + 4, 0)], Ok(())),
+            ("diretório sem endereço", vec![(dir, 0)], f.clone()),
+            ("diretório curto", vec![(dir + 4, 39)], f.clone()),
+            ("diretório fora do arquivo", vec![(dir, im.tamanho)], f.clone()),
+            ("modelo ao contrário", vec![(d, va(t.modelo) + t.dados + 1)], f.clone()),
+            ("modelo vazio", vec![(d, va(t.modelo) + t.dados)], Ok(())),
+            ("modelo até o fim da seção", vec![(d + 8, va(modelo.rva + modelo.tamanho))], Ok(())),
+            ("modelo um byte além da seção", vec![(d + 8, va(modelo.rva + modelo.tamanho) + 1)], f.clone()),
+            ("modelo antes da imagem", vec![(d + 4, 0)], f.clone()),
+            ("índice em código", vec![(d + 16, va(codigo.rva))], f.clone()),
+            ("índice em dados só de leitura", vec![(d + 16, va(avisos.rva))], f.clone()),
+            ("índice desalinhado", vec![(d + 16, va(t.indice) + 2)], f.clone()),
+            ("índice além da seção", vec![(d + 16, va((indice.rva + indice.tamanho).next_multiple_of(4)))], f.clone()),
+            ("sem índice", vec![(d + 16, 0), (d + 20, 0)], f.clone()),
+            ("sem lista de avisos", vec![(d + 24, 0), (d + 28, 0)], Ok(())),
+            ("lista vazia", vec![(d + 24, va(vazio))], Ok(())),
+            ("lista desalinhada", vec![(d + 24, va(t.avisos) + 4)], f.clone()),
+            ("lista além da seção", vec![(d + 24, va(fim))], f.clone()),
+            ("aviso fora do código", vec![(arq(t.avisos), va(t.modelo))], a.clone()),
+            ("o segundo aviso fora do código", vec![(arq(t.avisos) + 8, va(im.tamanho))], a),
+            ("o maior alinhamento do formato", vec![(d + 36, 14 << 20)], Ok(())),
+            ("alinhamento que o formato não tem", vec![(d + 36, 15 << 20)], reservado.clone()),
+            ("bit reservado", vec![(d + 36, 5 << 20 | 1)], reservado),
+        ];
+        for (nome, trocas, quer) in casos {
+            let mut b = COM_TLS.to_vec();
+            trocar(&mut b, &trocas);
+            for base in [im.base, 0x1_2345_0000] {
+                assert_eq!(pronta(&b, base).map(drop), quer, "{nome}");
+            }
+        }
+        let alinha = |bits: u32| {
+            let mut b = COM_TLS.to_vec();
+            trocar(&mut b, &[(d + 36, bits << 20)]);
+            Imagem::ler(&b).unwrap().tls.unwrap().alinhar
+        };
+        assert_eq!([0, 1, 2, 7, 14].map(alinha), [1, 1, 2, 64, 8192]);
+    }
+
+    #[test]
     fn arquivo_estragado_da_erro_e_nunca_panico() {
-        for n in 0..MODULO.len().min(4096) {
-            assert!(pronta(&MODULO[..n], 0x1000_0000).is_err());
+        for modulo in [MODULO, COM_TLS] {
+            estragar(modulo);
+        }
+    }
+    fn estragar(modulo: &[u8]) {
+        for n in 0..modulo.len().min(4096) {
+            assert!(pronta(&modulo[..n], 0x1000_0000).is_err());
         }
         let mut x = 1u64;
         let mut acaso = |n: usize| {
@@ -728,7 +869,7 @@ pub(crate) mod testes {
             (x >> 33) as usize % n
         };
         for _ in 0..60_000 {
-            let mut b = MODULO.to_vec();
+            let mut b = modulo.to_vec();
             for _ in 0..=acaso(4) {
                 // Metade nos cabeçalhos, metade em qualquer lugar.
                 let onde = if acaso(2) == 0 { acaso(1024) } else { acaso(b.len()) };
