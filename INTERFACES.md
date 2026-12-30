@@ -34,6 +34,7 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 | `XGameSave`, os salvos | [docs.xbox.com](https://docs.xbox.com/reference/system/xgamesave/xgamesave_members) | [`salvos/`](salvos/README.md): pronta para quem compila a fonte; um programa já compilado ainda não chega nela |
 | `XPersistentLocalStorage`, o armazenamento local | [docs.xbox.com](https://docs.xbox.com/reference/system/xpersistentlocalstorage/xpersistentlocalstorage_members) | [`salvos/`](salvos/README-local.md): idem |
 | Iniciar, erros, threads e sistema do GDK | [docs.xbox.com](https://docs.xbox.com/reference/system/xgameruntimeinit/xgameruntimeinit_members) | [`base/`](base/README.md): idem |
+| Mensagem, erro e texto na tela (`XGameUi`) | [docs.xbox.com](https://docs.xbox.com/reference/system/xgameui/xgameui_members) | [`ui/`](ui/README.md): idem; quem desenha é o anfitrião |
 | Outras partes do GDK para PC (entrada, usuário) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |
 | Reflex e Frame Generation | os SDKs públicos da NVIDIA, com a licença deles | nada escrito; Frame Gen ainda precisa de profundidade e vetores de movimento, que só o jogo tem |
 
