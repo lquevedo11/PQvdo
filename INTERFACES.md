@@ -62,7 +62,7 @@ Observar o jogo do dono por fora (o que aparece na tela, tempos, memória, FPS) 
 
 ## O bloqueio que permanece
 
-Nada do que a Fruki oferece muda isto: `ID3D12Device10`, listas novas, `Fence1`, DXGI e diagnóstico são API de PC. Mais bancada sintética também não. Um programa compilado para o console para em quatro pontos, nesta ordem. Eles vêm da documentação e dos exemplos públicos; **nenhum foi verificado no jogo**, que nunca foi aberto aqui:
+Nada do que a Fruki oferece muda isto: `ID3D12Device10`, listas novas, `Fence1`, DXGI e diagnóstico são API de PC. Mais bancada sintética também não. Um programa compilado para o console para em quatro pontos, nesta ordem. Eles vêm da documentação e dos exemplos públicos. No jogo, só a dependência de bibliotecas do console foi confirmada, pelos metadados declarados; **proteção e shaders não foram examinados**, e nada se conclui sobre eles:
 
 1. o pacote é protegido, e abri-lo está fora do projeto;
 2. o módulo importa bibliotecas do console (`d3d12_xs` e as do sistema dele), sem comportamento documentado;
@@ -73,7 +73,7 @@ Os quatro têm a mesma saída legítima, a de baixo. Num jogo **de PC** nenhum e
 
 ## O que destrava
 
-Uma destas, e é decisão do dono do projeto:
+O plano, passo a passo, está em [PLANO.md](PLANO.md). Uma destas, e é decisão do dono do projeto:
 
 1. acesso licenciado ao GDK com as extensões do Xbox, dentro do que o contrato dele permitir publicar;
 2. documentação que a Microsoft venha a abrir;

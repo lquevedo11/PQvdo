@@ -142,7 +142,7 @@ Pedir a mesma tela duas vezes dá o mesmo objeto COM enquanto alguém o segura, 
 `fruki.exe programa <exe>` abre um programa D3D12 de PC pela Fruki. É um diagnóstico, **não um jeito de jogar**:
 
 - Roda código nativo com os direitos de quem chamou: só um programa em que se confia.
-- Só serve o que o nosso carregador aceita, sem TLS nem importação adiada. Quase todo programa grande tem as duas.
+- Só serve o que o nosso carregador aceita, sem TLS nem importação adiada. Quase todo programa grande tem as duas. E um que lance exceção de C++ morre sem aviso: é defeito nosso, em [PLANO.md](PLANO.md).
 - Para o Windows o programa ainda é o `fruki.exe`: `GetModuleFileName(NULL)` e os recursos do módulo são os dele. Quem procura arquivos ao lado de si só os acha se o `fruki.exe` estiver na mesma pasta.
 - O que ele pede por `GetProcAddress` vem do sistema, sem passar pela Fruki. O menu ainda não aparece por cima.
 - As placas (`IDXGIAdapter`) são as do sistema, e a fábrica que se pede a uma delas também. Uma cadeia criada por essa fábrica não reconhece a nossa fila.
@@ -195,11 +195,12 @@ A segunda, com memória própria: RTX 4050 Laptop, driver 621.47 (32.0.16.2147),
 | `4050f67` | `interfaces` | `ERRO` no lado do sistema, antes de chegar à Fruki: outra vez o defeito era do teste (abaixo) |
 | `4050f67` | `cache`, três vezes | `CERTO`; os tempos estão em [Cache de pipelines](#cache-de-pipelines) |
 | `b8ef231` | `interfaces` | `ERRO`, na comparação: o sistema anuncia a sessão de cache de shader (`0x7f`) e a Fruki, que não a tem, não (`0x3f`). É o que ela deve fazer; o teste é que exigia igualdade. Antes disso, 9 prioridades e 10 controladores de diagnóstico deram `S_OK` nos dois lados, sem dispositivo removido |
+| `f780e66` | `interfaces` | `CERTO`: 39 respostas como se espera, computação e desenho idênticos, 0 vivos. Recusas certas, um dispositivo só com 8 fios, biblioteca de 3164 bytes, cache estragado ou de outro driver recusado e refeito; no fim, 2 lidos e 0 criados |
 | `c84438f` | `medir`, três vezes | `CERTO`. Sem diferença entre com e sem o controlador que passe do ruído |
 
 O `interfaces` pedia prioridade de residência para tudo o que herda `ID3D12Pageable`. Na RTX, bloco e recurso próprio deram `S_OK`; descritores, consultas, pipeline e os lotes com eles deram `E_INVALIDARG`, e no fim `GetDeviceRemovedReason` era `0x887a0001` (`DXGI_ERROR_INVALID_CALL`): **o próprio teste derrubou o dispositivo**. Qual das chamadas foi, não se sabe, porque ele só perguntava no fim. A [documentação](https://learn.microsoft.com/en-us/windows/win32/direct3d12/residency) só fala de prioridade de blocos e recursos. Agora o teste só pede para esses dois, com os quatro valores que ela garante (`MAXIMUM` não é), e pergunta o motivo depois de cada chamada: se o dispositivo cair, para ali e diz em qual. Assim corrigido, passou por essa parte na RTX sem derrubar nada. Um programa que peça o que o sistema não aceita recebe pela Fruki o mesmo erro, e pode perder o dispositivo do mesmo jeito.
 
-O teste compara tudo por igualdade, menos um campo: em `D3D12_FEATURE_SHADER_CACHE` a Fruki tem de dizer o que o sistema diz sem `SHADER_SESSION_DELETE`, bit por bit, e a diferença sai escrita. As recusas da Fruki e o cache em arquivo, que ele prova depois da comparação, **ainda não rodaram em placa física**.
+O teste compara tudo por igualdade, menos um campo: em `D3D12_FEATURE_SHADER_CACHE` a Fruki tem de dizer o que o sistema diz sem `SHADER_SESSION_DELETE`, bit por bit, e a diferença sai escrita. Na RTX passou inteiro, com as recusas e o cache em arquivo, que vêm depois da comparação. Com isso a bancada sintética está encerrada.
 
 | Opção | Estado | Onde aparece |
 |---|---|---|
@@ -217,7 +218,7 @@ O teste compara tudo por igualdade, menos um campo: em `D3D12_FEATURE_SHADER_CAC
 | Resolução, texturas, perfil de memória | pendente | fora do menu |
 | Pacotes e edição Ultimate | pendente: só com manifesto e direito legítimos | fora do menu |
 
-O que impede carregar um jogo: [INTERFACES.md](INTERFACES.md). Roteiro da primeira placa física: [TESTE-RTX4050.md](TESTE-RTX4050.md).
+O que impede carregar um jogo: [INTERFACES.md](INTERFACES.md). O que fazer a seguir: [PLANO.md](PLANO.md). Roteiro da primeira placa física: [TESTE-RTX4050.md](TESTE-RTX4050.md).
 
 ## Verificar
 
