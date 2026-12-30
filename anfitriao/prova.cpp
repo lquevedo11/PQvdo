@@ -97,6 +97,7 @@ int main(int n, char** v) {
     a = {salvos.c_str(), local.c_str(), 16, 0, &telas, &t};
     DA(fruki_anfitriao_ligar(&a), S_OK); CERTO(!XGameRuntimeIsFeatureAvailable(F::XDisplay)); DA(XDisplayAcquireTimeoutDeferral(&d), E_NOTIMPL); // o adiamento é escolha do anfitrião
     t.adiar = adiar; DA(fruki_anfitriao_ligar(&a), S_OK);
+    a.telas = nullptr; a.tela = nullptr; DA(fruki_anfitriao_ligar(&a), S_OK); // não tira as que já estão
     for (F f : {F::XAsync, F::XTaskQueue, F::XGameSave, F::XPersistentLocalStorage, F::XDisplay, F::XError}) CERTO(XGameRuntimeIsFeatureAvailable(f));
     for (F f : {F::XUser, F::XGameUI, F::XStore, F::XNetworking}) CERTO(!XGameRuntimeIsFeatureAvailable(f));
     DA(fruki_usuario_entrar(1, "Jogador"), S_OK);

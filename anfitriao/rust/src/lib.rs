@@ -1,11 +1,12 @@
-//! Os módulos do GDK dentro de um executável Rust. As telas e a `FrukiTela` ficam para quando o menu as tiver.
+//! Os módulos do GDK dentro de um executável Rust, sobre a sessão única do `base`. As telas são as da sessão de UI do host.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use fruki_core::fruki_base_host::Session as Base;
 use std::ffi::{CString, c_char, c_void};
 use std::path::Path;
 
-// Os símbolos dos salvos vêm deste crate, e não da biblioteca estática dele: duas `std` no mesmo executável não se dão.
-extern crate fruki_salvos as _;
+// Dele vêm `usuario` e os salvos em Rust. A sessão dele e a daqui não coexistem: ela pede o `base` só para si.
+extern crate fruki_perfil_host as _;
 
 #[repr(C)]
 struct FrukiAnfitriao {
@@ -37,8 +38,13 @@ fn texto(s: &str) -> Result<CString, Recusa> {
     CString::new(s).map_err(|_| ARGUMENTO)
 }
 
-/// Uma vez, antes de o programa rodar. As pastas: caminho inteiro, só deste programa.
-pub fn ligar(salvos: &Path, local: &Path, size_mb: u32, growable_to_mb: u32) -> Result<(), Recusa> {
+/// Enquanto vive, o `base` não fecha, e a sessão do perfil local, que reconfigura os mesmos salvos, não abre.
+pub struct Ligado<'a> {
+    _base: &'a Base,
+}
+
+/// Antes de o programa rodar. As pastas: caminho inteiro, só deste programa.
+pub fn ligar<'a>(base: &'a Base, salvos: &Path, local: &Path, size_mb: u32, growable_to_mb: u32) -> Result<Ligado<'a>, Recusa> {
     let salvos = texto(salvos.to_str().ok_or(ARGUMENTO)?)?;
     let local = texto(local.to_str().ok_or(ARGUMENTO)?)?;
     let a = FrukiAnfitriao {
@@ -50,17 +56,22 @@ pub fn ligar(salvos: &Path, local: &Path, size_mb: u32, growable_to_mb: u32) -> 
         tela: std::ptr::null(),
     };
     // SAFETY: os textos vivem até a chamada voltar, e ela os copia.
-    feito(unsafe { fruki_anfitriao_ligar(&a) })
+    feito(unsafe { fruki_anfitriao_ligar(&a) })?;
+    Ok(Ligado { _base: base })
 }
 
-/// Quem joga. As regras de `numero` e `nome` estão em `usuario/fruki_usuario.h`.
-pub fn entrar(numero: u64, nome: &str) -> Result<(), Recusa> {
-    let nome = texto(nome)?;
-    // SAFETY: texto terminado em zero, copiado pela chamada.
-    feito(unsafe { fruki_usuario_entrar(numero, nome.as_ptr()) })
+impl Ligado<'_> {
+    /// Quem joga. As regras de `numero` e `nome` estão em `usuario/fruki_usuario.h`.
+    pub fn entrar(&self, numero: u64, nome: &str) -> Result<(), Recusa> {
+        let nome = texto(nome)?;
+        // SAFETY: texto terminado em zero, copiado pela chamada.
+        feito(unsafe { fruki_usuario_entrar(numero, nome.as_ptr()) })
+    }
 }
 
-pub fn sair() {
-    // SAFETY: não recebe nada.
-    unsafe { fruki_usuario_sair() }
+impl Drop for Ligado<'_> {
+    fn drop(&mut self) {
+        // SAFETY: não recebe nada; sem ninguém dentro, não faz nada.
+        unsafe { fruki_usuario_sair() }
+    }
 }

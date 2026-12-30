@@ -1,30 +1,35 @@
 #!/bin/bash
-# Uma biblioteca só com os módulos do GDK, e a prova que os atravessa:
+# Os arquivos nativos do anfitrião, cada módulo em um só, e a prova que os atravessa:
 #   construir.sh <checkout da libHttpClient> <saída do http/construir-*> <pasta de saída> [win32]
-# Dá fruki_anfitriao.lib (ou libfruki_anfitriao.a) e prova-anfitriao. Os salvos em Rust NÃO vão na biblioteca: um executável
-# Rust liga o crate `fruki-salvos`, como faz `rust/`; um em C++ liga a biblioteca estática dele, como faz a prova.
+# Dá base/, perfil/ e ui/ pelas receitas deles, anfitriao/ com o que elas não têm, e prova-anfitriao. A libHttpClient fica só
+# em ui/ (no Linux, é a .so). Os salvos em Rust não vão em nenhum: o executável Rust liga o crate, e a prova, a estática dele.
 set -euo pipefail
 export MSYS2_ARG_CONV_EXCL='*'
-inc=$(cd "$1" && pwd)/Include; hc=$(cd "$2" && pwd); mkdir -p "$3"; saida=$(cd "$3" && pwd); cd "$(dirname "$0")/.."
-[ "$(git -C "$inc" rev-parse HEAD)" = 6240847ef7aeef195baa87f1d0927bbb64f8c855 ] || { echo "outra revisão da libHttpClient"; exit 1; }
-partes="base/base.cpp ui/ui.cpp usuario/usuario.cpp tela/tela.cpp salvos/assincrono.cpp salvos/local.cpp anfitriao/anfitriao.cpp"
-onde="-Ibase -Iui -Iusuario -Itela -Isalvos -Ianfitriao"
+repo=$(cd "$1" && pwd); hc=$(cd "$2" && pwd); mkdir -p "$3"; saida=$(cd "$3" && pwd); cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR=$saida/cargo
-rm -f "$saida"/*fruki_anfitriao.*
+partes="tela/tela.cpp salvos/assincrono.cpp salvos/local.cpp anfitriao/anfitriao.cpp"
+onde="-Ibase -Iui -Iusuario -Itela -Isalvos -Ianfitriao"
+o=$saida/anfitriao; mkdir -p "$o"; rm -f "$o"/*fruki_anfitriao.*
+bash base/ligar-host.sh "$repo" "$saida/base" ${4:-}
 if [ "${4:-}" = win32 ]; then
+  bash base/perfil-host/ligar.sh "$repo" "$hc" "$saida/perfil" win32-sem-hc
+  bash ui/ligar-host-win64.sh "$repo" "$hc" "$saida/ui"
   (cd salvos && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target x86_64-pc-windows-msvc)
-  objetos=$(ls "$hc"/*.obj | grep -vE '/(fruki_http|prova_http)\.obj$')
-  for m in base ui usuario tela salvos anfitriao; do mkdir -p "$saida/$m"; cp $m/*.h $m/*.cpp "$saida/$m"; done
-  inc=$(realpath --relative-to="$saida" "$inc"); hc=$(realpath --relative-to="$saida" "$hc"); cd "$saida"
-  clang-cl -nologo -std:c++17 -EHsc -MT -O2 -W4 -WX -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS -utf-8 -imsvc "$inc" $onde -c $partes anfitriao/prova.cpp
-  llvm-lib -nologo -out:fruki_anfitriao.lib $(for p in $partes; do basename ${p%.cpp}.obj; done) $(printf "$hc/%s " $(basename -a $objetos))
-  clang-cl -nologo -Feprova-anfitriao.exe prova.obj fruki_anfitriao.lib cargo/x86_64-pc-windows-msvc/release/fruki_salvos.lib \
-    -fuse-ld=lld -link winhttp.lib ws2_32.lib crypt32.lib shlwapi.lib advapi32.lib ole32.lib dxgi.lib ntdll.lib userenv.lib
+  inc=$(realpath --relative-to=. "$repo")/Include; o=$(realpath --relative-to=. "$o"); s=$(realpath --relative-to=. "$saida")
+  for p in $partes anfitriao/prova.cpp; do
+    clang-cl -nologo -std:c++17 -EHsc -MT -O2 -W4 -WX -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS -utf-8 -imsvc "$inc" $onde -c $p -Fo"$o/$(basename ${p%.cpp}).obj"
+  done
+  lld-link /lib /nologo /out:"$o/fruki_anfitriao.lib" $(for p in $partes; do echo "$o/$(basename ${p%.cpp}).obj"; done)
+  clang-cl -nologo -Fe"$s/prova-anfitriao.exe" "$o/prova.obj" "$o/fruki_anfitriao.lib" "$s/perfil/fruki_perfil_host.lib" "$s/ui/fruki_ui_host.lib" \
+    "$s/base/fruki_base_host.lib" "$s/cargo/x86_64-pc-windows-msvc/release/fruki_salvos.lib" \
+    -fuse-ld=lld -link winhttp.lib ws2_32.lib crypt32.lib shlwapi.lib advapi32.lib ole32.lib user32.lib dxgi.lib ntdll.lib userenv.lib
 else
+  bash base/perfil-host/ligar.sh "$repo" "$hc" "$saida/perfil"
   (cd salvos && cargo build --release --locked)
-  o=$(mktemp -d); trap 'rm -r -- "$o"' EXIT
-  for p in $partes; do g++ -std=c++17 -O1 -g -fPIC ${SAN:-} -Wall -Wextra -Werror -pthread -isystem "$inc" $onde -c $p -o "$o/$(basename ${p%.cpp}).o"; done
-  ar rcs "$saida/libfruki_anfitriao.a" "$o"/*.o
-  g++ -std=c++17 -O1 -g ${SAN:-} -Wall -Wextra -Werror -pthread -isystem "$inc" $onde anfitriao/prova.cpp "$saida/libfruki_anfitriao.a" \
-    "$CARGO_TARGET_DIR/release/libfruki_salvos.a" "$hc/libHttpClient.Linux.so" -Wl,-rpath,"$hc" -o "$saida/prova-anfitriao"
+  # A `ui` não tem receita de Linux: aqui vai junto.
+  for p in $partes ui/ui.cpp; do g++ -std=c++17 -O1 -g -fPIC ${SAN:-} -Wall -Wextra -Werror -pthread -isystem "$repo/Include" $onde -c $p -o "$o/$(basename ${p%.cpp}).o"; done
+  ar rcs "$o/libfruki_anfitriao.a" $(for p in $partes ui/ui.cpp; do echo "$o/$(basename ${p%.cpp}).o"; done)
+  g++ -std=c++17 -O1 -g ${SAN:-} -Wall -Wextra -Werror -pthread -isystem "$repo/Include" $onde anfitriao/prova.cpp "$o/libfruki_anfitriao.a" \
+    "$saida/perfil/libfruki_perfil_host.a" "$saida/base/libfruki_base_host.a" "$CARGO_TARGET_DIR/release/libfruki_salvos.a" \
+    "$hc/libHttpClient.Linux.so" -Wl,-rpath,"$hc" -o "$saida/prova-anfitriao"
 fi

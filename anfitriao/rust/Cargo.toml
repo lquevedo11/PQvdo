@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
+fruki-core = { path = "../../nucleo", features = ["base-host", "ui-host"] }
+fruki-perfil-host = { path = "../../base/perfil-host/rust" }
+
+[dev-dependencies]
 fruki-salvos = { path = "../../salvos" }
 
 # À parte do runtime, como o `audio-host`, até o aplicativo o pedir.

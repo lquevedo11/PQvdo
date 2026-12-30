@@ -7,8 +7,8 @@ HRESULT fruki_anfitriao_ligar(const FrukiAnfitriao* a) noexcept {
     HRESULT hr = fruki_salvos_configurar(a->pasta_salvos, fruki_usuario_numero, nullptr);
     if (SUCCEEDED(hr)) hr = fruki_local_configurar(a->pasta_local, a->sizeMB, a->growableToMB);
     if (FAILED(hr)) return hr;
-    fruki_ui_configurar(a->telas);
-    fruki_tela_configurar(a->tela);
+    if (a->telas) fruki_ui_configurar(a->telas); // nulo não tira o que a sessão de UI já ligou
+    if (a->tela) fruki_tela_configurar(a->tela);
     // Só as famílias inteiras. XGameUI e XUser estão pela metade, e XDisplay só está inteira se o anfitrião a deu inteira.
     using F = XGameRuntimeFeature;
     for (const F f : {F::XAsync, F::XAsyncProvider, F::XTaskQueue, F::XGameSave, F::XPersistentLocalStorage}) fruki_base_oferecer(f);

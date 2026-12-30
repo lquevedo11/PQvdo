@@ -166,3 +166,10 @@ os objetos clean HC; perfil isolado requer seu arquivo completo, separado.
 Exporte FRUKI_BASE_LIB_DIR, FRUKI_PERFIL_LIB_DIR, FRUKI_UI_LIB_DIR,
 FRUKI_AUDIO_LIB_DIR e compile com
 `cargo build --offline --locked --release -p fruki --features audio-host,base-host,perfil-host,ui-host --target x86_64-pc-windows-msvc`.
+
+### As receitas de uma vez
+
+`anfitriao/construir.sh` faz `base`, `perfil` e `ui` pelas receitas acima, sem repetir o alicerce nem a libHttpClient, e acrescenta
+a [tela e o anfitrião](anfitriao/README.md). Em 30/12/2026 o `fruki.exe` x64 compilou com os arquivos dela e as quatro opções, e
+também sem opção nenhuma. A janela não pôde ser vista: a camada DXGI do Wine usada aqui cai ao consultar o monitor, com esta versão e
+com a anterior.

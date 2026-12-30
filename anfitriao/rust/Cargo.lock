@@ -6,6 +6,20 @@ version = 4
 name = "fruki-anfitriao"
 version = "0.1.0"
 dependencies = [
+ "fruki-core",
+ "fruki-perfil-host",
+ "fruki-salvos",
+]
+
+[[package]]
+name = "fruki-core"
+version = "0.1.0"
+
+[[package]]
+name = "fruki-perfil-host"
+version = "0.1.0"
+dependencies = [
+ "fruki-core",
  "fruki-salvos",
 ]
 

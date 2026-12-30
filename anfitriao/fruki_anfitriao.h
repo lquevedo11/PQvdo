@@ -11,8 +11,8 @@ struct FrukiAnfitriao {
     const char* pasta_salvos; // as duas: caminho inteiro, UTF-8, só deste programa
     const char* pasta_local;
     uint32_t sizeMB, growableToMB; // do PersistentLocalStorage, como em fruki_local_configurar
-    const XGameUiUiCallbacks* telas; // nulo: XGameUi responde E_NOTIMPL
-    const FrukiTela* tela;           // nulo: HDR desconhecido, e não se adia o apagar da tela
+    const XGameUiUiCallbacks* telas; // nulo: ficam as que já houver, como as de fruki_ui_host_abrir
+    const FrukiTela* tela;           // nulo: fica a que já houver
 };
 // Na falha nada fica anunciado. Quem joga é à parte: fruki_usuario_entrar.
 extern "C" HRESULT fruki_anfitriao_ligar(const FrukiAnfitriao* a) noexcept;
