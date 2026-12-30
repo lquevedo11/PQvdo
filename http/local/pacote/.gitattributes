@@ -1,0 +1,3 @@
+*.zip binary
+*.sha256 -text
+MANIFESTO-SHA256.txt -text
