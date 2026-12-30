@@ -1,0 +1,12 @@
+[package]
+name = "fruki-video-exp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# À parte do runtime: nada dele usa isto, e a dependência não entra no fruki.exe.
+[workspace]
+
+[dependencies]
+# Apache-2.0. A fonte não está aqui: o cargo a traz nesta revisão.
+bink2 = { git = "https://github.com/codingkoala/bink2-decoder", rev = "2e709c23023d0af75eead5e93cdeb4e5c19f4128" }
