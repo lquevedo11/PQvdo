@@ -1,6 +1,7 @@
-//! FRUKI: original, platform-independent host-side engine components.
-//! No dependency on another port, game executable, rendering API wrapper or
-//! inherited runtime. The D3D12 executor supplies measured budgets and fences.
+//! FRUKI: platform-independent host-side engine components. The experimental
+//! RDNA2 layout module has explicit MIT attribution; see TEXTURAS-RDNA2.md.
+//! No runtime dependency on another port, game executable or rendering API
+//! wrapper. The D3D12 executor supplies measured budgets and fences.
 pub mod fruki_memory;
 pub mod fruki_menu;
 pub mod fruki_stream;
@@ -11,3 +12,8 @@ pub mod fruki_content;
 pub mod fruki_settings;
 
 pub mod fruki_spill;
+
+/// Layout de texturas RDNA2; fonte MIT atribuída em TEXTURAS-RDNA2.md.
+pub mod fruki_texture_layout;
+
+pub mod fruki_cpu_memory;

@@ -17,9 +17,11 @@ mod dispositivo;
 mod dxgi;
 mod envios;
 mod fila;
+mod geometria_raios;
 mod lista;
 mod lista8;
 mod recurso;
+mod raios;
 
 /// Os testes que trocam métodos do dispositivo do sistema, que é um só por
 /// placa, rodam um por vez.
@@ -29,5 +31,7 @@ static UM_POR_VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub use apresenta::{Apresentador, Feito, Painel};
 pub use comum::{Marco, executar, retidas, vivos};
 pub use envios::{Entrega, Envios, ErroEnvio, Passo};
+pub use geometria_raios::InstanciaRaios;
+pub use raios::{CenaRaios, MedidaRaios, construir_raios, medir_raios};
 pub use dispositivo::{envolver, medir, nomes, ordinal, usar_politica};
 pub use recurso::{biblioteca, lugar_real};

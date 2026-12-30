@@ -103,7 +103,7 @@ Importação adiada continua recusada com os nomes. `GetProcAddress` e a identid
 - adivinhar tabelas do `d3d12_xs.h`, ou responder com as de PC;
 - traduzir shader do console sem documentação do invólucro;
 - abrir pacote, contornar proteção, usar material vazado;
-- pôr aqui componente de outro projeto, a não ser que a documentação não baste e que a licença pública e a proveniência dele estejam conferidas, com o aviso que a licença pede. Até hoje nenhum entrou.
+- pôr aqui componente de outro projeto, a não ser que a documentação não baste e que a licença pública e a proveniência dele estejam conferidas, com o aviso que a licença pede. Até hoje entrou um: o [layout de texturas de RDNA2](TEXTURAS-RDNA2.md).
 
 ## Ordem
 

@@ -23,6 +23,7 @@ for s in cs_6_0:Encher vs_6_0:Vertice ps_6_0:Pixel; do
   IFS=: read -r perfil entrada <<<"$s"
   "$DXC" -nologo -T "$perfil" -E "$entrada" -Fo "gerado/interfaces_${perfil%%_*}.dxil" prova/interfaces.hlsl
 done
+"$DXC" -nologo -T cs_6_5 -E Lancar -Fo gerado/raios_cs.dxil prova/raios.hlsl
 printf 'LIBRARY fruki.dll\nEXPORTS\n fruki_relato\n fruki_tamanho\n fruki_apresentar\n fruki_placa\n fruki_controle\n' > gerado/meio/fruki.def
 llvm-lib -nologo -machine:x64 -def:gerado/meio/fruki.def -out:gerado/meio/fruki.lib
 clang-cl -nologo -c -O2 -GS- -W3 -Igerado -Wno-unused-command-line-argument -Fogerado/meio/prova.obj prova/prova.cpp

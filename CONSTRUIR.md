@@ -30,6 +30,9 @@ Com as ferramentas da tabela, o mesmo commit dá o mesmo `fruki.exe`, byte a byt
 |---|---|
 | `cargo test --release --locked -p fruki-core -p fruki-contrato -p fruki-carregador -p fruki-entrada -p fruki-efeitos` | tudo passa, em qualquer sistema (depois do `fazer.sh`: o carregador é provado com o módulo) |
 | `cargo test --release --locked -p fruki-carregador -p fruki-d3d12 -p fruki-efeitos -p fruki --target x86_64-pc-windows-msvc` | tudo passa, no Windows, com um D3D12 qualquer. A prova do TLS diz o que ficou incompleto; no Windows, rodada com o argumento `windows` e o `tls_crt.exe` ao lado, nada pode ficar |
+| `python3 prova/padroes_rdna2.py <gfx10SwizzlePattern.h>` | `450 padrões da AMD, 0 diferentes` |
+| `cd video && cargo test --release --locked` | 4 testes passam, em qualquer sistema |
+| `python3 http/construir-linux.py <libHttpClient> <saída>` | nove `PASS` e `FRUKI_HTTP_LOOPBACK_OK` ([Windows](http/TESTE.md)) |
 | `fruki.exe dependencias gerado/tls.bin nomes` | `kernel32.dll` presente, `prova.dll` não comprovada, código 0 |
 | `fruki.exe programa excecoes_crt.exe`, feito como diz `prova/excecoes_crt.cpp` | `__except: 1`, depois `ERRO` com o limite, código 1 |
 | `fruki.exe programa tls_crt.exe`, feito como diz `prova/tls_crt.cpp` | `161 threads, 160 destrutores, 0 erros`, código 0 |
@@ -47,9 +50,8 @@ Com as ferramentas da tabela, o mesmo commit dá o mesmo `fruki.exe`, byte a byt
 
 ## Origem desta branch
 
-Nasce do commit `4a8e882` da `fruki-core-original`, com o núcleo inteiro em `nucleo/`, hoje em `a62dc29`. Para conferir que ninguém mexeu nele, estes dois têm de ser iguais:
+Nasce do commit `4a8e882` da `fruki-core-original`, com o núcleo inteiro em `nucleo/`, hoje em `a62dc29` **mais** quatro arquivos e duas linhas no `lib.rs`, entregues pelo Foguetero e ainda não levados para lá. Para conferir que não há outra diferença:
 
-    git rev-parse HEAD:nucleo
-    git rev-parse a62dc29^{tree}
+    git diff --stat a62dc29^{tree} HEAD:nucleo
 
 Para trazer uma versão nova do núcleo: `git merge -X subtree=nucleo <commit>`.

@@ -10,6 +10,8 @@ Runtime próprio para programas Direct3D 12. **Protótipo: não roda jogo nenhum
 | `d3d12/` | objetos COM com a disposição pública do `d3d12.h`, e o apresentador com o painel | runtime |
 | `entrada/` | controles: o que é do menu, o que é do jogo, e nunca os dois | runtime |
 | `efeitos/` | confere os pedidos à FidelityFX e os passa às DLLs oficiais da AMD, que não estão aqui ([como](INTERFACES.md#fidelityfx)) | runtime |
+| `http/` | cliente HTTP em C++ por cima da libHttpClient oficial; experimental, o `fruki.exe` não usa ([como](http/README.md)) | runtime |
+| `video/` | leitor de Bink 2 à parte, sem som nem tela; o `fruki.exe` não usa ([como](video/README.md)) | runtime |
 | `app/` | `fruki.exe`: conferência, janela e menu | runtime |
 | `prova/` | a cena de teste, em C++ e HLSL nossos | runtime |
 

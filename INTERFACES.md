@@ -24,6 +24,7 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 
 | Peça | Fonte | Situação |
 |---|---|---|
+| Traçado de raios por consulta no shader | [especificação do DXR](https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html) | a Fruki monta a **sua** cena com `construir_raios` e o shader a lê: 64 raios provados por software, nenhum numa placa. O programa de fora continua sem: montar estrutura por ele é recusado |
 | Traçado de raios (objetos de estado), sampler feedback, metacomandos, sessão protegida, sessão de cache de shader, `ID3D12Device11` em diante, listas `9` em diante | documentação do Direct3D 12 e as especificações em [DirectX-Specs](https://github.com/microsoft/DirectX-Specs) | recusado: interface com `E_NOINTERFACE`, método com `E_NOTIMPL`, e a consulta de recursos diz que não tem |
 | Malhas (`DispatchMesh`) e taxa de sombreamento | idem | repassadas ao sistema; **nenhum programa de prova as desenhou** |
 | Shaders DXIL | [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler) | o sistema já aceita; a Fruki só repassa |
