@@ -1,0 +1,58 @@
+--- a/Source/HTTP/WinHttp/winhttp_connection.cpp
++++ b/Source/HTTP/WinHttp/winhttp_connection.cpp
+@@ -9,4 +9,7 @@
+ #include "winhttp_redirect_helper.h"
+ #include <schannel.h>
++#if defined(FRUKI_LOOPBACK_ONLY)
++#include <cstdio>
++#endif
+ 
+ #if HC_PLATFORM == HC_PLATFORM_GDK
+@@ -304,4 +307,8 @@
+         RETURN_IF_FAILED(HCHttpCallRequestGetTimeout(m_call, &timeoutInSeconds));
+ 
++#if defined(FRUKI_LOOPBACK_ONLY)
++        if (timeoutInSeconds == 0 || timeoutInSeconds > 2147483u)
++            return E_INVALIDARG;
++#endif
+         int timeoutInMilliseconds = static_cast<int>(timeoutInSeconds * 1000);
+         // Apply the timeout to this request's handle. A request handle only picks up session
+@@ -319,4 +326,38 @@
+             return HRESULT_FROM_WIN32(dwError);
+         }
++
++#if defined(FRUKI_LOOPBACK_ONLY)
++        // The test fixture waits for headers, not only body chunks. Set both
++        // documented options on this request, never on a shared session.
++        DWORD requested = timeoutInSeconds * 1000u;
++        const DWORD options[] = {WINHTTP_OPTION_RECEIVE_TIMEOUT, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT};
++        for (DWORD option : options)
++        {
++            if (!WinHttpSetOption(m_hRequest, option, &requested, sizeof(requested)))
++            {
++                const DWORD error = GetLastError();
++                std::fprintf(stderr, "Fruki WinHTTP timeout option=%lu SetOption error=%lu\n",
++                    static_cast<unsigned long>(option), static_cast<unsigned long>(error));
++                return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
++            }
++            DWORD observed = 0, size = sizeof(observed);
++            if (!WinHttpQueryOption(m_hRequest, option, &observed, &size))
++            {
++                const DWORD error = GetLastError();
++                std::fprintf(stderr, "Fruki WinHTTP timeout option=%lu QueryOption error=%lu\n",
++                    static_cast<unsigned long>(option), static_cast<unsigned long>(error));
++                return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
++            }
++            if (size != sizeof(observed) || observed != requested)
++            {
++                std::fprintf(stderr, "Fruki WinHTTP timeout option=%lu requested=%lu observed=%lu\n",
++                    static_cast<unsigned long>(option), static_cast<unsigned long>(requested),
++                    static_cast<unsigned long>(observed));
++                return E_FAIL;
++            }
++            std::fprintf(stderr, "Fruki WinHTTP timeout option=%lu readback=%lu ms\n",
++                static_cast<unsigned long>(option), static_cast<unsigned long>(observed));
++        }
++#endif
+ 
+ #if HC_PLATFORM_IS_MICROSOFT && (HC_PLATFORM != HC_PLATFORM_UWP) && (HC_PLATFORM != HC_PLATFORM_XDK)
