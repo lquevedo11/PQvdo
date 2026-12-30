@@ -17,11 +17,11 @@ cp "$CARGO_TARGET_DIR/$alvo/release/provar-http-local.exe" "$p"
 export LINK="/Brepro ${LINK:-}"
 bash http/construir-win32.sh "$lhc" "$saida/http" local
 cp "$saida/http/prova-http-local.exe" "$p"; cp "$saida"/http/Microsoft-* transporte/AVISOS/{Microsoft-windows-rs,Rust}-MIT.txt "$p/AVISOS"
-cp http/local/LEIA-ME.md http/local/fruki-loopback-only.patch "$p"
+cp http/local/LEIA-ME.md http/local/*.patch "$p"
 cd "$p"
 { echo "# Fruki, prova HTTP presa a 127.0.0.1. Teste sintético; não roda jogo."
-  echo "# fonte: branch fruki-http-local-exp, commit $(git -C "$aqui" rev-parse HEAD)"
-  echo "# libHttpClient 6240847ef7aeef195baa87f1d0927bbb64f8c855 com o remendo daqui, só para este teste"
+  echo "# fonte: branch fruki-http-local-timeout-exp, commit $(git -C "$aqui" rev-parse HEAD)"
+  echo "# libHttpClient 6240847ef7aeef195baa87f1d0927bbb64f8c855 com os dois remendos daqui, só para este teste"
   find . -type f ! -name MANIFESTO-SHA256.txt | sed 's#^\./##' | LC_ALL=C sort | xargs -d '\n' sha256sum --text
 } > "$saida/manifesto"; mv "$saida/manifesto" MANIFESTO-SHA256.txt
 cd "$saida"

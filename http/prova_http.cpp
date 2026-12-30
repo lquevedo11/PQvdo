@@ -5,6 +5,7 @@
 #include <iostream>
 #include <stdexcept>
 #if defined(FRUKI_LOOPBACK_ONLY)
+#include <chrono>
 #include "fruki_loopback_guard.h"
 #endif
 #if HC_PLATFORM == HC_PLATFORM_GDK
@@ -37,6 +38,23 @@ void ok(const fruki::RespostaHttp& r, unsigned status) {
     exigir(r.tentativas == 1, "contagem de tentativas divergente");
 }
 #if defined(FRUKI_LOOPBACK_ONLY)
+// O servidor responde ao /slow em 3 s. Os números saem antes de julgar, passe ou não.
+void tempo_limite(fruki::Http& cliente, const std::string& base) {
+    fruki::RequisicaoHttp lento{"GET", base + "/slow", {}, {}};
+    lento.timeout_s = 1;
+    lento.janela_s = 1;
+    const auto inicio = std::chrono::steady_clock::now();
+    const auto r = cliente.solicitar(lento);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - inicio).count();
+    std::cout << "TIMEOUT diagnostic elapsed_ms=" << ms << " http=" << r.status << std::hex
+              << " async=0x" << static_cast<std::uint32_t>(r.resultado_async) << " network=0x" << static_cast<std::uint32_t>(r.erro_rede)
+              << " platform=0x" << r.erro_plataforma << std::dec << " attempts=" << r.tentativas << '\n';
+    exigir(FAILED(r.erro_rede) || FAILED(r.resultado_async), "timeout nao detectado");
+    exigir(r.status == 0 && r.tentativas == 1 && r.corpo.empty(), "timeout com resposta ou repeticao indevida");
+    exigir(ms >= 500 && ms < 2750, "timeout fora do intervalo, que acaba antes da resposta de /slow");
+    exigir(r.erro_plataforma == 12002u || r.erro_plataforma == 0x80072EE2u, "o erro nao e ERROR_WINHTTP_TIMEOUT");
+    std::cout << "PASS timeout\n";
+}
 // Na `armadilha` ninguém pode bater: quem confere é o servidor. Tudo o que aqui
 // se passa à biblioteca aponta para este PC, mesmo que o guard falhasse.
 void so_local(fruki::Http& cliente, const std::string& base, const std::string& armadilha) {
@@ -82,7 +100,7 @@ int main(int argc, char** argv) {
         exigir(argc > 2, "uso: prova-http-local PORTA_LOOPBACK [sem-timeout] PORTA_PROIBIDA");
         const std::string armadilha = argv[--argc];
 #endif
-        // O WinHTTP do Wine 9 não cumpre o tempo limite: lá este caso fica por provar.
+        // Sem o limite dos cabeçalhos, que a biblioteca não põe, o WinHTTP espera a resposta.
         const bool sem_timeout = argc == 3 && std::string(argv[2]) == "sem-timeout";
         if (argc != 2 && !sem_timeout) throw std::runtime_error("uso: prova-http PORTA_LOOPBACK [sem-timeout]");
         const std::string porta = argv[1];
@@ -92,6 +110,9 @@ int main(int argc, char** argv) {
         const auto base = "http://127.0.0.1:" + porta;
 #if HC_PLATFORM == HC_PLATFORM_GDK
         InicioGdk gdk;
+#endif
+#if defined(FRUKI_LOOPBACK_ONLY)
+        bool falhou = false;
 #endif
         fruki::Http cliente;
         HCTraceLevel nivel = HCTraceLevel::Off;
@@ -133,12 +154,18 @@ int main(int argc, char** argv) {
         std::cout << "PASS connection failure\n";
         if (sem_timeout) std::cout << "INCOMPLETO timeout\n";
         else {
+#if defined(FRUKI_LOOPBACK_ONLY)
+        // Falhar aqui não esconde os casos seguintes, mas a prova termina em 1.
+        try { tempo_limite(cliente, base); }
+        catch (const std::exception& e) { falhou = true; std::cout << "FRUKI_HTTP_FAIL: " << e.what() << '\n'; }
+#else
         fruki::RequisicaoHttp lento{"GET", base + "/slow", {}, {}};
         lento.timeout_s = 1;
         lento.janela_s = 1;
         const auto timeout = cliente.solicitar(lento);
         exigir(FAILED(timeout.erro_rede) || FAILED(timeout.resultado_async), "timeout nao detectado");
         std::cout << "PASS timeout\n";
+#endif
         }
         fruki::RequisicaoHttp retentar{"GET", base + "/retry", {}, {}};
         retentar.repetir = true;
@@ -157,6 +184,9 @@ int main(int argc, char** argv) {
         const auto reabriu = novamente.solicitar({"GET", base + "/texto", {{"X-Fruki-Prova", "teste"}}, {}});
         ok(reabriu, 200);
         novamente.encerrar();
+#if defined(FRUKI_LOOPBACK_ONLY)
+        if (falhou) { std::cout << "PASS cleanup and reopen\n"; return 1; }
+#endif
         std::cout << "PASS cleanup and reopen\n" << (sem_timeout ? "FRUKI_HTTP_LOOPBACK_INCOMPLETO\n" : "FRUKI_HTTP_LOOPBACK_OK\n");
         return 0;
     } catch (const std::exception& e) { std::cerr << "FRUKI_HTTP_FAIL: " << e.what() << '\n'; return 1; }

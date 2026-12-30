@@ -53,7 +53,7 @@ fn provar(aqui: &Path, sem_timeout: bool) -> Result<(u8, String), String> {
 }
 
 fn main() -> ExitCode {
-    // Só para o Wine, cujo WinHTTP não cumpre o tempo limite.
+    // Só para o Wine, cujo WinHTTP corta no tempo certo mas com outro erro.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let sem_timeout = args == ["--sem-timeout"];
     if !(args.is_empty() || sem_timeout) {
