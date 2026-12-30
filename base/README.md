@@ -20,8 +20,7 @@ As folhas não dão o valor de `XSystemConsoleIdBytes` e dos outros dois: aqui o
 
 ## Ligar os módulos
 
-    fruki_salvos_observar(fruki_base_alca, fruki_base_erro);
-    fruki_base_oferecer(XGameRuntimeFeature::XGameSave);
+Uma chamada só, no [anfitrião](../anfitriao/README.md).
 
 ## Provas
 

@@ -36,6 +36,7 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 | Iniciar, erros, threads e sistema do GDK | [docs.xbox.com](https://docs.xbox.com/reference/system/xgameruntimeinit/xgameruntimeinit_members) | [`base/`](base/README.md): idem |
 | Mensagem, erro e texto na tela (`XGameUi`) | [docs.xbox.com](https://docs.xbox.com/reference/system/xgameui/xgameui_members) | [`ui/`](ui/README.md): idem; quem desenha é o anfitrião |
 | Perfil local (`XUser`, sem conta) | [docs.xbox.com](https://docs.xbox.com/reference/system/xuser/xuser_members) | [`usuario/`](usuario/README.md): idem |
+| HDR e apagar da tela (`XDisplay`) | [docs.xbox.com](https://docs.xbox.com/reference/system/xdisplay/xdisplay_members) | [`tela/`](tela/README.md): só informa; adiar é escolha do anfitrião |
 | Outras partes do GDK para PC (entrada) | [GDK público](https://github.com/microsoft/GDK) | nada escrito |
 | Reflex e Frame Generation | os SDKs públicos da NVIDIA, com a licença deles | nada escrito; Frame Gen ainda precisa de profundidade e vetores de movimento, que só o jogo tem |
 
