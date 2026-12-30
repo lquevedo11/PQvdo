@@ -6,6 +6,7 @@
 //   efeitos.exe                                     com as DLLs da AMD ao lado
 //   fruki.exe programa efeitos.exe efeitos <pasta>  a mesma soma
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
 #include <vector>
@@ -165,6 +166,10 @@ static int aumentar(ID3D12Device* d, ffxCreateContextDescUpscale c, uint64_t ver
     return pior > 6;
 }
 
+static int pedidos = 0;
+static void* pede(void*, uint64_t n) { pedidos++; return malloc(n); }
+static void solta(void*, void* p) { free(p); }
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     ID3D12Device* d = nullptr;
@@ -196,6 +201,18 @@ int main() {
     unsigned r3 = ffxCreateContext(&nada, &cx.header, nullptr), r4 = ffxQuery(nullptr, &estranho);
     printf("recusas: criar desconhecido %u, sem descritor %u, Xbox %u, consultar desconhecido %u\n", r1, r2, r3, r4);
     if (!r1 || !r2 || !r3 || !r4 || nada) { printf("ERRO: aceitou o que nao podia\n"); return 1; }
+
+    // A DLL sozinha pode aceitar estes; a Fruki responde 6 aos dois, sem chamar o alocador.
+    ffxAllocationCallbacks meu = {nullptr, pede, solta};
+    ffxCreateBackendDX12Desc outro = {{FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12, &feito.header}, d};
+    ffxCreateContextDescUpscale cr = c; cr.header.pNext = &outro.header;
+    unsigned r5 = ffxCreateContext(&nada, &c.header, &meu);
+    if (!r5) OU_SAIR(ffxDestroyContext(&nada, &meu));
+    nada = nullptr;
+    unsigned r6 = ffxCreateContext(&nada, &cr.header, nullptr);
+    if (!r6) OU_SAIR(ffxDestroyContext(&nada, nullptr));
+    printf("alocador do programa %u, chamado %s; descritor repetido %u\n", r5, pedidos ? "sim" : "nao", r6);
+    if (r5 && pedidos) { printf("ERRO: recusou e usou o alocador\n"); return 1; }
 
     float razao = 0;
     uint32_t rl = 0, ra = 0;

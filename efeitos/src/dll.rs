@@ -11,7 +11,7 @@ use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHas
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{HSTRING, PCSTR, s};
 
-use crate::{Cabecalho, Chamada, DLL, conferir};
+use crate::{Cabecalho, Chamada, DLL, Recusa, conferir, conferir_memoria};
 
 /// As do `signedbin` da FidelityFX SDK 2.4.0. O efeito vai primeiro: quando a
 /// `DLL` o procurar pelo nome, já é este que está carregado.
@@ -89,11 +89,8 @@ pub fn nomes(f: &str) -> Option<u64> {
     Some(p as u64)
 }
 
-/// # Safety
-/// O de `conferir`.
-unsafe fn passar(c: Chamada, d: *const Cabecalho, seguir: impl FnOnce(&Funcoes) -> u32) -> u32 {
-    // SAFETY: o contrato da função.
-    match (unsafe { conferir(c, d) }, FUNCOES.get()) {
+fn passar(c: Chamada, conferido: Result<(), Recusa>, seguir: impl FnOnce(&Funcoes) -> u32) -> u32 {
+    match (conferido, FUNCOES.get()) {
         (Ok(()), Some(f)) => seguir(f),
         // FFX_API_RETURN_NO_PROVIDER
         (Ok(()), None) => 4,
@@ -110,24 +107,37 @@ unsafe fn passar(c: Chamada, d: *const Cabecalho, seguir: impl FnOnce(&Funcoes) 
 
 // SAFETY, nas cinco: os argumentos são os do programa, com o contrato do `ffx_api.h`.
 unsafe extern "system" fn criar(x: Contexto, d: *const Cabecalho, m: *const c_void) -> u32 {
-    unsafe { passar(Chamada::Criar, d, |f| (f.criar)(x, d, m)) }
+    passar(Chamada::Criar, conferir_memoria(m).and_then(|()| unsafe { conferir(Chamada::Criar, d) }), |f| unsafe { (f.criar)(x, d, m) })
 }
 unsafe extern "system" fn destruir(x: Contexto, m: *const c_void) -> u32 {
-    FUNCOES.get().map_or(4, |f| unsafe { (f.destruir)(x, m) })
+    passar(Chamada::Destruir, conferir_memoria(m), |f| unsafe { (f.destruir)(x, m) })
 }
 unsafe extern "system" fn consultar(x: Contexto, d: *const Cabecalho) -> u32 {
-    unsafe { passar(Chamada::Consultar, d, |f| (f.consultar)(x, d)) }
+    passar(Chamada::Consultar, unsafe { conferir(Chamada::Consultar, d) }, |f| unsafe { (f.consultar)(x, d) })
 }
 unsafe extern "system" fn despachar(x: Contexto, d: *const Cabecalho) -> u32 {
-    unsafe { passar(Chamada::Despachar, d, |f| (f.despachar)(x, d)) }
+    passar(Chamada::Despachar, unsafe { conferir(Chamada::Despachar, d) }, |f| unsafe { (f.despachar)(x, d) })
 }
 unsafe extern "system" fn configurar(x: Contexto, d: *const Cabecalho) -> u32 {
-    unsafe { passar(Chamada::Configurar, d, |f| (f.configurar)(x, d)) }
+    passar(Chamada::Configurar, unsafe { conferir(Chamada::Configurar, d) }, |f| unsafe { (f.configurar)(x, d) })
 }
 
 #[cfg(test)]
 mod provas {
     use super::*;
+
+    #[test]
+    fn alocador_do_programa_nao_chega_a_dll() {
+        let d = Cabecalho { tipo: crate::AUMENTO, proximo: std::ptr::null() };
+        let m = (&raw const d).cast();
+        let nulo = std::ptr::null();
+        // Sem DLL aberta, quem passa da conferência recebe 4; quem não passa, 6.
+        // SAFETY: descritor válido; `m` nunca é lido.
+        unsafe {
+            assert_eq!((criar(std::ptr::null_mut(), &d, nulo), criar(std::ptr::null_mut(), &d, m)), (4, 6));
+            assert_eq!((destruir(std::ptr::null_mut(), nulo), destruir(std::ptr::null_mut(), m)), (4, 6));
+        }
+    }
 
     #[test]
     fn dll_que_nao_e_a_oficial_nao_carrega() {
