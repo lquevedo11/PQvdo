@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["contrato", "carregador", "d3d12", "entrada", "efeitos", "app", "nucleo"]
+# A biblioteca host tem workspace e prova independentes; dependência só opt-in.
+exclude = ["audio-host/rust"]
 
 [workspace.package]
 version = "0.2.0-dev"

@@ -2,6 +2,7 @@
 // um sinal nosso, comparado amostra a amostra com a libopus chamada diretamente.
 #include "xapu.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -109,11 +110,17 @@ void prova(std::uint32_t canais) {
     // Recusas na entrada: nada fica na fila.
     const auto recusa = [&](XApuDecodeConvertCommand x, HRESULT hr) { return XApuEnqueueCommand(h, &x.id, nullptr) == hr; };
     auto x = c; x.inputData = base + 8; EXIGIR(recusa(x, E_INVALIDARG_));
-    x = c; x.inputData = base - 16; EXIGIR(recusa(x, E_INVALIDARG_));
+    x = c; x.inputData = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(base) - 16); EXIGIR(recusa(x, E_INVALIDARG_));
     x = c; x.outputData = base + ENT + 16; EXIGIR(recusa(x, E_INVALIDARG_));
     x = c; x.inputData = nullptr; EXIGIR(recusa(x, E_INVALIDARG_));
     x = c; x.maxOutputDataLength = 0xFFFFFFF0; EXIGIR(recusa(x, E_INVALIDARG_));
     x = c; x.inputDataLength = 0; EXIGIR(recusa(x, E_INVALIDARG_));
+    x = c; x.inputDataLength = 1277; EXIGIR(recusa(x, E_INVALIDARG_));
+    x = c; x.outputData = base + ENT + SAI; x.maxOutputDataLength = 0; EXIGIR(recusa(x, E_INVALIDARG_));
+    // A full queue must refuse before reading/copying the would-be packet.
+    EXIGIR(XApuEnqueueCommand(h, &a.id, nullptr) == S_OK_);
+    EXIGIR(recusa(x, XAPU_E_QUEUE_FULL));
+    EXIGIR(esperar(h).errorCode == XAPU_E_ALREADY_ACTIVE);
     x = c; x.id.streamIndex = 1; EXIGIR(recusa(x, XAPU_E_INVALID_STREAM_INDEX));
     x = c; x.id.type = XApuCommandType::Notify; EXIGIR(recusa(x, XAPU_E_INVALID_COMMAND));
     x = c; x.id.options = XApuCommandOptions::SignalOnCompletion; EXIGIR(recusa(x, E_INVALIDARG_));
@@ -125,6 +132,38 @@ void prova(std::uint32_t canais) {
     EXIGIR(XApuGetResultCount(h, &prontos) == 0 && prontos == total);
     EXIGIR(XApuDisconnect(h) == S_OK_ && XApuDisconnect(h) == E_INVALIDARG_);
     EXIGIR(XApuEnqueueCommand(h, &c.id, nullptr) == E_INVALIDARG_ && XApuDequeueResult(h, &r) == E_INVALIDARG_);
+}
+void desconectar_concorrente() {
+    for (unsigned round = 0; round < 30; ++round) {
+        XApuConnectInputParameters in{XApuProcessType::DecodeOpus, 1, 1, 4096, 0, XApuConnectOptions::None};
+        XApuConnectOutputParameters out{};
+        XApuHandle h{};
+        EXIGIR(XApuConnect(&in, &out, &h) == S_OK_);
+        std::atomic<bool> started{false}, done{false}, failed{false};
+        std::thread t([&] {
+            XApuCommandId id{XApuCommandType::Reset, 0, 0, XApuCommandOptions::None, nullptr};
+            started = true;
+            while (!done.load()) {
+                auto hr = XApuEnqueueCommand(h, &id, nullptr);
+                if (hr != S_OK_ && hr != E_INVALIDARG_ && hr != XAPU_E_QUEUE_FULL) failed = true;
+                XApuResult result{};
+                hr = XApuDequeueResult(h, &result);
+                if (hr != S_OK_ && hr != E_INVALIDARG_ && hr != XAPU_E_PENDING_RESULTS) failed = true;
+            }
+            // Fresh calls begun after disconnect are always rejected.
+            XApuResult result{};
+            if (XApuEnqueueCommand(h, &id, nullptr) != E_INVALIDARG_ ||
+                XApuDequeueResult(h, &result) != E_INVALIDARG_) failed = true;
+            std::uint32_t total = 99;
+            if (XApuGetResultCount(h, &total) != 0 || total != 0) failed = true;
+        });
+        while (!started.load()) std::this_thread::yield();
+        const auto hr = XApuDisconnect(h);
+        done = true;
+        t.join();
+        EXIGIR(hr == S_OK_ || hr == XAPU_E_PENDING_RESULTS);
+        EXIGIR(!failed.load());
+    }
 }
 void varios_fluxos(XApuConnectOptions opcoes) {
     constexpr std::uint32_t N = 3, FILA = 4, SAI = 7680;
@@ -186,6 +225,7 @@ int main() {
         prova(2);
         varios_fluxos(XApuConnectOptions::None);
         varios_fluxos(XApuConnectOptions::DisableFifoOrdering);
+        desconectar_concorrente();
         std::cout << "PASS XAPU DecodeOpus = libopus, corte, reset, erros, ordem, fluxos\n";
 #else
         EXIGIR(XApuConnect(&in, &out, &h) == E_NOTIMPL_ && !h);

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -18,7 +19,7 @@ using audio::Job;
 using audio::Mode;
 using audio::Status;
 
-[[maybe_unused]] constexpr std::uint32_t MAX_FLUXOS = 500, MAX_FILA = 16, QUADROS_20MS = 960;
+[[maybe_unused]] constexpr std::uint32_t MAX_FLUXOS = 500, MAX_FILA = 16, QUADROS_20MS = 960, MAX_PACOTE_OPUS = 1276;
 
 struct Bloco { alignas(16) std::byte b[16]; };
 
@@ -47,14 +48,14 @@ struct Cliente {
     std::mutex trava;
     std::vector<Bloco> memoria;
     std::uint32_t tamanho = 0, fila = 0, pedidos_total = 0, prontos_total = 0;
-    bool em_ordem = true;
+    bool em_ordem = true, fechado = false;
     std::vector<Fluxo> fluxos;
     std::deque<Pedido> pendentes;
     std::deque<XApuResult> prontos;
 
     bool dentro(const void* p, std::uint32_t n) const {
         const auto base = reinterpret_cast<std::uintptr_t>(memoria.data()), a = reinterpret_cast<std::uintptr_t>(p);
-        return a % 16 == 0 && a >= base && a - base <= tamanho && n <= tamanho - (a - base);
+        return p && a % 16 == 0 && a >= base && a - base < tamanho && n <= tamanho - (a - base);
     }
     XApuResult fechar(const Pedido& p, const audio::Result& r) {
         XApuResult x{};
@@ -137,8 +138,11 @@ HRESULT XApuConnect(XApuConnectInputParameters* p, XApuConnectOutputParameters* 
         c->em_ordem = p->options != XApuConnectOptions::DisableFifoOrdering;
         c->fluxos.resize(p->maxStreamCount);
         std::lock_guard<std::mutex> g(registro_trava);
-        registro.emplace(ultimo + 1, c);
-        *handle = reinterpret_cast<XApuHandle>(++ultimo);
+        if (ultimo == std::numeric_limits<std::uintptr_t>::max()) return XAPU_E_NO_DEVICE_RESOURCES;
+        const auto novo = ultimo + 1;
+        if (!registro.emplace(novo, c).second) return XAPU_E_NO_DEVICE_RESOURCES;
+        ultimo = novo;
+        *handle = reinterpret_cast<XApuHandle>(novo);
         saida->baseData = c->memoria.data();
         return S_OK_;
 #endif
@@ -157,6 +161,7 @@ HRESULT XApuDisconnect(XApuHandle handle) noexcept {
         }
         // Os workers só tocam memória deles; soltar com pedidos em voo não a corrompe.
         std::lock_guard<std::mutex> g(c->trava);
+        c->fechado = true;
         return c->pendentes.empty() && c->prontos.empty() ? S_OK_ : XAPU_E_PENDING_RESULTS;
     });
 }
@@ -167,10 +172,16 @@ HRESULT XApuEnqueueCommand(XApuHandle handle, XApuCommandId* id, std::uint32_t* 
         const auto c = achar(handle);
         if (!c) return E_INVALIDARG_;
         std::lock_guard<std::mutex> g(c->trava);
+        if (c->fechado) return E_INVALIDARG_;
         if (id->streamIndex >= c->fluxos.size()) return XAPU_E_INVALID_STREAM_INDEX;
         // Sem evento não há o que sinalizar. Flush e Decoder são do conversor.
         if (id->options != XApuCommandOptions::None) return E_INVALIDARG_;
         auto& f = c->fluxos[id->streamIndex];
+        // Check admission before copying any user-supplied payload.
+        if (f.na_fila >= c->fila) return XAPU_E_QUEUE_FULL;
+        // This API exposes a cumulative uint32 count: do not wrap to zero.
+        if (c->pedidos_total == std::numeric_limits<std::uint32_t>::max())
+            return XAPU_E_NO_DEVICE_RESOURCES;
         Job j;
         Pedido p;
         p.c.id = *id;
@@ -186,7 +197,7 @@ HRESULT XApuEnqueueCommand(XApuHandle handle, XApuCommandId* id, std::uint32_t* 
         }
         case XApuCommandType::Process: {
             p.c = *reinterpret_cast<const XApuDecodeConvertCommand*>(id);
-            if (!p.c.inputDataLength || !c->dentro(p.c.inputData, p.c.inputDataLength) || p.c.maxOutputDataLength % 16 ||
+            if (!p.c.inputDataLength || p.c.inputDataLength > MAX_PACOTE_OPUS || !c->dentro(p.c.inputData, p.c.inputDataLength) || p.c.maxOutputDataLength % 16 ||
                 !c->dentro(p.c.outputData, p.c.maxOutputDataLength))
                 return E_INVALIDARG_;
             j.command = Command::process;
@@ -198,7 +209,6 @@ HRESULT XApuEnqueueCommand(XApuHandle handle, XApuCommandId* id, std::uint32_t* 
         case XApuCommandType::Deactivate: j.command = Command::deactivate; break;
         default: return XAPU_E_INVALID_COMMAND;
         }
-        if (f.na_fila >= c->fila) return XAPU_E_QUEUE_FULL;
         if (!f.host) f.host = std::make_unique<Host>(MAX_FILA);
         c->pendentes.push_back(p);
         Status s = Status::failure;
@@ -218,6 +228,7 @@ HRESULT XApuDequeueResult(XApuHandle handle, XApuResult* saida) noexcept {
         const auto c = achar(handle);
         if (!c) return E_INVALIDARG_;
         std::lock_guard<std::mutex> g(c->trava);
+        if (c->fechado) return E_INVALIDARG_;
         c->colher();
         if (c->prontos.empty()) return XAPU_E_PENDING_RESULTS;
         *saida = c->prontos.front();
@@ -233,6 +244,7 @@ std::uint32_t XApuGetResultCount(XApuHandle handle, std::uint32_t* total) noexce
         const auto c = achar(handle);
         if (!c) return E_INVALIDARG_;
         std::lock_guard<std::mutex> g(c->trava);
+        if (c->fechado) return E_INVALIDARG_;
         c->colher();
         n = std::uint32_t(c->prontos.size());
         t = c->prontos_total;

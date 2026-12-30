@@ -17,3 +17,7 @@ pub mod fruki_spill;
 pub mod fruki_texture_layout;
 
 pub mod fruki_cpu_memory;
+
+/// Decodificador Opus host próprio, somente com opt-in explícito. Não liga imports PE.
+#[cfg(feature = "audio-host")]
+pub use fruki_audio_host as fruki_audio;

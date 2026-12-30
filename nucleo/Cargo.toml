@@ -4,4 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 description = "Original Fruki resource admission, stream scheduling and telemetry core."
+[features]
+default = []
+audio-host = ["dep:fruki-audio-host"]
+
 [dependencies]
+fruki-audio-host = { path = "../audio-host/rust", optional = true }

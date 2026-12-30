@@ -16,6 +16,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fruki-audio-host"
+version = "0.1.0"
+
+[[package]]
 name = "fruki-carregador"
 version = "0.2.0-dev"
 dependencies = [
@@ -32,6 +36,9 @@ dependencies = [
 [[package]]
 name = "fruki-core"
 version = "0.1.0"
+dependencies = [
+ "fruki-audio-host",
+]
 
 [[package]]
 name = "fruki-d3d12"

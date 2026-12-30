@@ -1,0 +1,406 @@
+--- a/Source/HTTP/WinHttp/winhttp_connection.h
++++ b/Source/HTTP/WinHttp/winhttp_connection.h
+@@ -3,6 +3,12 @@
+ #pragma once
+ 
+ #include <winhttp.h>
++#if defined(FRUKI_LOOPBACK_ONLY)
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++#endif
+ #include "utils.h"
+ #include "uri.h"
+ #include "winhttp_provider.h"
+@@ -288,6 +294,35 @@
+     void complete_task(_In_ HRESULT translatedHR);
+     void complete_task(_In_ HRESULT translatedHR, uint32_t platformSpecificError);
+ 
++#if defined(FRUKI_LOOPBACK_ONLY)
++    // Test-only request-local wall deadline. It requests cancellation, not a
++    // guarantee that the OS will finish its asynchronous teardown at that instant.
++    struct DeadlineSignal
++    {
++        std::mutex mutex;
++        std::condition_variable cv;
++        bool done{false};
++    };
++    HRESULT StartDeadline(uint32_t seconds);
++    void StopDeadline() noexcept;
++    void ExpireDeadline();
++    long long DeadlineElapsedMsLocked() const noexcept;
++    struct DeadlineCompletion
++    {
++        XAsyncBlock* async{nullptr};
++        ConnectionClosedCallback providerCallback;
++    };
++    DeadlineCompletion PrepareDeadlineCompletion();
++    std::shared_ptr<DeadlineSignal> m_deadlineSignal;
++    std::thread m_deadlineThread;
++    std::chrono::steady_clock::time_point m_deadlineStart{}; // under m_lock
++    std::chrono::steady_clock::time_point m_deadlineAt{}; // under m_lock
++    long long m_deadlineFiredMs{-1}; // under m_lock
++    long long m_deadlineDrainedMs{-1}; // under m_lock
++    bool m_deadlineExpired{false}; // under m_lock
++    bool m_deadlineDrained{false}; // real handle closure, under m_lock
++    uint32_t m_deadlinePlatformError{0}; // actual WinHTTP notification, under m_lock
++#endif
+     void SendRequest();
+     void StartWinHttpClose();
+     HRESULT StartWebSocketClose(HCWebSocketCloseStatus closeStatus) noexcept;
+@@ -312,6 +347,12 @@
+             : m_connection{ connection->TryBeginWinHttpSetup() ? connection : nullptr }
+         {
+         }
++#if defined(FRUKI_LOOPBACK_ONLY)
++        WinHttpSetupGuard(WinHttpConnection* connection, bool acquire) noexcept
++            : m_connection{ acquire && connection->TryBeginWinHttpSetup() ? connection : nullptr }
++        {
++        }
++#endif
+ 
+         ~WinHttpSetupGuard()
+         {
+--- a/Source/HTTP/WinHttp/winhttp_connection.cpp
++++ b/Source/HTTP/WinHttp/winhttp_connection.cpp
+@@ -117,6 +117,18 @@
+ {
+     HC_TRACE_INFORMATION(HTTPCLIENT, __FUNCTION__);
+ 
++#if defined(FRUKI_LOOPBACK_ONLY)
++    StopDeadline();
++    // The timer owns a strong connection reference only while requesting close.
++    // HANDLE_CLOSING can be synchronous on that very thread; never join self.
++    if (m_deadlineThread.joinable())
++    {
++        if (m_deadlineThread.get_id() == std::this_thread::get_id())
++            m_deadlineThread.detach();
++        else
++            m_deadlineThread.join();
++    }
++#endif
+     // We should only ever be destroyed in the Initialized state or Closed state
+     if (m_state != ConnectionState::Initialized && m_state != ConnectionState::Closed)
+     {
+@@ -167,7 +179,28 @@
+     RETURN_HR_IF(E_INVALIDARG, !call);
+ 
+     http_stl_allocator<WinHttpConnection> a{};
++#if defined(FRUKI_LOOPBACK_ONLY)
++    // A deadline completion is delivered only by the final owner. This keeps
++    // the timer, callback and setup references from outliving that completion,
++    // even if WinHttpCloseHandle delivers HANDLE_CLOSING synchronously.
++    // Use standard control-block storage (not HC memory hooks): the worker's
++    // weak reference can unwind after XAsyncComplete.
++    auto connection = std::shared_ptr<WinHttpConnection>{
++        new (a.allocate(1)) WinHttpConnection(hSession, call, proxyType, std::move(securityInformation)),
++        [](WinHttpConnection* p)
++        {
++            auto completion = p->PrepareDeadlineCompletion();
++            http_alloc_deleter<WinHttpConnection>{}(p);
++            // All connection data/handles, request slot and worker ownership
++            // are released before exposing the deadline to the caller.
++            if (completion.async)
++                XAsyncComplete(completion.async, S_OK, 0);
++            if (completion.providerCallback)
++                completion.providerCallback();
++        }};
++#else
+     auto connection = std::shared_ptr<WinHttpConnection>{ new (a.allocate(1)) WinHttpConnection(hSession, call, proxyType, std::move(securityInformation)), http_alloc_deleter<WinHttpConnection>(), a };
++#endif
+     RETURN_IF_FAILED(connection->Initialize());
+ 
+     return connection;
+@@ -461,7 +494,30 @@
+ HRESULT WinHttpConnection::HttpCallPerformAsync(XAsyncBlock* async)
+ {
+     RETURN_HR_IF(E_INVALIDARG, !async);
++#if defined(FRUKI_LOOPBACK_ONLY)
++    // Hold this owner and defer closing from publication until SendRequest's
++    // setup has unwound. If the timer wins before SendRequest, its inner guard
++    // refuses the send and the outer guard drains the never-sent handle.
++    auto self = shared_from_this();
++    WinHttpSetupGuard startGuard{this};
++    RETURN_HR_IF(E_ABORT, !startGuard.Acquired());
++    uint32_t seconds = 0;
++    RETURN_IF_FAILED(HCHttpCallRequestGetTimeout(m_call, &seconds));
++    {
++        win32_cs_autolock lock{&m_lock};
++        m_asyncBlock = async;
++    }
++    HRESULT timerHr = StartDeadline(seconds);
++    if (FAILED(timerHr))
++    {
++        // No timer or WinHTTP request was launched. Do not publish a timeout.
++        win32_cs_autolock lock{&m_lock};
++        m_asyncBlock = nullptr;
++        return timerHr;
++    }
++#else
+     m_asyncBlock = async;
++#endif
+     SendRequest();
+     return S_OK;
+ }
+@@ -643,6 +699,104 @@
+     return S_OK;
+ }
+ 
++#if defined(FRUKI_LOOPBACK_ONLY)
++HRESULT WinHttpConnection::StartDeadline(uint32_t seconds)
++{
++    if (seconds == 0 || seconds > 2147483u) return E_INVALIDARG;
++    try
++    {
++        auto weak = std::weak_ptr<WinHttpConnection>{shared_from_this()};
++        auto signal = std::make_shared<DeadlineSignal>();
++        m_deadlineSignal = signal;
++        auto start = std::chrono::steady_clock::now();
++        auto deadline = start + std::chrono::seconds(seconds);
++        {
++            win32_cs_autolock lock{&m_lock};
++            m_deadlineStart = start;
++            m_deadlineAt = deadline;
++        }
++        m_deadlineThread = std::thread([weak, signal, deadline]
++        {
++            {
++                std::unique_lock<std::mutex> lock{signal->mutex};
++                if (signal->cv.wait_until(lock, deadline, [&]{ return signal->done; }))
++                    return;
++            }
++            // Do not hold the timer mutex while entering the connection.
++            if (auto self = weak.lock())
++                self->ExpireDeadline();
++        });
++    }
++    catch (std::bad_alloc const&) { return E_OUTOFMEMORY; }
++    catch (...) { return E_FAIL; }
++    return S_OK;
++}
++
++void WinHttpConnection::StopDeadline() noexcept
++{
++    if (!m_deadlineSignal) return;
++    {
++        std::lock_guard<std::mutex> lock{m_deadlineSignal->mutex};
++        m_deadlineSignal->done = true;
++    }
++    m_deadlineSignal->cv.notify_all();
++}
++
++long long WinHttpConnection::DeadlineElapsedMsLocked() const noexcept
++{
++    return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::steady_clock::now() - m_deadlineStart).count());
++}
++
++void WinHttpConnection::ExpireDeadline()
++{
++    long long firedMs = -1;
++    {
++        win32_cs_autolock lock{&m_lock};
++        if (!m_asyncBlock || m_deadlineExpired ||
++            m_state == ConnectionState::Closed || m_state == ConnectionState::WinHttpClosing)
++            return;
++        // This is the winner of the race against normal complete_task. All
++        // subsequent ordinary callbacks and setup must refuse new operations.
++        m_deadlineExpired = true;
++        m_deadlineFiredMs = firedMs = DeadlineElapsedMsLocked();
++    }
++    std::fprintf(stderr, "Fruki wall deadline elapsed; cancelling WinHTTP request fired_ms=%lld source=timer\n", firedMs);
++    // The existing close machinery defers until all guarded API calls finish.
++    StartWinHttpClose();
++}
++
++WinHttpConnection::DeadlineCompletion WinHttpConnection::PrepareDeadlineCompletion()
++{
++    DeadlineCompletion completion{};
++    uint32_t platformError = 0;
++    long long firedMs = -1, drainedMs = -1, finalizeMs = -1;
++    {
++        win32_cs_autolock lock{&m_lock};
++        if (!m_deadlineExpired || !m_deadlineDrained)
++            return completion;
++        completion.async = m_asyncBlock;
++        m_asyncBlock = nullptr;
++        platformError = m_deadlinePlatformError;
++        firedMs = m_deadlineFiredMs;
++        drainedMs = m_deadlineDrainedMs;
++        finalizeMs = DeadlineElapsedMsLocked();
++        completion.providerCallback = std::move(m_connectionClosedCallback);
++        m_state = ConnectionState::Closed;
++    }
++    if (!completion.async) return completion;
++    StopDeadline();
++    // ERROR_TIMEOUT (1460) is OUR elapsed deadline. Platform error is the
++    // actual WinHTTP callback HRESULT (zero if no error event arrived).
++    std::fprintf(stderr, "Fruki wall deadline close confirmed; fired_ms=%lld drained_ms=%lld finalize_ms=%lld WinHTTP platform=0x%08x\n",
++        firedMs, drainedMs, finalizeMs, static_cast<unsigned>(platformError));
++    HCHttpCallResponseSetNetworkErrorCode(m_call, HRESULT_FROM_WIN32(ERROR_TIMEOUT), platformError);
++    // Publishing XAsyncComplete before deleting the connection could let
++    // fixture cleanup tear down HC singleton/hooks while this still owns
++    // buffers or the timer. The shared_ptr deleter publishes after deleting.
++    return completion;
++}
++#endif
+ void WinHttpConnection::complete_task(_In_ HRESULT translatedHR)
+ {
+     complete_task(translatedHR, translatedHR);
+@@ -655,14 +809,49 @@
+ void WinHttpConnection::complete_task(_In_ HRESULT translatedHR, uint32_t platformSpecificError)
+ {
+     XAsyncBlock* asyncBlock{ nullptr };
++#if defined(FRUKI_LOOPBACK_ONLY)
++    bool deadlineWon = false;
++    long long firedMs = -1;
++#endif
+     {
+         win32_cs_autolock autoCriticalSection(&m_lock);
++#if defined(FRUKI_LOOPBACK_ONLY)
++        // Cancellation has won; HANDLE_CLOSING (or the never-sent path)
++        // alone marks drain; the final owner publishes after deletion.
++        if (m_deadlineExpired)
++            return;
++        // Don't let a tardy OS timer wakeup turn a late response into success.
++        deadlineWon = m_asyncBlock && m_deadlineAt != std::chrono::steady_clock::time_point{} &&
++            std::chrono::steady_clock::now() >= m_deadlineAt;
++        if (deadlineWon)
++        {
++            m_deadlineExpired = true;
++            m_deadlineFiredMs = firedMs = DeadlineElapsedMsLocked();
++        }
++        else
++        {
++            asyncBlock = m_asyncBlock;
++            m_asyncBlock = nullptr;
++        }
++#else
+         asyncBlock = m_asyncBlock;
+         m_asyncBlock = nullptr;
+-    }
++#endif
++    }
++#if defined(FRUKI_LOOPBACK_ONLY)
++    if (deadlineWon)
++    {
++        std::fprintf(stderr, "Fruki wall deadline elapsed at terminal callback; closing request fired_ms=%lld source=late_terminal\n", firedMs);
++        StartWinHttpClose();
++        return;
++    }
++#endif
+ 
+     if (asyncBlock != nullptr)
+     {
++#if defined(FRUKI_LOOPBACK_ONLY)
++        StopDeadline();
++#endif
+         // WebSocket Connect XAyncProvider will pull connect result from m_call
+         HCHttpCallResponseSetNetworkErrorCode(m_call, translatedHR, platformSpecificError);
+ 
+@@ -1512,6 +1701,28 @@
+     }
+ 
+     WinHttpConnection* pRequestContext = callbackContext->winHttpConnection.get();
++#if defined(FRUKI_LOOPBACK_ONLY)
++    // Anchor across any synchronous close initiated by guard destruction.
++    auto self = statusCode != WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING ?
++        callbackContext->winHttpConnection : std::shared_ptr<WinHttpConnection>{};
++    // Do not acquire a setup guard for the terminal notification: this is the
++    // callback that reclaims context, closes the connect handle and completes
++    // cancellation. For every other callback protect ALL unlocked WinHTTP calls.
++    // Capturing REQUEST_ERROR while cancelling does not touch the WinHTTP handle.
++    if (statusCode == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR)
++    {
++        win32_cs_autolock lock{&pRequestContext->m_lock};
++        if (statusInfo)
++        {
++            const auto* result = static_cast<const WINHTTP_ASYNC_RESULT*>(statusInfo);
++            pRequestContext->m_deadlinePlatformError = HRESULT_FROM_WIN32(result->dwError);
++        }
++        if (pRequestContext->m_deadlineExpired) return;
++    }
++    WinHttpSetupGuard callbackGuard{pRequestContext, statusCode != WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING};
++    if (statusCode != WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING && !callbackGuard.Acquired())
++        return;
++#endif
+ 
+     try
+     {
+@@ -1659,8 +1870,25 @@
+                             pRequestContext->m_hConnection = nullptr;
+                         }
+ 
++#if defined(FRUKI_LOOPBACK_ONLY)
++                        if (pRequestContext->m_deadlineExpired)
++                        {
++                            // HANDLE_CLOSING is real drain proof. Remain Closing
++                            // until the final owning reference retires: Close() from
++                            // provider shutdown must register a waiter, not
++                            // announce completion and tear down globals early.
++                            pRequestContext->m_deadlineDrained = true;
++                            pRequestContext->m_deadlineDrainedMs = pRequestContext->DeadlineElapsedMsLocked();
++                        }
++                        else
++                        {
++                            connectionClosedCallback = std::move(pRequestContext->m_connectionClosedCallback);
++                            pRequestContext->m_state = ConnectionState::Closed;
++                        }
++#else
+                         connectionClosedCallback = std::move(pRequestContext->m_connectionClosedCallback);
+                         pRequestContext->m_state = ConnectionState::Closed;
++#endif
+                     }
+ 
+ #ifndef HC_NOWEBSOCKETS
+@@ -1674,7 +1902,16 @@
+                         pRequestContext->WebSocketCompleteEntireSendQueueWithError(E_ABORT);
+                     }
+ #endif
++#if defined(FRUKI_LOOPBACK_ONLY)
++                    // Free the callback-context allocation BEFORE the last
++                    // connection reference can invoke XAsyncComplete. Move
++                    // the reference out; its deleter may wake HC cleanup.
++                    auto closingOwner = std::move(callbackContext->winHttpConnection);
+                     reclaim.reset();
++                    closingOwner.reset();
++#else
++                    reclaim.reset();
++#endif
+ 
+                     if (connectionClosedCallback)
+                     {
+@@ -1882,8 +2119,22 @@
+                 m_hConnection = nullptr;
+             }
+ 
++#if defined(FRUKI_LOOPBACK_ONLY)
++            if (m_deadlineExpired)
++            {
++                m_deadlineDrained = true; // never sent; both handles released
++                m_deadlineDrainedMs = DeadlineElapsedMsLocked();
++                m_state = ConnectionState::WinHttpClosing;
++            }
++            else
++            {
++                m_state = ConnectionState::Closed;
++                connectionClosedCallback = std::move(m_connectionClosedCallback);
++            }
++#else
+             m_state = ConnectionState::Closed;
+             connectionClosedCallback = std::move(m_connectionClosedCallback);
++#endif
+             releasedSynchronously = true;
+         }
+         else
+@@ -1917,6 +2168,9 @@
+ {
+     win32_cs_autolock autoCriticalSection(&m_lock);
+ 
++#if defined(FRUKI_LOOPBACK_ONLY)
++    if (m_deadlineExpired) return false;
++#endif
+     if (m_winHttpCloseDeferred)
+     {
+         // A close landed on an enclosing setup scope. Do not start another WinHTTP call against a

@@ -52,8 +52,16 @@ void tempo_limite(fruki::Http& cliente, const std::string& base) {
     exigir(FAILED(r.erro_rede) || FAILED(r.resultado_async), "timeout nao detectado");
     exigir(r.status == 0 && r.tentativas == 1 && r.corpo.empty(), "timeout com resposta ou repeticao indevida");
     exigir(ms >= 500 && ms < 2750, "timeout fora do intervalo, que acaba antes da resposta de /slow");
-    exigir(r.erro_plataforma == 12002u || r.erro_plataforma == 0x80072EE2u, "o erro nao e ERROR_WINHTTP_TIMEOUT");
-    std::cout << "PASS timeout\n";
+    // Native timeout (12002) remains valid. Our elapsed wall deadline is
+    // ERROR_TIMEOUT (1460), not a fabricated WinHTTP timeout. The native
+    // cancellation callback can report OPERATION_CANCELLED (12017); zero means
+    // the handle drained without an error notification, not a native timeout.
+    const bool plataforma_timeout = r.erro_plataforma == 12002u || r.erro_plataforma == 0x80072EE2u;
+    const bool prazo_fruki = static_cast<std::uint32_t>(r.erro_rede) == 0x800705B4u &&
+        (r.erro_plataforma == 0u || r.erro_plataforma == 12017u || r.erro_plataforma == 0x80072EF1u || plataforma_timeout);
+    const bool prazo_nativo = plataforma_timeout && !prazo_fruki;
+    exigir(prazo_nativo || prazo_fruki, "o erro nao e prazo nativo nem cancelamento por deadline Fruki");
+    std::cout << "PASS timeout source=" << (prazo_fruki ? "fruki_deadline" : "native_winhttp") << '\n';
 }
 // Na `armadilha` ninguém pode bater: quem confere é o servidor. Tudo o que aqui
 // se passa à biblioteca aponta para este PC, mesmo que o guard falhasse.

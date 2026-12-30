@@ -183,7 +183,12 @@ impl Imagem {
         if !im.secoes.iter().any(|s| s.executa && (s.rva..s.rva + s.tamanho).contains(&im.entrada)) {
             return Err(Erro::Formato("ponto de entrada fora do código"));
         }
-        if !cabe(im.excecoes.0, im.excecoes.1) || !im.excecoes.1.is_multiple_of(12) {
+        // O PE32+ exige RUNTIME_FUNCTION alinhado a DWORD. Em mapa.rs a
+        // tabela vira uma fatia desse tipo antes de RtlAddFunctionTable.
+        if !cabe(im.excecoes.0, im.excecoes.1)
+            || !im.excecoes.0.is_multiple_of(4)
+            || !im.excecoes.1.is_multiple_of(12)
+        {
             return Err(Erro::Formato("tabela de exceções"));
         }
         let adiada = dir(13)?;
@@ -548,6 +553,21 @@ pub(crate) mod testes {
         im.montar(MODULO, &mut m).unwrap();
         im.relocacoes.1 -= 1;
         assert!(im.relocar(&mut m, im.base + 0x10000).is_err());
+    }
+
+    #[test]
+    fn excecoes_desalinhadas_sao_recusadas_na_leitura() {
+        let im = Imagem::ler(MODULO).unwrap();
+        let (rva, tam) = im.excecoes;
+        assert!(rva >= 4 && rva.is_multiple_of(4) && tam != 0);
+        assert!(rva + tam <= im.tamanho);
+        let pe = u32_em(MODULO, 0x3c, "").unwrap() as usize;
+        let dir = pe + 24 + 112 + 3 * 8;
+        for d in 1..4 {
+            let mut b = MODULO.to_vec();
+            trocar(&mut b, &[(dir, rva - d)]);
+            assert_eq!(Imagem::ler(&b).map(drop), Err(Erro::Formato("tabela de exceções")));
+        }
     }
 
     #[test]

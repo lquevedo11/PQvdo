@@ -55,3 +55,23 @@ Nasce do commit `4a8e882` da `fruki-core-original`, com o núcleo inteiro em `nu
     git diff --stat a62dc29^{tree} HEAD:nucleo
 
 Para trazer uma versão nova do núcleo: `git merge -X subtree=nucleo <commit>`.
+
+## Áudio host (opt-in, ainda sem entrada do runtime)
+A feature `audio-host` do `fruki-core` disponibiliza a API segura
+`fruki_core::fruki_audio`; a feature de mesmo nome do app Windows propaga essa
+escolha. Sem a feature não há dependência nativa, não se executa o build.rs do
+áudio nem se precisa de Opus/CRT adicional. A biblioteca independente
+`audio-host/rust` continua fora do workspace padrão; requer o patch Rust
+host e a revisão da XAPU. O app não liga imports PE a esse código nem chama
+o decoder automaticamente: não existe entrada de áudio comprovada no runtime.
+
+Com o arquivo estático próprio construído como indica `audio-host/rust/README.md`
+e Opus 1.5.2 da fonte pública fixada, Linux:
+```sh
+FRUKI_AUDIO_LIB_DIR=/caminho/lib-linux cargo test --locked -p fruki-core --features audio-host --test audio_host
+```
+No alvo Windows x64, use CRT estático compatível, SDK/CRT autorizados e
+`FRUKI_AUDIO_LIB_DIR` apontando para a biblioteca x64; a prova pode ser
+compilada com `--target x86_64-pc-windows-msvc --no-run`, sem executá-la.
+A feature não é um decoder Bink, não promete playback e não comprova
+compatibilidade Xbox ou jogo.

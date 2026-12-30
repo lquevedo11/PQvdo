@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Apenas disponibiliza a interface no core; ainda não há consumidor no app.
+audio-host = ["fruki-core/audio-host"]
+
 [target.'cfg(windows)'.dependencies]
 fruki-contrato.workspace = true
 fruki-core.workspace = true
