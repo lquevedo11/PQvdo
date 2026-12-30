@@ -54,6 +54,8 @@ Nasce do commit `4a8e882` da `fruki-core-original`, com o núcleo inteiro em `nu
 
     git diff --stat a62dc29^{tree} HEAD:nucleo
 
+Desde a entrega 0853 aparecem também a opção `audio-host` (`Cargo.toml`, `lib.rs`) e `tests/audio_host.rs`.
+
 Para trazer uma versão nova do núcleo: `git merge -X subtree=nucleo <commit>`.
 
 ## Áudio host (opt-in, ainda sem entrada do runtime)
@@ -75,3 +77,9 @@ No alvo Windows x64, use CRT estático compatível, SDK/CRT autorizados e
 compilada com `--target x86_64-pc-windows-msvc --no-run`, sem executá-la.
 A feature não é um decoder Bink, não promete playback e não comprova
 compatibilidade Xbox ou jogo.
+
+A pasta do Opus que o `build-host.sh` pede sai do tarball oficial com
+`audio-host/construir-opus.sh linux|win64 <opus-1.5.2.tar.gz> <pasta nova>`.
+
+Em 30/12/2026, feito assim: core com áudio 1/1 e fronteira Rust 3/3, em Linux e no
+Windows x64 por Wine; `fruki.exe` com a opção compila. Windows real, não.
