@@ -6,7 +6,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use fruki_carregador::{Erro, Imagem, Nome};
+use fruki_carregador::{Imagem, Nome};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use crate::conferir::{do_sistema, sair};
@@ -59,16 +59,20 @@ fn pasta_do_sistema() -> Result<PathBuf, String> {
 pub fn rodar(exe: &Path, com_nomes: bool) -> ExitCode {
     let feito = || -> Result<(), String> {
         let b = std::fs::read(exe).map_err(|e| e.to_string())?;
-        let nomes = Imagem::ler(&b).and_then(|im| im.dependencias(&b)).map_err(|e| match e {
-            Erro::ImportacoesAdiadas(n) if !com_nomes => format!("o módulo tem importação adiada, que não é suportada: {} símbolos", n.len()),
-            e => e.to_string(),
-        })?;
+        let im = Imagem::ler(&b).map_err(|e| e.to_string())?;
+        let nomes = im.dependencias(&b).map_err(|e| e.to_string())?;
         let pasta = pasta_do_sistema()?;
         println!("{} bibliotecas declaradas", nomes.len());
         for (grupo, n) in GRUPOS.iter().zip(separar(nomes, pergunta()?, |n| pasta.join(n).is_file())) {
             println!("{:5} {grupo}", n.len());
             if com_nomes {
                 n.iter().for_each(|n| println!("        {n}"));
+            }
+        }
+        if !im.adiadas.is_empty() {
+            println!("{:5} funções adiadas, que o programa só procura quando as chama", im.adiadas.len());
+            if com_nomes {
+                im.adiadas.iter().for_each(|n| println!("        {n}"));
             }
         }
         println!("Presença não prova função, ordinal nem ABI. O arquivo só foi lido, e nenhuma foi carregada para isto.");

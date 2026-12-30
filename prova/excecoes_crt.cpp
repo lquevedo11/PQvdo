@@ -1,7 +1,7 @@
-// O limite de hoje: `throw` de C++. À mão, como `prova/tls_crt.cpp`:
+// `throw` de C++ com a CRT estática; com `-MD` a Fruki para e diz o limite. À mão, como `prova/tls_crt.cpp`:
 //   clang-cl -nologo -O2 -MT -EHsc prova/excecoes_crt.cpp -Fe:excecoes_crt.exe
 //   excecoes_crt.exe                        -> "__except: 1" e "catch: 1", código 0
-//   fruki.exe programa excecoes_crt.exe     -> "__except: 1" e o ERRO que diz o limite
+//   fruki.exe programa excecoes_crt.exe     -> o mesmo
 #include <windows.h>
 #include <stdio.h>
 #include <stdexcept>

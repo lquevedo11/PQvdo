@@ -19,7 +19,7 @@ impl fmt::Display for Erro {
         match self {
             Self::Formato(o) => write!(f, "módulo malformado: {o}"),
             Self::SemSuporte(o) => write!(f, "módulo pede o que ainda não existe aqui: {o}"),
-            Self::ImportacoesAdiadas(n) => write!(f, "módulo recusado: importação adiada ainda não suportada ({} símbolos no diretório PE): {}", n.len(), n.join(", ")),
+            Self::ImportacoesAdiadas(n) => write!(f, "módulo recusado: importação adiada, e quem o carrega não responde por GetProcAddress ({} símbolos no diretório PE): {}", n.len(), n.join(", ")),
             Self::Faltando(n) => write!(f, "{} importações sem dono: {}", n.len(), n.join(", ")),
             Self::Sistema(o) => write!(f, "o sistema recusou: {o}"),
         }
@@ -74,6 +74,8 @@ pub struct Imagem {
     pub excecoes: (u32, u32),
     pub tls: Option<Tls>,
     relocacoes: (u32, u32),
+    /// O que o programa só procura quando chama, `dll!nome`.
+    pub adiadas: Vec<String>,
 }
 
 fn bytes<const N: usize>(b: &[u8], em: usize, o: &'static str) -> Res<[u8; N]> {
@@ -153,6 +155,7 @@ impl Imagem {
             secoes,
             importacoes: dir(1)?,
             excecoes: dir(3)?,
+            adiadas: Vec::new(),
             tls: None,
             relocacoes: dir(5)?,
         };
@@ -193,9 +196,7 @@ impl Imagem {
         }
         let adiada = dir(13)?;
         if adiada != (0, 0) {
-            // Diagnóstico somente dos bytes do arquivo. O módulo NÃO passa
-            // por `ler` e, portanto, nunca chega à alocação executável.
-            return Err(Erro::ImportacoesAdiadas(im.diagnosticar_adiadas(b, adiada)?));
+            im.adiadas = im.ler_adiadas(b, adiada)?;
         }
         im.tls = im.ler_tls(b, dir(9)?)?;
         Ok(im)
@@ -304,8 +305,8 @@ impl Imagem {
 
     /// PE Format da Microsoft, "Delay-Load Directory Table", atributos
     /// RvaBased, e "Import Lookup Table" PE32+. Sem resolver nenhuma função,
-    /// sem aceitar VAs legados, sem chamar o helper de delay-load.
-    fn diagnosticar_adiadas(&self, b: &[u8], dir: (u32, u32)) -> Res<Vec<String>> {
+    /// sem aceitar VAs legados: quem as resolve é o próprio programa, com `LoadLibrary` e `GetProcAddress`.
+    fn ler_adiadas(&self, b: &[u8], dir: (u32, u32)) -> Res<Vec<String>> {
         const O: &str = "tabela de importação adiada";
         const LIMITE: usize = 1024; // Limite explícito do diagnóstico, não do PE.
         const EXCESSO: &str = "importação adiada: inventário acima do limite de diagnóstico";
@@ -337,6 +338,10 @@ impl Imagem {
             let int = u32_em(d, 16, O)?;
             let bound = u32_em(d, 20, O)?;
             let unload = u32_em(d, 24, O)?;
+            if u32_em(d, 28, O)? != 0 {
+                // O programa usaria os endereços guardados no arquivo, sem perguntar a ninguém.
+                return Err(Erro::SemSuporte("importação adiada já amarrada a uma DLL"));
+            }
             if [dll_rva, handle, iat, int].contains(&0) || !self.faixa_na_imagem(handle, 8) {
                 return Err(Erro::Formato(O));
             }
@@ -651,8 +656,8 @@ pub(crate) mod testes {
     fn diagnostico_adiado_lista_nomes_e_ordinal_sem_aceitar_modulo() {
         let mut b = arquivo_adiadas();
         let r = vec!["fixture.dll!Dia".to_owned(), "fixture.dll!#7".to_owned()];
-        assert_eq!(Imagem::ler(&b).map(drop), Err(Erro::ImportacoesAdiadas(r.clone())));
-        let msg = Imagem::ler(&b).unwrap_err().to_string();
+        assert_eq!(Imagem::ler(&b).unwrap().adiadas, r);
+        let msg = Erro::ImportacoesAdiadas(r.clone()).to_string();
         assert!(msg.contains("módulo recusado"), "{msg}");
         assert!(r.iter().all(|n| msg.contains(n)));
         // Mesma fixture com segundo descritor legítimo, terminador deslocado.
@@ -662,10 +667,10 @@ pub(crate) mod testes {
         b[0x4a0..0x4a0+10].copy_from_slice(b"Outra.DLL\0");
         let mut esperado = r;
         esperado.extend(["outra.dll!Dia".to_owned(), "outra.dll!#7".to_owned()]);
-        assert_eq!(Imagem::ler(&b).map(drop), Err(Erro::ImportacoesAdiadas(esperado)));
+        assert_eq!(Imagem::ler(&b).unwrap().adiadas, esperado);
         // Ausência genuína de diretório é diferente de presença não suportada.
         trocar(&mut b, &[(AD_DIR, 0), (AD_DIR+4, 0)]);
-        assert!(Imagem::ler(&b).is_ok());
+        assert!(Imagem::ler(&b).unwrap().adiadas.is_empty());
     }
 
     #[test]
@@ -696,6 +701,8 @@ pub(crate) mod testes {
         let mut b = arquivo_adiadas();
         trocar(&mut b, &[(AD_DESC, 0)]);
         assert_eq!(Imagem::ler(&b).map(drop), Err(Erro::SemSuporte("importação adiada com VAs legados")));
+        trocar(&mut b, &[(AD_DESC, 1), (AD_DESC+28, 1)]);
+        assert_eq!(Imagem::ler(&b).map(drop), Err(Erro::SemSuporte("importação adiada já amarrada a uma DLL")));
         let mut b = arquivo_adiadas();
         trocar(&mut b, &[(AD_DESC+16, 0x2bf8)]);
         b[0xff8..].copy_from_slice(&0x8000_0000_0000_0007u64.to_le_bytes());
@@ -708,10 +715,10 @@ pub(crate) mod testes {
     #[test]
     fn diagnostico_adiado_nao_aloca_tamanho_declarado_e_exige_terminador() {
         // 4 GiB – 1 de SizeOfImage não tornam o arquivo maior. Ler o
-        // diretório (sempre recusado) deve continuar a usar só os bytes reais.
+        // diretório deve continuar a usar só os bytes reais.
         let mut b = arquivo_adiadas();
         trocar(&mut b, &[(AD_OP+56, u32::MAX)]);
-        assert!(matches!(Imagem::ler(&b), Err(Erro::ImportacoesAdiadas(_))));
+        assert_eq!(Imagem::ler(&b).unwrap().adiadas.len(), 2);
         for tam in 0..b.len() {
             assert!(Imagem::ler(&b[..tam]).is_err());
         }

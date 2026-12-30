@@ -76,7 +76,7 @@ Nada disto foi pedido nem recebido. Enquanto a coluna do meio estiver vazia, a i
 | Entregável, com A assinado | Vem de | Para quê |
 |---|---|---|
 | 1. O programa do Xbox sem proteção, na forma que o Windows carregue sozinho e chamando a Fruki por ligação comum | titular, que tem o fonte | tira do caminho o pacote, o carregador e o limite das exceções de C++ |
-| 1b. Se não der: um módulo PE x64 com relocações, sem importação adiada, com o TLS nos [limites](INTERFACES.md#tls-do-módulo) e sem `throw` | titular | o que o carregador de hoje aceita |
+| 1b. Se não der: um módulo PE x64 com relocações, com o TLS nos [limites](INTERFACES.md#tls-do-módulo) e com a CRT estática, se usar `throw` | titular | o que o carregador de hoje aceita |
 | 2. Os shaders em HLSL ou DXIL, com as assinaturas de raiz | titular | o Direct3D do PC não aceita os do console |
 | 3. A lista das bibliotecas do console que o programa usa, e para quê | titular | saber o tamanho do trabalho antes de prometer |
 | 4. Um trecho pequeno que rode sozinho e a imagem certa dele | titular | dizer "certo" com base em alguma coisa |
@@ -91,11 +91,9 @@ Só o carregador. Serve a programas de PC já, e qualquer módulo que venha a se
 | Passo | Estado de hoje | Como | Pronto quando |
 |---|---|---|---|
 | **2.1 Variáveis por thread (TLS)** | **feito**, com limites; provado num Windows 11 | [INTERFACES.md](INTERFACES.md#tls-do-módulo) | pronto |
-| **2.2 Exceções** | as estruturadas, **feitas, por software**; as de C++, **impedidas** | [INTERFACES.md](INTERFACES.md#exceções-do-módulo) | as de C++, só com uma via documentada ou com o programa carregado pelo próprio Windows |
+| **2.2 Exceções** | **feitas, por software**, menos o `throw` com a CRT em DLL | [INTERFACES.md](INTERFACES.md#exceções-do-módulo) | a CRT em DLL, só com uma via documentada ou com o programa carregado pelo próprio Windows |
 
-O 2.2 fecha o que a documentação pública dá ao carregador. As exceções de C++ passam a ser mais um motivo para pedir ao titular uma versão que o Windows carregue sozinho.
-
-Importação adiada continua recusada com os nomes. `GetProcAddress` e a identidade do módulo ficam para quando um programa autorizado pedir.
+Importação adiada, `GetProcAddress` e a identidade do programa estão [feitos](INTERFACES.md#o-que-o-programa-pergunta-sobre-si). Isto serve a programas de PC: nada disto toca no que [bloqueia o Xbox](INTERFACES.md#o-bloqueio-que-permanece).
 
 ## 3. O que não fazer
 

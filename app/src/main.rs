@@ -13,6 +13,8 @@ mod diagnostico;
 #[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
+mod identidade;
+#[cfg(windows)]
 mod ensaio;
 #[cfg(windows)]
 mod enviar;

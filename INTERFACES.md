@@ -28,7 +28,7 @@ O que já roda pela Fruki, sem mudar o programa: exemplos oficiais de [DirectX-G
 | Traçado de raios (objetos de estado), sampler feedback, metacomandos, sessão protegida, sessão de cache de shader, `ID3D12Device11` em diante, listas `9` em diante | documentação do Direct3D 12 e as especificações em [DirectX-Specs](https://github.com/microsoft/DirectX-Specs) | recusado: interface com `E_NOINTERFACE`, método com `E_NOTIMPL`, e a consulta de recursos diz que não tem |
 | Malhas (`DispatchMesh`) e taxa de sombreamento | idem | repassadas ao sistema; **nenhum programa de prova as desenhou** |
 | Shaders DXIL | [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler) | o sistema já aceita; a Fruki só repassa |
-| TLS, importação adiada e `GetProcAddress` do módulo | [PE Format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#delay-load-import-tables-image-only) | TLS **operacional**, um módulo por vez ([abaixo](#tls-do-módulo)). Importação adiada continua recusada. O diagnóstico de importação adiada RVA-based agora lista os símbolos presentes no diretório PE de forma estática, sem mapear o módulo nem resolver símbolos. `GetProcAddress` do módulo continua faltando. Pôr DLLs nossas ao lado do programa está fora do projeto |
+| TLS, importação adiada, `GetProcAddress` e identidade do programa | [PE Format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#delay-load-import-tables-image-only) | **operacionais**, com um módulo por vez: [TLS](#tls-do-módulo), [o resto](#o-que-o-programa-pergunta-sobre-si). Falta o `GetProcAddress` do que o próprio programa exporta |
 | Camada de depuração (`D3D12GetDebugInterface`) | [documentação pública](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-d3d12getdebuginterface) | controladores de configuração de Debug e DRED do sistema; detalhes abaixo |
 | `DXGIGetDebugInterface1` | documentação pública do DXGI | recusado com o nome |
 | `XGameSave`, os salvos | [docs.xbox.com](https://docs.xbox.com/reference/system/xgamesave/xgamesave_members) | [`salvos/`](salvos/README.md): pronta para quem compila a fonte; um programa já compilado ainda não chega nela |
@@ -49,13 +49,25 @@ Isso não expõe ainda `ID3D12InfoQueue` ou `ID3D12DeviceRemovedExtendedData` no
 
 Para que serve hoje: um programa compilado em modo de depuração importa essa função, e sem ela nem abria. O HelloTriangle oficial, compilado com `_DEBUG`, parava em `d3d12.dll!#102`; agora desenha a tela inteira igual à do sistema, por software e sem as SDK Layers.
 
-### Diagnóstico de importação adiada de PC
+### Importação adiada de PC
 
-O caminho de erro de `Imagem::ler` examina o diretório 13 de PE32+ se existir. Valida limites de bytes efetivos por seção (sem materializar `SizeOfImage`), atributos RVA-based, descritor/INT terminados em zero, nomes e ordinais, e verifica que os campos de armazenamento referenciam faixas da imagem. Atributos VA legados e diretórios que ultrapassam 1024 descritores/símbolos ou nomes de 256 bytes são recusados sem alegar compatibilidade. Uma tabela malformada dá erro de formato. Uma tabela lida dá erro de função **ainda não suportada**, com inventário `dll!nome` e `dll!#ordinal`.
+`Imagem::ler` lê o diretório 13 só do arquivo e confere limites, nomes e ordinais. Quem liga as funções é o [próprio programa](https://learn.microsoft.com/en-us/cpp/build/reference/understanding-the-helper-function), na primeira chamada, com `LoadLibrary` e `GetProcAddress`; por isso só é aceita por quem responde também pelo `GetProcAddress`, como `fruki programa`. Os outros continuam a recusar antes de haver memória, com os nomes. Recusados sempre: endereços VA legados, mais de 1024 funções e a tabela já amarrada a uma DLL (`/BIND`), que daria ao programa os endereços do sistema sem perguntar.
 
-A análise não comprova que o PE seja executável: não executa o delay-load helper, não altera IAT, não grava o handle, não carrega DLLs, não interpreta unload/bound imports e não supera TLS, proteção ou contratos de console. Mantém a recusa antes de qualquer mapeamento pelo carregador. Foi exercitada com cabeçalhos/descritores inventados exclusivamente para teste, sem carregar módulos de jogo. O aplicativo `programa` apenas transmite o erro do carregador.
+## O que o programa pergunta sobre si
 
-Que a recusa vem antes de haver memória está em teste (`carregador/src/mapa.rs`): com a tabela, a reserva não é pedida; sem ela, o mesmo arquivo chega lá. À parte, um EXE nosso compilado com `/DELAYLOAD` deu a mesma lista do `llvm-readobj` e não rodou; o mesmo fonte sem a opção rodou.
+O Windows só conhece o `fruki.exe`. As respostas abaixo são nossas nas chamadas que o programa importa ou procura; as outras seguem para o Windows.
+
+| Função | Resposta |
+|---|---|
+| `GetProcAddress` | a mesma que a tabela de importação daria. Antes, um programa que procurasse o `D3D12CreateDevice` assim recebia o do sistema, **sem aviso** |
+| `GetModuleHandle(NULL)`, `GetModuleHandleEx` sem nome | a base do programa, e com ela os recursos dele |
+| `GetModuleFileName(NULL)` | o caminho do programa: ele acha o que está ao lado de si |
+| `GetCommandLine` | só o programa, entre aspas |
+| `RtlPcToFileHeader` | a base do programa, para um endereço dele ([porquê](#exceções-do-módulo)) |
+
+Não cobre o que uma DLL pergunta por ele: com a CRT em DLL, `argv` e `_pgmptr` ainda são os do `fruki.exe`. `GetModuleHandleEx` por endereço continua com o Windows, que não o acha: quem pergunta assim costuma devolver a alça a ele. Uma DLL que não seja do sistema é procurada ao lado do `fruki.exe`, e o D3D12 que ela pedir é o do Windows.
+
+`prova/programa.cpp` faz 14 perguntas destas e dá 1 em todas quando carregado. Sozinho no Wine dá 13: ali o corte do nome não marca o erro que a folha manda. **Falta** o Windows real, sobretudo os recursos: a folha não diz que `FindResource` aceite uma imagem que o Windows não carregou.
 
 ## Dependências de um executável
 
@@ -121,15 +133,15 @@ Provado com módulos nossos, por software e num Windows de verdade: `carregador/
 | O que o programa faz | Resultado, por software |
 |---|---|
 | `__try`, `__except`, `__finally`, falta de página, `RaiseException`, em qualquer thread | **operacional**: a tabela de desempilhamento chega ao Windows por [`RtlAddFunctionTable`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtladdfunctiontable), feita para código que não veio do carregador dele |
-| `throw` de C++, com a CRT estática ou em DLL | **para com `ERRO` e o motivo**, código 1 |
-| `std::thread`, ou o que mais traga o `exception_ptr`, com a CRT estática que temos | **para igual, antes do `main`**: a biblioteca faz a mesma pergunta ao preparar as variáveis globais |
+| `throw` de C++, `exception_ptr` e `std::thread`, com a CRT estática | **operacional**, por software, também antes do `main` e entre threads |
+| `throw` com a CRT em DLL | **para com `ERRO` e o motivo**, código 1 |
 | `std::thread` com a CRT em DLL | funciona, se nada for lançado |
 
-A pergunta é [`RtlPcToFileHeader`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlpctofileheader): de que módulo é este endereço. O `throw` soma a base que volta aos endereços do tipo lançado. Pelo contrato, ela procura entre os módulos mapeados no processo; na prática, só entre os que o Windows carregou, e para um nosso volta nulo. **Não achamos função pública que apresente um módulo ao Windows.** `LoadLibraryEx` [não liga as importações de um executável](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw). Sobram inventar a resposta ou mexer nas listas internas do carregador, e a Fruki não faz nenhuma das duas: repassa a resposta do sistema e, quando ela é nula para um endereço do programa, para ali. Antes ele morria calado.
+A pergunta é [`RtlPcToFileHeader`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlpctofileheader), "the base address of the image that contains the specified PC value". O `throw` soma a base que volta aos endereços do tipo lançado. O Windows só procura entre os módulos que ele carregou, e para o programa volta nulo. Até 30/12/2026 a Fruki parava ali. Agora responde a base, porque é a verdade: o programa é uma imagem mapeada no processo, e o endereço está nela. As listas internas do Windows não são tocadas, e para outro endereço a resposta é a dele.
 
-O que resolveria: uma função que a Microsoft documente; ou o próprio Windows carregar o programa, compilado para chamar a Fruki por quem tem o fonte dele.
+Com a CRT em DLL a pergunta sai de dentro da DLL e não passa por nós. Lançar no lugar dela exigiria um valor que a Microsoft [mostra mas chama de interno](https://devblogs.microsoft.com/oldnewthing/20100730-00/?p=13273), e a Fruki não o faz.
 
-Provado com `carregador/tests/excecoes.rs` e, à mão, `prova/excecoes_crt.cpp`; os dois também rodam sozinhos, como controle. Não provado: apanhar no programa uma exceção lançada dentro de uma DLL do sistema.
+Provado com `carregador/tests/excecoes.rs` e, à mão, `prova/excecoes_crt.cpp` e `prova/programa.cpp`; todos também rodam sozinhos, como controle. Não provado: apanhar no programa uma exceção lançada dentro de uma DLL do sistema.
 
 ## Não tem fonte pública
 
@@ -153,7 +165,7 @@ Nada do que a Fruki oferece muda isto: `ID3D12Device10`, listas novas, `Fence1`,
 3. as chamadas gráficas seguem o `d3d12_xs.h`, que não é público: sem ele não se sabe em que tabelas e estruturas diferem das do `d3d12.h`, e responder com as de PC seria chute;
 4. shader já compilado para a placa do console não entra: o Direct3D do PC só aceita DXIL e DXBC. Se os do jogo vêm assim, não se sabe.
 
-Os quatro têm a mesma saída legítima, a de baixo. Num jogo **de PC** nenhum existe; ali o que falta é o carregador (exceções de C++, importação adiada, `GetProcAddress`), e quem carrega um programa protegido tem de ser o Windows, não a Fruki.
+Os quatro têm a mesma saída legítima, a de baixo. Num jogo **de PC** nenhum existe; ali o que falta ao carregador é pouco (`throw` com a CRT em DLL, as DLLs do próprio programa), e quem carrega um programa protegido tem de ser o Windows, não a Fruki.
 
 ## O que destrava
 

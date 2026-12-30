@@ -34,7 +34,8 @@ Com as ferramentas da tabela, o mesmo commit dá o mesmo `fruki.exe`, byte a byt
 | `cd video && cargo test --release --locked` | 4 testes passam, em qualquer sistema |
 | `python3 http/construir-linux.py <libHttpClient> <saída>` | nove `PASS` e `FRUKI_HTTP_LOOPBACK_OK` ([Windows](http/TESTE.md)) |
 | `fruki.exe dependencias gerado/tls.bin nomes` | `kernel32.dll` presente, `prova.dll` não comprovada, código 0 |
-| `fruki.exe programa excecoes_crt.exe`, feito como diz `prova/excecoes_crt.cpp` | `__except: 1`, depois `ERRO` com o limite, código 1 |
+| `fruki.exe programa excecoes_crt.exe`, feito como diz `prova/excecoes_crt.cpp` | `__except: 1` e `catch: 1`, código 0 |
+| `fruki.exe programa programa.exe`, feito como diz `prova/programa.cpp` | 14 linhas com `1`, código 0 |
 | `fruki.exe programa tls_crt.exe`, feito como diz `prova/tls_crt.cpp` | `161 threads, 160 destrutores, 0 erros`, código 0 |
 | `fruki.exe programa efeitos.exe efeitos <pasta>`, feito como diz `prova/efeitos.cpp`, com o [`Kits/FidelityFX` do commit `7539ae8`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX) (2.4.0); a pasta é o `signedbin` | `CERTO`, código 0, e as mesmas somas do `efeitos.exe` sozinho |
 | `fruki.exe conferir saida` | última linha `CERTO`, código 0 |

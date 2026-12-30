@@ -39,12 +39,21 @@ pub struct Modulo {
 impl Modulo {
     pub fn carregar(arquivo: &[u8], dono: impl FnMut(&str, Nome) -> Option<u64>) -> Result<Self, Erro> {
         // SAFETY: uma reserva nova, sem endereço pedido.
-        Self::com(arquivo, dono, |n| unsafe { VirtualAlloc(None, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) })
+        Self::com(arquivo, false, dono, |n| unsafe { VirtualAlloc(None, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) })
+    }
+
+    /// Aceita importação adiada: `dono` tem de responder também por `GetProcAddress`, que é por onde o programa as liga.
+    pub fn carregar_com_adiadas(arquivo: &[u8], dono: impl FnMut(&str, Nome) -> Option<u64>) -> Result<Self, Erro> {
+        // SAFETY: como acima.
+        Self::com(arquivo, true, dono, |n| unsafe { VirtualAlloc(None, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) })
     }
 
     /// `reservar` dá `n` bytes de `VirtualAlloc`, zerados, ou nulo.
-    fn com(arquivo: &[u8], dono: impl FnMut(&str, Nome) -> Option<u64>, reservar: impl FnOnce(usize) -> *mut c_void) -> Result<Self, Erro> {
+    fn com(arquivo: &[u8], adiadas: bool, dono: impl FnMut(&str, Nome) -> Option<u64>, reservar: impl FnOnce(usize) -> *mut c_void) -> Result<Self, Erro> {
         let im = Imagem::ler(arquivo)?;
+        if !adiadas && !im.adiadas.is_empty() {
+            return Err(Erro::ImportacoesAdiadas(im.adiadas));
+        }
         let vaga = im.tls.map(Vaga::pedir).transpose()?;
         let base = reservar(im.tamanho as usize);
         if base.is_null() {
@@ -125,12 +134,12 @@ mod testes {
     #[test]
     fn importacao_adiada_e_recusada_antes_de_haver_memoria() {
         let mut b = arquivo_adiadas();
-        let r = Modulo::com(&b, |_, _| panic!("procurou uma função"), |_| panic!("reservou memória"));
+        let r = Modulo::com(&b, false, |_, _| panic!("procurou uma função"), |_| panic!("reservou memória"));
         assert!(matches!(r.map(drop), Err(Erro::ImportacoesAdiadas(n)) if n == ["fixture.dll!Dia", "fixture.dll!#7"]));
         // O mesmo arquivo sem o diretório chega à reserva: é ele que o segura.
         b[AD_DIR..AD_DIR + 8].fill(0);
         let mut pedido = 0;
-        let r = Modulo::com(&b, |_, _| None, |n| {
+        let r = Modulo::com(&b, false, |_, _| None, |n| {
             pedido = n;
             std::ptr::null_mut()
         });
