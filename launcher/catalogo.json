@@ -49,6 +49,13 @@
       "tamanho_bytes": 31566406,
       "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/main/launcher/PadreQuevedo-1.2.6.exe",
       "git_blob_sha1": "004528c5f91979911e09596e24dc64bef1101c8f"
+    },
+    {
+      "versao": "1.2.7",
+      "arquivo": "PadreQuevedo-1.2.7.exe",
+      "tamanho_bytes": 31633990,
+      "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/main/launcher/PadreQuevedo-1.2.7.exe",
+      "git_blob_sha1": "a08505f8d0c991ec3f17268a704bb335ff349050"
     }
   ],
   "versoes": [
