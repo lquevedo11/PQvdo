@@ -56,6 +56,13 @@
       "tamanho_bytes": 31633990,
       "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/main/launcher/PadreQuevedo-1.2.7.exe",
       "git_blob_sha1": "a08505f8d0c991ec3f17268a704bb335ff349050"
+    },
+    {
+      "versao": "1.2.8",
+      "arquivo": "PadreQuevedo-1.2.8.exe",
+      "tamanho_bytes": 31640646,
+      "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/main/launcher/PadreQuevedo-1.2.8.exe",
+      "git_blob_sha1": "04d16a1fe0f3a7c0dfb063e3224337d168fe9af1"
     }
   ],
   "versoes": [
@@ -213,6 +220,19 @@
           "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/polar-0.3.7/programas/Polar-0.3.7-ryzen.zip",
           "git_blob_sha1": "ce575160c83cffe204ac836d1a12eeb56f7ae410"
         }
+      }
+    }
+  ],
+  "fruki": [
+    {
+      "versao": "1.0.3",
+      "ramo": "fruki-native-1.0.3",
+      "pacote": {
+        "arquivo": "Fruki-1.0.3.zip",
+        "tamanho_bytes": 32333299,
+        "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/fruki-native-1.0.3/programas/Fruki-1.0.3.zip",
+        "git_blob_sha1": "b9f228b56a0fa9b1760d0f62962c0d00c6fc6be9",
+        "sha256": "a50ea28b2f2e1a1d133ed1e833bcf236a39caec6f98fa22281247a58034c600e"
       }
     }
   ]
