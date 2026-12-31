@@ -1,0 +1,58 @@
+# A scene: one step a line, run in order once the world is up (the player ped exists and the world has run a few
+# seconds). Ported from PengVIn (GPL-3, config/scenes/downtown.txt); the steps and their grammar are its.
+#   go NAME X Y Z [HEADING|-]   the engine's teleport there (Z at the feet, or air / air:H), then a wait until the place has loaded
+#                               and the picture's camera is there: it stays where the save was loaded until the player first moves, so
+#                               the player is walked until it follows, then put back on the spot; a camera left behind loses the run.
+#                               With a heading the camera is put straight behind the player
+#   camera X Y Z PITCH HEADING [FIELD-OF-VIEW]
+#                               pictures from a camera of the scene's own there (degrees; heading 0 is north, 90 west; field of view 50)
+#                               until the next `go` or `camera off`: the same view in every run, for comparing two builds
+#   glide X Y Z PITCH HEADING   that camera goes so far with every tick from now on, also while a picture is taken, until the next `camera`
+#   clock H:MM                  the world clock
+#   weather NAME                a weather by the title's name, like am_sunny, or by its number, like 0x614a1f91
+#   wait SECONDS                nothing for that long
+#   ready SECONDS               until the PC renderer has every pipeline it asked for, at most that long
+#   measure NAME SECONDS        how many frames a second those seconds have (1 to 60), in the log
+#   shot NAME                   a frame shown from now on, written in full size to NAME.png in the shots folder
+#   freeze [on|off]             stands the world still (time and wind stopped, the frame still drawn) or lets it run; it waits for a save
+#                               the title is writing
+#   player hide|show            hides the player, whose idle pose differs run to run
+#   key NAME [TIMES]            presses a key as the player would (up, down, left, right, enter, escape, tab, pageup, pagedown, delete, f9,
+#                               f10): for the panels over the picture, which alone hear of it while a scene runs
+#   set KEY VALUE               one of the settings of settings.ini gets another value while the title runs; the file stays as it is
+#   explode X Y Z [COUNT [SCALE [KIND]]]
+#                               so many explosions at once (1 to 16; the first there, the others 5 m around it), so many times as strong
+#                               (1; 0.1 to 10), of the title's kind of that number (55, the trainer's; 0 to 55, what the others look like is not
+#                               known here). Cars and people there are hurt: the scene is refused unless the data folder (FRUKI_MOTOR_DATA_DIR) holds a
+#                               file named test-copy.txt, which says that nobody plays on its saves
+#   flight X Y [METRES [PART]]  until the bench kit's flight is so near to there (20), in that part of its route or in any; ten minutes at most. Only
+#                               in a build with the feature bench-remote. In such a flight the scene leaves the stick alone; no `go` or `camera`
+#   menu SECONDS                the title's pause menu, opened by a press of Menu and closed by another so long (0.5 to 600) after the title was
+#                               paused; the log says how long each took. One that does not open or close loses the run
+#   trainer NAME VALUE          one of the trainer's switches (on, off) or held values, by its name in trainer.ini, until the scene ends: then all are
+#                               as they were. weather (sunny, light_overcast, heavy_rain ...), weather_rain (10 to 100 %), wind (2.5 to 25 m/s),
+#                               waves (0 to 12), sea_level (-100 to 2 m), each also `own`. Nothing that happens once: no money, no teleports.
+#                               The trainer's weather wins over the step `weather`. It wants the file test-copy.txt too
+#   empty [on|off]              no pedestrians or traffic: those within 300 m go, and no new ones come. Only at a scene's beginning: later, beside
+#                               another script of the title's, it has crashed the title once
+# Whoever sits there can take over at any time: pads, keys and the mouse always reach the title. From the first touch to
+# ten seconds after the last one the scene's camera, stopped time and hidden player are let go, and the title does not end
+# before a minute without a touch. The log says so: a picture from then shows their view. The title's idle camera is kept away.
+#
+# Run with (an exact build b99f876b only; any other build logs why the scene was not run and plays as usual):
+#   set FRUKI_MOTOR_SCENE=WORK\ref\hustler\docs\scenes\test-spot.txt
+#   set FRUKI_MOTOR_SCENE_END=quit        (or stay, the default: the run goes on after the last step)
+#   set FRUKI_MOTOR_SCENE_SHOTS=<folder>  (default: the folder of FRUKI_MOTOR_LOG_FILE, else a scenes folder beside the title's temp folder)
+# The log's "scene:" lines say each step, and the player's place at the end of the run.
+#
+# The test spot. These are PengVIn's downtown coordinates (the first stop of its tour), NOT yet the street the
+# test route reaches: read that street off a run's "scene: the player ends at x=.. y=.. z=.." line (run once with
+# only the `go` line, or with FRUKI_MOTOR_SCENE_END=stay after the route) and replace the three numbers.
+go testspot -652.87 -182.82 2.39 -
+clock 12:00
+weather am_sunny
+empty on
+player hide
+freeze on
+wait 5
+shot testspot-noon

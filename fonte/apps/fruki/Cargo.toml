@@ -1,0 +1,73 @@
+[package]
+name = "fruki-motor"
+description = "Makes a Windows program from the title's own files and starts it; and looks into those files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fruki-core.workspace = true
+fruki-pe.workspace = true
+fruki-loader.workspace = true
+fruki-hle.workspace = true
+fruki-shader = { workspace = true, features = ["host"] }
+fruki-game.workspace = true
+fruki-archive.workspace = true
+fruki-pack.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+fruki-gpu.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+fruki-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Security", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_UI_Controls_Dialogs", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# Native SDK retrieval under Wine; the Windows PowerShell path is retained.
+sha2 = "0.10"
+tempfile = "3"
+# rustls with ring, not aws-lc: aws-lc's C sources put the builder's cargo paths into the exe.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+# The D3D12 runtime and the game's Windows program are kept deflated in the program (`packed`);
+# the backend `zip` already uses.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+
+# The native program's look at the card (`native/card.rs`).
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+
+[build-dependencies]
+blake3.workspace = true
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "fruki-core/diagnostics",
+    "fruki-gpu/diagnostics",
+    "fruki-hle/diagnostics",
+    "fruki-loader/diagnostics",
+    "fruki-shader/diagnostics",
+]
+# A Tracy profiler client (`fruki-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["fruki-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`fruki-gpu` `aftermath.rs`, `FRUKI_MOTOR_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["fruki-hle/aftermath"]
+# The benchmark kit's remote block (`FRUKI_MOTOR_REMOTE`), a benchmark tool through which
+# an outside program reads and writes the game's state. Off by default; never in a
+# release build.
+bench-remote = ["fruki-hle/bench-remote"]
+
+[lints]
+workspace = true

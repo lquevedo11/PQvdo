@@ -1,0 +1,25 @@
+[package]
+name = "fruki-pack"
+description = "Makes render.pack: the game's programs as PC programs, from the player's own files (native/docs/MAKING_THE_PACK.md)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "make-pack"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+fruki-archive.workspace = true
+fruki-shader.workspace = true
+# Our own programs are kept deflated (`build.rs`).
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+
+[build-dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+
+[lints]
+workspace = true

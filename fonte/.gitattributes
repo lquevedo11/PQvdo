@@ -1,0 +1,6 @@
+# The translated shader cache hashes these sources verbatim.
+# Keep cache keys stable across Git checkout settings.
+crates/fruki-shader/src/**/*.rs text eol=lf
+crates/fruki-gpu/src/shader_cache.rs text eol=lf
+# The benchmark save is the title's own files, built into the executable byte for byte.
+tools/bench-kit/save/bench-base/** -text

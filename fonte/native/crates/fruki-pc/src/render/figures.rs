@@ -1,0 +1,167 @@
+//! What the renderer knows of itself that the player's panel of figures shows (`crate::panels`, "overlay"). Asked twice a second while that is open.
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering::Relaxed;
+
+use windows::Win32::Graphics::Dxgi::*;
+use windows::core::Interface;
+
+use super::slow::{self, KINDS};
+use super::{card, frames, fsr, handles, hdr, hooks, reflex, rr, upscaler};
+
+/// Counted since the start.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Counted {
+    pub(crate) frames: u64,
+    pub(crate) draws: u64,
+    /// Draws left out because their pipeline was not made yet.
+    pub(crate) late: u64,
+    pub(crate) pipelines: u64,
+    /// What may have held a frame up ([`slow::On`]), in nanoseconds of all threads.
+    pub(crate) held: [u64; KINDS],
+}
+
+pub(crate) fn counted() -> Counted {
+    let [draws, late, pipelines] = hooks::drawn().unwrap_or_default();
+    Counted { frames: frames::so_far(), draws, late, pipelines, held: slow::sums() }
+}
+
+/// What the picture is made with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Made {
+    /// How large the engine's picture is, whatever the window's size.
+    pub(crate) output: [u32; 2],
+    /// The upscaler in the place of the engine's own and the size the engine draws in for it.
+    pub(crate) upscaler: Option<(&'static str, [u32; 2])>,
+    /// Which FSR that is, if it is one: "4.1.2", "3.1.6".
+    pub(crate) fsr: Option<String>,
+    pub(crate) hdr: bool,
+    /// 0: off, 1: on, 2: with the card at its highest clock, 3: it rests for XeSS's own ([`reflex::RESTING`]).
+    pub(crate) reflex: u8,
+    pub(crate) rays: bool,
+    pub(crate) reconstruction: rr::State,
+}
+
+/// The size of the engine's picture shown last (0: none yet).
+static OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The engine's picture that is about to be shown is so large.
+pub(super) fn shows([width, height]: [u32; 2]) {
+    OUTPUT.store(u64::from(width) << 32 | u64::from(height), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Of the engine's picture; `window`: how large it is shown, which counts for it until there is one. (A picture of 2560x1440 on a screen of 1920x1080 is
+/// made at its own size and brought down.)
+pub(crate) fn made(window: [u32; 2]) -> Made {
+    let output = match OUTPUT.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => window,
+        size => [(size >> 32) as u32, size as u32],
+    };
+    let upscaler = upscaler::draws_for(output);
+    let fsr = upscaler.filter(|(name, _)| *name == upscaler::Who::Fsr.name()).and_then(|_| fsr::number_made());
+    Made { output, upscaler, fsr, hdr: hdr::on(), reflex: reflex::now(), rays: hooks::rays(), reconstruction: rr::state() }
+}
+
+/// What makes the picture, as it was done and not as it was asked, for whoever writes it down ([`crate::bench_module`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct InEffect {
+    /// The upscaler of ours that made the last picture (none: none did yet), as the settings name it.
+    pub(crate) upscaler: Option<&'static str>,
+    /// What it made it from and how large, width and height of each.
+    pub(crate) sizes: Option<[u32; 4]>,
+    pub(crate) rays: bool,
+    pub(crate) reconstruction: bool,
+    pub(crate) generation: bool,
+}
+
+/// The two sizes of the picture an upscaler of ours made last, 16 bits each (0: none yet), and by whom: bit 0 FSR, 1 with Ray Reconstruction.
+static UPSCALED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(super) fn upscaled(render: [u32; 2], output: [u32; 2], fsr: bool, rays: bool) {
+    let sizes = [render, output].concat().iter().fold(0, |all, &n| all << 16 | u64::from(n.min(0xFFFF)));
+    UPSCALED[1].store(u64::from(fsr) | u64::from(rays) << 1, Relaxed);
+    UPSCALED[0].store(sizes, Relaxed);
+}
+
+pub(crate) fn in_effect() -> InEffect {
+    let [sizes, by] = UPSCALED.each_ref().map(|of| of.load(Relaxed));
+    let made = sizes != 0;
+    InEffect {
+        upscaler: made.then_some(if by & 1 != 0 { "fsr" } else { "dlss" }),
+        sizes: made.then(|| [48, 32, 16, 0].map(|at| (sizes >> at) as u32 & 0xFFFF)),
+        rays: hooks::rays(),
+        reconstruction: by & 2 != 0,
+        generation: super::generate::to_a_frame() > 0,
+    }
+}
+
+/// Bytes of the card's memory by what they are for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Kept {
+    /// Textures of the game's files that something has; those nothing has any more, which make room for whatever needs it; and what is free in the
+    /// heaps they lie in.
+    pub(crate) files: u64,
+    pub(crate) later: u64,
+    pub(crate) free: u64,
+    /// Textures the engine makes itself, most of them to draw into.
+    pub(crate) drawn: u64,
+    /// The title's memory that the card reads: buffers, and the frames' data.
+    pub(crate) buffers: u64,
+}
+
+pub(crate) fn kept() -> Kept {
+    let ((all, free), later) = handles::files().map_or(((0, 0), 0), |files| (files.memory(), files.kept_for_later()));
+    let later = later.min(all - free);
+    let [drawn, buffers] = hooks::kept().unwrap_or_default();
+    Kept { files: all - free - later, later, free, drawn, buffers }
+}
+
+fn adapter() -> Option<&'static IDXGIAdapter3> {
+    static ADAPTER: OnceLock<Option<IDXGIAdapter3>> = OnceLock::new();
+    let device = &card::get()?.device;
+    let find = || {
+        // SAFETY: plain creations and questions.
+        unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?.EnumAdapterByLuid(device.GetAdapterLuid()).ok() }
+    };
+    ADAPTER.get_or_init(find).as_ref()
+}
+
+/// What the game has, and what Windows gives it: of the card's own memory, and of the PC's that the card reads.
+pub(crate) fn memory() -> Option<[[u64; 2]; 2]> {
+    let of = |kind| {
+        let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: a plain question, with room for the answer.
+        unsafe { adapter()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
+        Some([said.CurrentUsage, said.Budget])
+    };
+    Some([of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?, of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?])
+}
+
+/// The card's name as Windows has it.
+pub(crate) fn card_name() -> Option<String> {
+    // SAFETY: a plain question.
+    let said = unsafe { adapter()?.GetDesc1() }.ok()?;
+    Some(String::from_utf16_lossy(said.Description.split(|&c| c == 0).next()?))
+}
+
+pub(crate) fn driver() -> Option<String> {
+    let said = unsafe { adapter()?.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()?;
+    Some(card::version_of(said as u64))
+}
+
+/// The card's maker, its number and its board's.
+pub(crate) fn card_ids() -> Option<(u32, u32, u32)> {
+    // SAFETY: a plain question.
+    let said = unsafe { adapter()?.GetDesc1() }.ok()?;
+    Some((said.VendorId, said.DeviceId, said.SubSysId))
+}
+
+/// [`hooks::kept`] and [`hooks::drawn`] of a renderer.
+impl super::recorder::Renderer {
+    pub(super) fn drawn(&self) -> [u64; 3] {
+        [self.counts.draws.load(Relaxed), self.programs.late(), self.programs.made()]
+    }
+
+    pub(super) fn bytes_kept(&self) -> [u64; 2] {
+        [self.textures.bytes_there(), self.space.bytes_on_card()]
+    }
+}

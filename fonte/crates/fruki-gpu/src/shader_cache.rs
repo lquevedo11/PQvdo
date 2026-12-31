@@ -1,0 +1,718 @@
+//! Translated shaders kept on disk (decision 0003): under the configured
+//! cache folder, keyed by the container's content, by the translator
+//! that translated it (its number and its settings, [`build`]), and by the
+//! rules by hash that apply to the container's program
+//! (`fruki_shader::emit::rules_for`) with the program's own number, if it
+//! has one (`fruki_shader::revision`). A translation is kept through every
+//! update that does not raise its number or change its rules; a test of the
+//! translator holds the numbers to its source. Entries go through
+//! `fruki-pipeline`'s content-addressed cache, which writes them
+//! atomically; an entry that does not read back is translated again.
+//!
+//! The entry is our own encoding of [`HostShader`]: a field added to it
+//! must be added to `encode` and `decode` too, with another [`MAGIC`] (an
+//! entry of another one is translated again).
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use fruki_pipeline::{Cache, Converter};
+use fruki_shader::emit::{HostShader, StaticSampler, UserData};
+use fruki_shader::resource::RootIndexedView;
+use fruki_shader::{HwStage, RootType};
+
+pub mod settled;
+
+static CACHE: OnceLock<Cache> = OnceLock::new();
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps translated shaders in `dir` from now on.
+pub fn use_shader_cache(dir: PathBuf) {
+    match Cache::open(dir) {
+        Ok(cache) => {
+            let _ = CACHE.set(cache);
+        }
+        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+    }
+}
+
+/// Shaders found in the cache and translated since the start.
+pub(crate) fn counts() -> (u64, u64) {
+    (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// What identifies this translator: its number (`fruki_shader::revision::CONVERTER`), the
+/// entries' encoding ([`MAGIC`]) and the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// end of the title's slots there, the clean-up passes, and every
+/// `FRUKI_MOTOR_` switch a translation reads, `fruki_shader::SWITCHES`).
+fn build() -> &'static [u8; 32] {
+    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+    BUILD.get_or_init(|| {
+        let limit = fruki_shader::emit::loop_limit();
+        if limit != fruki_shader::emit::DEFAULT_LOOP_LIMIT {
+            tracing::info!(
+                limit,
+                "FRUKI_MOTOR_SHADER_LOOP_LIMIT: translated loops stop sooner"
+            );
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"kept translations");
+        hash.update(&fruki_shader::revision::CONVERTER.to_le_bytes());
+        hash.update(MAGIC);
+        hash.update(&limit.to_le_bytes());
+        // So are the view heap's null slot (it differs by host GPU) and the
+        // null slot that ends the title's slots there (it follows from the
+        // host's own regions, `descriptor/host.rs`): a translation cached
+        // with another clamp must not be served.
+        crate::descriptor::host::probe_view_limit();
+        hash.update(&fruki_shader::emit::view_heap_limit().to_le_bytes());
+        hash.update(&fruki_shader::emit::view_title_limit().to_le_bytes());
+        // And whether the host runs waves of 32 (wave64 programs are made
+        // for them then): known once the host is made, as it is now.
+        hash.update(&[u8::from(fruki_shader::emit::host_uses_wave32())]);
+        hash.update(&fruki_shader::emit::host_float_bits().to_le_bytes());
+        // And whether the host is NVIDIA's, whose graphics stages read user
+        // data at rows the driver cannot know (`fruki_shader::emit::USER_ZERO`).
+        hash.update(&[u8::from(fruki_shader::emit::host_nvidia())]);
+        // And whether it is AMD's, whose branches are on plain conditions.
+        hash.update(&[u8::from(fruki_shader::emit::host_amd())]);
+        // And whether it lacks inline ray queries, where every ray is a miss.
+        if !fruki_shader::emit::host_ray_queries() {
+            hash.update(b"no ray queries");
+        }
+        // So are the switches a translation reads: without them here a
+        // run with a translator switch set is served the translations an
+        // earlier run of the same executable cached with the switch unset.
+        for name in fruki_shader::SWITCHES {
+            hash.update(name.as_bytes());
+            hash.update(b"=");
+            if let Some(value) = std::env::var_os(name) {
+                hash.update(value.as_encoded_bytes());
+            }
+            hash.update(&[0]);
+        }
+        // And which clean-up passes ran over the translated code.
+        hash.update(&fruki_shader::emit::shader_opt().to_le_bytes());
+        *hash.finalize().as_bytes()
+    })
+}
+
+/// A hash of all this translator makes of `container` with the settings of this moment: its
+/// translation, the one with root constant buffers (`rooted`), a pixel program's quad mask
+/// variant of each, and the one without F1's screen effects where it has any. Two translators
+/// that give the same are the same for the program. A refusal or a panic counts by itself, and
+/// the first of them is said beside the hash.
+pub fn print(container: &[u8], rooted: bool) -> ([u8; 32], Option<String>) {
+    use fruki_shader::emit::{self, Strips};
+    let mut hash = blake3::Hasher::new();
+    let mut fault = None;
+    let mut take = |made: &mut dyn FnMut() -> Result<HostShader, fruki_shader::ShaderError>| {
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(made));
+        let (bytes, pixel) = match made {
+            Ok(Ok(shader)) => (encode(&shader), shader.stage == HwStage::Ps),
+            other => {
+                let why = other.map_or_else(|_| "panicked".to_owned(), |e| e.err().map_or_else(String::new, |e| e.to_string()));
+                fault.get_or_insert_with(|| why.clone());
+                (why.into_bytes(), false)
+            }
+        };
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(&bytes);
+        pixel
+    };
+    let every = Strips { vignette: true, overlay: true, gradient: true, dof: true, heat_haze: true };
+    let strips = emit::postfx_strips_for(container, every);
+    for rooted in [false, true].into_iter().take(1 + usize::from(rooted)) {
+        if take(&mut || emit::with_rooted(rooted, || emit::translate(container))) {
+            take(&mut || emit::with_rooted(rooted, || emit::translate_quad_masked(container)));
+        }
+        if strips.any() {
+            take(&mut || emit::with_rooted(rooted, || emit::with_postfx_strips(strips, || emit::translate(container))));
+        }
+    }
+    (*hash.finalize().as_bytes(), fault)
+}
+
+/// This translator with its settings ([`build`]) and every program's own number, as hex digits: what the
+/// preload's quarantine of pipelines goes by (`pipeline::preload::fingerprint`).
+pub fn translator_id() -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(build());
+    hash.update(&fruki_shader::revision::identity());
+    hash.finalize().to_hex().to_string()
+}
+
+/// The set of translations this run uses: this translator's ([`translator_id`], with the rules by
+/// hash), or the older one's it was told to use ([`settled`]).
+pub(crate) fn set_id() -> [u8; 32] {
+    settled::older_id().unwrap_or_else(own_set_id)
+}
+
+fn own_set_id() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(translator_id().as_bytes());
+    hash.update(&fruki_shader::revision::rules_identity());
+    *hash.finalize().as_bytes()
+}
+
+/// The translation of a console shader container, from the cache when
+/// there is one.
+pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    let rooted = rooted(container);
+    let translate = |c: &[u8]| {
+        fruki_shader::emit::with_rooted(rooted, || fruki_shader::emit::translate(c)).map_err(|e| e.to_string())
+    };
+    translation(container, if rooted { "shader-rooted.dxil" } else { "shader.dxil" }, translate)
+}
+
+thread_local! {
+    /// See [`unrooted`].
+    static UNROOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with this thread's translations reading every table's constants through its list,
+/// none through root constant buffers.
+pub(crate) fn unrooted<R>(f: impl FnOnce() -> R) -> R {
+    let before = UNROOTED.replace(true);
+    let out = f();
+    UNROOTED.set(before);
+    out
+}
+
+/// Whether the translation of `container` binds its tables' constants as root constant buffers:
+/// not a program our own code replaces, which reads them through its tables' lists.
+fn rooted(container: &[u8]) -> bool {
+    fruki_shader::emit::rooted_constants() && !UNROOTED.get() && !crate::shader_replace::replaces(container)
+}
+
+/// The quad mask variant of a pixel program's translation
+/// (`fruki_shader::emit::translate_quad_masked`), from the cache when there
+/// is one: an entry of its own, beside the program's translation.
+pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+    let rooted = rooted(container);
+    let translate = |c: &[u8]| {
+        fruki_shader::emit::with_rooted(rooted, || fruki_shader::emit::translate_quad_masked(c)).map_err(|e| e.to_string())
+    };
+    translation(container, if rooted { "shader-quad-mask-rooted.dxil" } else { "shader-quad-mask.dxil" }, translate)
+}
+
+fn translation(
+    container: &[u8],
+    id: &'static str,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    // F1's screen effects left out of this program, if any (`fruki_shader::emit::postfx_strips_for`):
+    // its translation is made so, and kept under a key of its own.
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| fruki_shader::emit::with_postfx_strips(strips, || translate(c));
+    // (A run with the finished set of the version before: its entry, if it still reads.)
+    if let Some(shader) = CACHE
+        .get()
+        .and_then(|cache| settled::entry(cache, id, strips, container))
+        .and_then(|path| decode(&std::fs::read(path).ok()?))
+    {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(shader);
+    }
+    match CACHE.get() {
+        Some(cache) => cached(
+            cache,
+            id,
+            build(),
+            fruki_shader::emit::host_uses_wave32(),
+            fruki_shader::emit::differs_by_diagnostics(container),
+            &rules_key(strips, container),
+            container,
+            translate,
+        ),
+        None => translate(container),
+    }
+}
+
+/// The rules by hash of `container`'s program, its number and the screen effects left out.
+fn rules_key(strips: fruki_shader::emit::Strips, container: &[u8]) -> [u8; 32] {
+    fruki_shader::revision::keyed(fruki_shader::emit::postfx_key(fruki_shader::emit::rules_for(container), strips), container)
+}
+
+/// The key of the entry this build's translation `id` of `container` has ([`cached`]).
+fn key_of(id: &'static str, strips: fruki_shader::emit::Strips, container: &[u8]) -> [u8; 32] {
+    let converter = Translate { id, translate: |_: &[u8]| Err(String::new()), ran: AtomicBool::new(false) };
+    let flags = [u8::from(fruki_shader::emit::host_uses_wave32()), u8::from(fruki_shader::emit::differs_by_diagnostics(container))];
+    let rules = rules_key(strips, container);
+    *fruki_pipeline::CacheKey::from_parts(&converter, &[&build()[..], &flags[..], &rules[..], container]).as_bytes()
+}
+
+/// Which of the screen effects F1 leaves out (`FRUKI_MOTOR_NO_VIGNETTE`,
+/// `FRUKI_MOTOR_NO_SCREEN_OVERLAY`, `FRUKI_MOTOR_NO_SCREEN_GRADIENT`, `FRUKI_MOTOR_NO_DOF`)
+/// change the program of `container`; said once in the log when any is asked.
+fn postfx_strips(container: &[u8]) -> fruki_shader::emit::Strips {
+    let asked = fruki_shader::emit::postfx_asked();
+    if !asked.any() {
+        return asked;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(?asked, "screen effects left out of the translations that have them (F1 > Screen effects)"));
+    let strips = fruki_shader::emit::postfx_strips_for(container, asked);
+    said_strips(container, strips);
+    strips
+}
+
+/// Says once per program which screen effects it is translated without, and
+/// for the composites and the local-exposure grid (the two halves of the
+/// screen gradient) also when none: a gradient taken out of one half alone
+/// shows as blocks in the sky.
+fn said_strips(container: &[u8], strips: fruki_shader::emit::Strips) {
+    let named = |n: &[u8]| container.windows(n.len()).any(|w| w == n);
+    let half = named(b"Composite") || named(b"ComputeLuminanceBilateralGrid");
+    if !strips.any() && !half {
+        return;
+    }
+    static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let h = blake3::hash(container);
+    let hash = u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&hash) {
+        return;
+    }
+    seen.push(hash);
+    drop(seen);
+    let grid = named(b"ComputeLuminanceBilateralGrid");
+    tracing::info!(hash = %format!("{hash:016x}"), grid, ?strips, "screen effects: a program's translation");
+}
+
+/// The cache entry's converter: the build, host wave mode, diagnostics mark,
+/// rules and container in ([`KEYED`] bytes before the container), the encoded
+/// translation out. `ran` tells a miss from a hit.
+struct Translate<F> {
+    /// The converter's name: the translation or its quad mask variant.
+    id: &'static str,
+    translate: F,
+    ran: AtomicBool,
+}
+
+impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+    fn version(&self) -> u32 {
+        // Version 1 did not distinguish translations made for 32-lane hosts.
+        2
+    }
+    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.ran.store(true, Ordering::Relaxed);
+        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        let _zone = fruki_tracy::zone!("shader cache: encode");
+        Ok(encode(&shader))
+    }
+}
+
+/// The key's bytes before the container: the build, the host wave mode, the
+/// diagnostics mark and the rules.
+const KEYED: usize = 32 + 1 + 1 + 32;
+
+/// `diagnostics`: whether this build's translation of the container is one a
+/// build without the diagnostics feature does not make
+/// (`fruki_shader::emit::differs_by_diagnostics`). Only those entries are
+/// kept apart: every other translation is the same in both builds, which
+/// share them. `rules`: the digest of the rules by hash that apply to the
+/// container's program (`fruki_shader::emit::rules_for`).
+fn cached(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    let converter = Translate {
+        id,
+        translate,
+        ran: AtomicBool::new(false),
+    };
+    let flags = [u8::from(wave32), u8::from(diagnostics)];
+    let parts = [&build[..], &flags[..], &rules[..], container];
+    let path = cache.path_for(&fruki_pipeline::CacheKey::from_parts(&converter, &parts));
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Some(shader) = decode(&bytes) {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: from the cache");
+            return Ok(shader);
+        }
+    }
+    // Keep the existing conversion and corrupt-entry recovery on misses.
+    let input = parts.concat();
+    debug_assert_eq!(input.len(), KEYED + container.len());
+    for _ in 0..2 {
+        let path = cache
+            .get_or_convert(&converter, &input)
+            .map_err(|e| format!("{e:#}"))?;
+        let read = {
+            let _zone = fruki_tracy::zone!("shader cache: read");
+            std::fs::read(&path).ok().and_then(|b| decode(&b))
+        };
+        if let Some(shader) = read {
+            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+                (&MISSES, "translated and cached")
+            } else {
+                (&HITS, "from the cache")
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: {what}");
+            return Ok(shader);
+        }
+        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
+        let _ = std::fs::remove_file(&path);
+    }
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    (converter.translate)(container)
+}
+
+const MAGIC: &[u8; 4] = b"VSH2";
+const STAGES: [HwStage; 8] = [
+    HwStage::Ls,
+    HwStage::Hs,
+    HwStage::Es,
+    HwStage::Gs,
+    HwStage::Vs,
+    HwStage::Ps,
+    HwStage::Ms,
+    HwStage::Cs,
+];
+
+fn root_code(r: RootType) -> u32 {
+    match r {
+        RootType::Constants => 0,
+        RootType::Descriptor => 1,
+        RootType::Table => 2,
+        RootType::ImmediateSampler => 3,
+        RootType::ResourceHeap => 4,
+        RootType::SamplerHeap => 5,
+        RootType::Other(x) => 6 + x,
+    }
+}
+
+fn root_type(code: u32) -> RootType {
+    match code {
+        0 => RootType::Constants,
+        1 => RootType::Descriptor,
+        2 => RootType::Table,
+        3 => RootType::ImmediateSampler,
+        4 => RootType::ResourceHeap,
+        5 => RootType::SamplerHeap,
+        x => RootType::Other(x - 6),
+    }
+}
+
+/// Little-endian words and length-prefixed lists.
+fn encode(s: &HostShader) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
+    let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
+    word(&mut out, stage);
+    word(&mut out, s.dxil.len() as u32);
+    out.extend(&s.dxil);
+    word(&mut out, s.user_data.len() as u32);
+    for u in &s.user_data {
+        for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
+            word(&mut out, v);
+        }
+    }
+    word(&mut out, s.samplers.len() as u32);
+    for sampler in &s.samplers {
+        for &v in sampler {
+            word(&mut out, v);
+        }
+    }
+    word(&mut out, s.static_samplers.len() as u32);
+    for t in &s.static_samplers {
+        let [u, v, w] = t.address;
+        let words = [
+            t.filter,
+            u,
+            v,
+            w,
+            t.mip_lod_bias.to_bits(),
+            t.max_anisotropy,
+            t.comparison,
+            t.border,
+            t.min_lod.to_bits(),
+            t.max_lod.to_bits(),
+        ];
+        for v in words {
+            word(&mut out, v);
+        }
+    }
+    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
+        word(&mut out, slots.len() as u32);
+        out.extend(slots);
+    }
+    word(&mut out, s.root_indexed_views.len() as u32);
+    for view in &s.root_indexed_views {
+        for value in [
+            u32::from(view.table_slot),
+            u32::from(view.constant_slot),
+            view.constant_dword,
+            view.byte_offset,
+            u32::from(view.shift),
+        ] {
+            word(&mut out, value);
+        }
+    }
+    word(&mut out, s.half_views.len() as u32);
+    for &(slot, dword) in &s.half_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
+    word(&mut out, s.half_accesses);
+    for n in s.lds_meetings {
+        word(&mut out, n);
+    }
+    word(&mut out, s.constant_reads.len() as u32);
+    for &(slot, dword, end, computed) in &s.constant_reads {
+        for value in [u32::from(slot), dword, end, computed] {
+            word(&mut out, value);
+        }
+    }
+    word(&mut out, s.slot_views.len() as u32);
+    for &(slot, entry) in &s.slot_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+    }
+    word(&mut out, s.rooted.len() as u32);
+    for &(slot, entry) in &s.rooted {
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+    }
+    out
+}
+
+fn decode(bytes: &[u8]) -> Option<HostShader> {
+    struct Reader<'a>(&'a [u8]);
+    impl<'a> Reader<'a> {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            let (head, rest) = self.0.split_at_checked(n)?;
+            self.0 = rest;
+            Some(head)
+        }
+        fn word(&mut self) -> Option<u32> {
+            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        }
+        fn list(&mut self) -> Option<Vec<u8>> {
+            let n = self.word()? as usize;
+            Some(self.take(n)?.to_vec())
+        }
+    }
+    let mut r = Reader(bytes);
+    if r.take(4)? != MAGIC {
+        return None;
+    }
+    let stage = *STAGES.get(r.word()? as usize)?;
+    let dxil = r.list()?;
+    let n = r.word()? as usize;
+    let mut user_data = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        user_data.push(UserData {
+            index: r.word()?,
+            slot: u8::try_from(r.word()?).ok()?,
+            root: root_type(r.word()?),
+            dword: r.word()?,
+        });
+    }
+    let n = r.word()? as usize;
+    let mut samplers = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
+    }
+    let n = r.word()? as usize;
+    let mut static_samplers = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        static_samplers.push(StaticSampler {
+            filter: r.word()?,
+            address: [r.word()?, r.word()?, r.word()?],
+            mip_lod_bias: f32::from_bits(r.word()?),
+            max_anisotropy: r.word()?,
+            comparison: r.word()?,
+            border: r.word()?,
+            min_lod: f32::from_bits(r.word()?),
+            max_lod: f32::from_bits(r.word()?),
+        });
+    }
+    let root_cbvs = r.list()?;
+    let root_srvs = r.list()?;
+    let root_uavs = r.list()?;
+    let n = r.word()? as usize;
+    let mut root_indexed_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        root_indexed_views.push(RootIndexedView {
+            table_slot: u8::try_from(r.word()?).ok()?,
+            constant_slot: u8::try_from(r.word()?).ok()?,
+            constant_dword: r.word()?,
+            byte_offset: r.word()?,
+            shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
+        });
+    }
+    let n = r.word()? as usize;
+    let mut half_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let half_accesses = r.word()?;
+    let lds_meetings = [r.word()?, r.word()?];
+    let n = r.word()? as usize;
+    let mut constant_reads = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
+    }
+    let n = r.word()? as usize;
+    let mut slot_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let n = r.word()? as usize;
+    let mut rooted = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        rooted.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    r.0.is_empty().then_some(HostShader {
+        stage,
+        dxil,
+        user_data,
+        samplers,
+        static_samplers,
+        root_cbvs,
+        root_srvs,
+        root_uavs,
+        root_indexed_views,
+        half_views,
+        half_accesses,
+        lds_meetings,
+        constant_reads,
+        slot_views,
+        rooted,
+        // (Not asked for here.)
+        tables: Default::default(),
+    })
+}
+
+#[cfg(test)]
+#[path = "../../fruki-shader/tests/page_boundaries/dispatch.rs"]
+mod page_boundary;
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12 with shader model 6.6"]
+fn page_boundary_shader_cache_replays_dispatch() {
+    use fruki_shader::emit::{self, host::Host};
+
+    let host = Host::new().expect("D3D12 host");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("fruki-shader-boundary-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("create empty shader cache");
+    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
+        let build = build();
+        cached(
+            cache,
+            "shader.dxil",
+            build,
+            emit::host_uses_wave32(),
+            emit::differs_by_diagnostics(container),
+            &emit::rules_for(container),
+            container,
+            translate,
+        )
+        .expect("load shader translation")
+    };
+
+    let before = counts();
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
+    });
+    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
+
+    let cache = Cache::open(&dir).expect("reopen populated shader cache");
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
+    });
+    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
+    std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
+    use std::sync::atomic::AtomicUsize;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("fruki-shader-scoped-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("open scoped cache");
+
+    let stub = |tag: u8| -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(), rooted: Vec::new(), tables: Default::default(),
+        }
+    };
+
+    let build_digest = [0xAAu8; 32];
+    let containers: [&[u8]; 4] = [
+        b"bucket-rayquery",
+        b"bucket-alike",
+        b"bucket-own-bits",
+        b"bucket-plain",
+    ];
+    let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
+
+    let run_pass = |rules: &[[u8; 32]; 4]| -> usize {
+        let misses = AtomicUsize::new(0);
+        for (i, &c) in containers.iter().enumerate() {
+            let tag = i as u8;
+            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
+                misses.fetch_add(1, Ordering::Relaxed);
+                Ok(stub(tag))
+            })
+            .expect("cached lookup");
+            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+        }
+        misses.load(Ordering::Relaxed)
+    };
+
+    // Cold pass: all 4 entries miss.
+    assert_eq!(run_pass(&base_rules), 4);
+    // Warm pass: all 4 hit on disk.
+    assert_eq!(run_pass(&base_rules), 0);
+
+    // Independent change in each scoped bucket invalidates only that 1 entry; 3 remain warm.
+    for bucket in 0..3 {
+        let mut mutated = base_rules;
+        mutated[bucket][0] ^= 0xFF;
+        assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
+        // Immediate replay with the mutated rules is 100% warm again.
+        assert_eq!(run_pass(&mutated), 0);
+    }
+
+    // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
+    assert_eq!(run_pass(&base_rules), 0);
+    std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}

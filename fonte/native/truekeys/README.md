@@ -1,0 +1,32 @@
+# TrueKeys in the base
+
+TrueKeys by FiveNine (<https://github.com/FiveNine/truekeys>, version 0.6.2, commit `4393c80`), under the GNU GPL version 3 only
+([LICENSE](LICENSE)). What it carries from others is in [THIRD-PARTY.md](THIRD-PARTY.md).
+
+It is what the keyboard and the mouse do in the native program unless the player chooses the base's own controls (F1, Controls, "Keyboard and mouse
+controls"). The player's file is `truekeys.ini` in the base's folder (`%LOCALAPPDATA%\base`). The first start takes over one that lies beside the game,
+or makes the usual one, with the mouse as fast as it was where a `bindings.ini` was used before.
+
+The sources are TrueKeys' own but for these changes, each marked with "Base" where it is:
+
+- It is linked into the program instead of being a library beside the game: no memory functions, allocator, panic handler or stand-in library of its
+  own. Windows' functions come from Windows, as the game's imports are answered by the base.
+- `crates/host/src/base.rs`: its files are in the base's folder, what it says goes into the base's log too, and while a panel of the base's is open it
+  leaves the mouse, the wheel and the pointer alone.
+- The game's function that reads the pads is the base's (`base-input`, `engine.rs`), which calls TrueKeys' writers for buttons, triggers and sticks.
+- `hooks.rs`, `lib.rs`: where the base presses a button for the player (the start screen's A), the controller becomes the device in use, since no
+  action is on a controller's button while the keys are.
+- `crates/host/src/os.rs`: the pointer's place in the menus and on the map is one in the game's interface, not in the window: where the window is
+  wider than 16:9, the interface has only the middle of it.
+- `device.rs`: a mouse that lies still and gives a count now and then no longer keeps a controller waiting.
+- `lib.rs`: which device is in use, where the player is and what hidden mappings were put on goes into the base's log with `log = off` too (the first
+  160 such lines).
+- Its library of icons is part of the program: `assets/input_icons_truekeys.gfx`, made by
+  `python tools/build_icon_library.py --keycaps assets/keycaps --kenney assets/kenney --out <folder>`.
+- the base's SDL reader tells TrueKeys when a Switch Pro Controller or paired Joy-Con is connected
+  (or `FRUKI_MOTOR_PROMPTS` forces a controller style), and `glyphs.rs` picks the Xbox, PlayStation or
+  Nintendo pictures for the pad in use.
+- The keys F8 and F11, which write files for its development, do nothing, and the status file is written only when `truekeys.ini` was read.
+
+For a newer version: copy its `crates`, `config`, `data` and `assets` over these and make the changes again. The test
+`truekeys_finds_its_places_in_the_program` of `base-input` (with `FRUKI_TEST_PROGRAM`) then says whether every place in the game is found.
