@@ -2,7 +2,7 @@ name: Lista de versões do launcher
 # O push só dispara em ramo que tenha este arquivo; o horário cobre os outros.
 on:
   push:
-    branches: [main, "polar-*"]
+    branches: [main, "polar-*", "fruki-native-*"]
   schedule:
     - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
