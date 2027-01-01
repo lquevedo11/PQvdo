@@ -234,6 +234,17 @@
         "git_blob_sha1": "b9f228b56a0fa9b1760d0f62962c0d00c6fc6be9",
         "sha256": "a50ea28b2f2e1a1d133ed1e833bcf236a39caec6f98fa22281247a58034c600e"
       }
+    },
+    {
+      "versao": "1.0.4",
+      "ramo": "fruki-native-1.0.4",
+      "pacote": {
+        "arquivo": "Fruki-1.0.4.zip",
+        "tamanho_bytes": 32868258,
+        "url": "https://raw.githubusercontent.com/lquevedo11/PQvdo/fruki-native-1.0.4/programas/Fruki-1.0.4.zip",
+        "git_blob_sha1": "55f527087ba1d9f43505e7e8bf7edae87b05f0f8",
+        "sha256": "dd91d519b6fa36c225e9609e2eb5764a283b253320bd3fc359be60f8d504319b"
+      }
     }
   ]
 }
