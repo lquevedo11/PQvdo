@@ -57,10 +57,14 @@ fn promise() -> Option<Promise> {
     Some(Promise { left: said.ullAvailPageFile, all: said.ullTotalPageFile, more: growth(said.ullTotalPageFile, said.ullTotalPhys) })
 }
 
+/// What Windows can still promise, with what the page files may grow by.
+pub(super) fn left() -> Option<u64> {
+    promise().map(|p| p.left + if now() < DOUBTED.load(Relaxed) { 0 } else { p.more })
+}
+
 /// How many bytes of textures nobody shows may stay, of `kept` that there are. `spare`: what is free already in heaps that have not gone back yet.
 pub(super) fn may_stay(kept: u64, spare: u64) -> u64 {
-    let Some(p) = promise() else { return u64::MAX };
-    let left = p.left + if now() < DOUBTED.load(Relaxed) { 0 } else { p.more };
+    let Some(left) = left() else { return u64::MAX };
     tell(left);
     stays(kept, spare, left)
 }
@@ -80,18 +84,25 @@ fn tell(left: u64) {
 /// For the log.
 pub(crate) fn line() -> Option<String> {
     let p = promise()?;
-    // SAFETY: a question about this program with a structure that says how large it is.
-    let ours = unsafe {
+    // SAFETY: a question about this program and one about the PC, each with a structure that says how large it is.
+    let (ours, here, free) = unsafe {
         let mut game: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
         game.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        (K32GetProcessMemoryInfo(GetCurrentProcess(), &mut game, game.cb) != 0).then_some(game.PagefileUsage as u64)
+        let mut pc: MEMORYSTATUSEX = std::mem::zeroed();
+        pc.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        (K32GetProcessMemoryInfo(GetCurrentProcess(), &mut game, game.cb) != 0 && GlobalMemoryStatusEx(&mut pc) != 0)
+            .then_some((game.PagefileUsage as u64, game.WorkingSetSize as u64, pc.ullAvailPhys))
     }?;
-    Some(said(p, ours))
+    Some(said(p, ours, here, free))
 }
 
-fn said(p: Promise, ours: u64) -> String {
-    let [left, all, more, ours] = [p.left, p.all, p.more, ours].map(|bytes| bytes >> 20);
-    format!("Windows' memory with the page file: {left} MB left of {all} MB (the page file may grow by {more} MB), this program has {ours} MB, the card's included")
+/// `ours`: what this program was promised; `here`: what of it is in RAM, of which the PC has `free` left.
+fn said(p: Promise, ours: u64, here: u64, free: u64) -> String {
+    let [left, all, more, ours, here, free] = [p.left, p.all, p.more, ours, here, free].map(|bytes| bytes >> 20);
+    format!(
+        "Windows' memory with the page file: {left} MB left of {all} MB (the page file may grow by {more} MB), this program has {ours} MB, the card's included; \
+         in RAM it has {here} MB, and {free} MB of the PC's are free"
+    )
 }
 
 // ---- The page files ------------------------------------------------------------------------------------------------------------------------
@@ -205,8 +216,9 @@ mod tests {
     #[test]
     fn the_log_says_how_much_is_left() {
         let p = Promise { left: 900 * MIB, all: 48_742 * MIB, more: 0 };
-        let text = "Windows' memory with the page file: 900 MB left of 48742 MB (the page file may grow by 0 MB), this program has 41000 MB, the card's included";
-        assert_eq!(said(p, 41_000 * MIB), text);
+        let text = "Windows' memory with the page file: 900 MB left of 48742 MB (the page file may grow by 0 MB), this program has 41000 MB, the card's included; \
+                    in RAM it has 9000 MB, and 5000 MB of the PC's are free";
+        assert_eq!(said(p, 41_000 * MIB, 9_000 * MIB, 5_000 * MIB), text);
         let p = promise().expect("Windows' figures");
         assert!(p.left <= p.all && line().is_some());
     }

@@ -77,11 +77,21 @@ unsafe extern "win64" fn launch(dispatch: *const Dispatch) -> u8 {
         let capture = group.add(group.align_offset(16));
         let invoke = group.add(0x30).cast::<usize>();
         let run = drain as *const () as usize;
+        let ours = invoke.read() == run;
         if !(8..=2040).contains(&jobs)
             || jobs % 8 != 0
             || capture.add(8).cast::<usize>().read() != title.base + 0x4200
-            || (invoke.read() != title.base + 0x512_9810 && invoke.read() != run)
+            || (!ours && invoke.read() != title.base + 0x512_9810)
         {
+            if ours {
+                // An earlier launch left `drain` and its own ranges, all taken, in this group:
+                // the jobs get one piece each now, as with the title's function.
+                let jobs = jobs.max(0) as u32;
+                capture.cast::<Ranges>().write(Ranges {
+                    next: AtomicU32::new(jobs),
+                    pieces: jobs,
+                });
+            }
             return (title.launch)(dispatch);
         }
         let objects = ((title.base + 0x898_2144) as *const i32).read().max(1) as u32;
@@ -224,4 +234,77 @@ pub(super) unsafe fn prepare(base: usize, plan: &mut Plan) -> Result<(), String>
     }
     lists::paths(base, same, calls, &mut plan.entries)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static DONE: [AtomicU32; 4096] = [const { AtomicU32::new(0) }; 4096];
+
+    unsafe extern "win64" fn counted(piece: u32, _: u32) {
+        DONE[piece as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe extern "win64" fn no_register(_: *const [usize; 4], _: u32, _: usize) -> usize {
+        0
+    }
+    unsafe extern "win64" fn no_launch(_: *const Dispatch) -> u8 {
+        0
+    }
+    unsafe extern "win64" fn no_visit(_: usize, _: *const u8) {}
+
+    #[repr(C, align(16))]
+    struct Group([u32; 16]);
+
+    #[test]
+    fn every_piece_is_done_once_however_the_objects_are_cut() {
+        let title = Simulation {
+            base: 0,
+            register: no_register,
+            launch: no_launch,
+            process: counted,
+            visit: no_visit,
+        };
+        assert!(TITLE.set(title).is_ok());
+        // The last is a launch that is not cut: as many pieces as jobs.
+        for (active, pieces) in [(1, 1), (16, 40), (16, 64), (26, 157), (510, 4080), (12, 12)] {
+            let ranges = Ranges {
+                next: AtomicU32::new(active),
+                pieces,
+            };
+            std::thread::scope(|scope| {
+                for worker in 0..8 {
+                    let ranges = &ranges;
+                    scope.spawn(move || {
+                        for number in (worker..active).step_by(8) {
+                            // A job has its number at 0x20.
+                            let mut job = [0u32; 9];
+                            job[8] = number;
+                            // SAFETY: ranges and a job of ours, and a function that only counts.
+                            unsafe { drain(ranges, job.as_ptr().cast()) };
+                        }
+                    });
+                }
+            });
+            for (piece, done) in DONE.iter().enumerate() {
+                let times = u32::from((piece as u32) < pieces);
+                assert_eq!(done.swap(0, Ordering::Relaxed), times, "{piece} of {pieces}");
+            }
+        }
+        // A launch that is not cut, in a group where an earlier one left `drain` and 16 pieces,
+        // all taken: as many pieces as jobs again.
+        let mut group = Group([16; 16]);
+        let at = group.0.as_mut_ptr().cast::<u8>();
+        // SAFETY: a group of ours, with all that `launch` touches in one it does not cut.
+        unsafe {
+            at.add(0x30)
+                .cast::<usize>()
+                .write(drain as *const () as usize);
+            launch(&Dispatch {
+                jobs: 12,
+                group: at,
+            });
+            assert_eq!(at.cast::<[u32; 2]>().read(), [12, 12]);
+        }
+    }
 }

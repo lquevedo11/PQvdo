@@ -8,6 +8,10 @@
 //! * `gathers` (by itself on all): two programs that gather light along rays wait for what was written before them, and what comes behind waits for them.
 //! * `lamps` (by itself on all): the pass that notes how far away the glass of car lamps is, before it is drawn, is left out: with it lamps sparkle. The
 //!   glass itself is drawn by other programs and stays.
+//! * `empty` (by itself on all): the two of `gathers` are left out while a structure the engine names for their rays was never built or has no memory any
+//!   more, or it names none at all: they would send them into an empty one. So it is while a world loads. All other programs trace the empty one as ever.
+//! * `ends` (by itself on all): constants in which a compute program works out where to read come by a view, which says where they end: behind that the
+//!   card reads noughts. An address alone has no end, and some programs look so far behind one that the card stops.
 //! * `wait` (`wait=<n>`): the draws of the power lines wait for each other behind every eighth (`n`th) of them, and those of the plants behind each.
 //!
 //! And to find out where a card stops, not to play with, for they take something out of the picture:
@@ -56,7 +60,7 @@ const DITHERED: [u64; 13] = [
     0xef11_1e39_488b_7561,
 ];
 /// Compute programs.
-const GATHERS: [u64; 2] = [0x3592_426e_3e91_42d8, 0xb58e_b3ca_6ee4_6427];
+pub(super) const GATHERS: [u64; 2] = [0x3592_426e_3e91_42d8, 0xb58e_b3ca_6ee4_6427];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Spared {
@@ -66,6 +70,8 @@ struct Spared {
     plants: bool,
     gathers: bool,
     lamps: bool,
+    empty: bool,
+    ends: bool,
     ropes: bool,
     dithered: bool,
     seats: bool,
@@ -74,7 +80,7 @@ struct Spared {
 
 /// What a Radeon is spared where nobody asks for anything.
 fn by_itself(rdna3: bool, wine: bool) -> Spared {
-    Spared { thin: rdna3 && !wine, plants: rdna3 && !wine, gathers: !wine, lamps: !wine, ..Spared::default() }
+    Spared { thin: rdna3 && !wine, plants: rdna3 && !wine, gathers: !wine, lamps: !wine, empty: !wine, ends: !wine, ..Spared::default() }
 }
 
 impl Spared {
@@ -87,6 +93,8 @@ impl Spared {
                 "plants" => out.plants = true,
                 "gathers" => out.gathers = true,
                 "lamps" => out.lamps = true,
+                "empty" => out.empty = true,
+                "ends" => out.ends = true,
                 "ropes" => out.ropes = true,
                 "dithered" => out.dithered = true,
                 "seats" => out.seats = true,
@@ -139,6 +147,16 @@ pub(super) fn left_out(mesh: Option<u64>, pixel: Option<u64>) -> bool {
 /// Whether the compute program `hash` waits for what was written before it, and what comes behind for it.
 pub(super) fn gathers(hash: Option<u64>) -> bool {
     hash.is_some_and(|h| GATHERS.contains(&h)) && spared().gathers
+}
+
+/// Whether the compute program `hash` is left out while its rays have nothing to hit.
+pub(super) fn waits_for_structures(hash: Option<u64>) -> bool {
+    hash.is_some_and(|h| GATHERS.contains(&h)) && spared().empty
+}
+
+/// Whether constants a compute program works out its way in come by a view.
+pub(super) fn ends() -> bool {
+    spared().ends
 }
 
 thread_local! {
@@ -199,7 +217,7 @@ mod tests {
     #[test]
     fn a_radeon_is_spared_by_itself_only_what_is_for_it() {
         let [rx_7000, other] = [true, false].map(|rdna3| by_itself(rdna3, false));
-        assert_eq!((rx_7000, other), (Spared::of("thin,plants,gathers,lamps"), Spared::of("gathers,lamps")));
+        assert_eq!((rx_7000, other), (Spared::of("thin,plants,gathers,lamps,empty,ends"), Spared::of("gathers,lamps,empty,ends")));
         assert_eq!([true, false].map(|rdna3| by_itself(rdna3, true)), [Spared::default(); 2], "another driver's troubles");
         // The plants wait each time, the power lines never; nothing but the lamps' pass is missing.
         assert!((0..9).all(|drawn| rx_7000.waits(PLANTS, drawn) && !rx_7000.waits(LINES[0], drawn) && !other.waits(PLANTS, drawn)));

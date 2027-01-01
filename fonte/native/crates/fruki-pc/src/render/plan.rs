@@ -128,6 +128,8 @@ pub struct StagePlan {
     pub root_uavs: Vec<RootView>,
     pub root_cbvs: Vec<RootView>,
     pub cbvs: Vec<TableCbv>,
+    /// Constant views too, but each as a descriptor, which says where they end: those a program looks for something in on a Radeon ([`super::rootsig`]).
+    pub searched: Vec<TableCbv>,
     pub raw_srvs: Vec<TableRawSrv>,
     pub structures: Vec<TableStructure>,
     /// The pool of the structures' triangles, when one of them wants places in it.

@@ -175,6 +175,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     kind_lookup::install(base);
     pool_full::install(base);
     addon_records::install(base);
+    // (Its code stays: the handler of exceptions goes past the stop.)
+    title_code::guard(title_code::GUARDS, "going on past the watchdog's stop over slow frames", "three in a row may end the game", || {
+        if fruki_loader::step_over_slow_frames(crate::title::BUILD, base) { Ok(()) } else { Err("+0x2279daa is not the code this was written for".into()) }
+    });
     script_rate::install(base);
     first_speed::install(base);
     cull_area::install(base);

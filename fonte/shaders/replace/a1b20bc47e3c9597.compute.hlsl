@@ -40,7 +40,7 @@ ByteAddressBuffer _39 : register(t252, space1);
 // The host top levels of the two structure views (a1b20bc47e3c9597.compute.views).
 RaytracingAccelerationStructure sceneP : register(t248, space1); // table slot 1 +0x60: sites 1 and 3
 RaytracingAccelerationStructure sceneQ : register(t249, space1); // table slot 1 +0x20: sites 2 and 4
-Texture2D<float4> heap_tex2d_nu(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[NonUniformResourceIndex(i)]; return r; }
+LANE_PICTURE heap_tex2d_nu(uint i) { LANE_PICTURE r = LANE_PICTURE_AT(i); return r; }
 
 // A table's constant view, by its dword of the table's list (t252): with the top bit set its constants lie in
 // the heap view (the raw view of the title's graphics heap as the card reads it in place, at the view heap
@@ -62,7 +62,6 @@ uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 20
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
-RWByteAddressBuffer heap_uav_raw_nu(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[NonUniformResourceIndex(i)]; return r; }
 
 cbuffer _50_52 : register(b0, space0)
 {

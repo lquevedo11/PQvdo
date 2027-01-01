@@ -203,7 +203,8 @@ impl Pending {
             let i = self.batch + i;
             if self.changes[i].range == c.range {
                 debug_assert_eq!(self.changes[i].to, c.from);
-                self.changes[i].to = c.to;
+                // (The twins may have come between the two.)
+                (self.changes[i].to, self.changes[i].twins) = (c.to, c.twins);
                 if self.changes[i].from == c.to {
                     self.changes.swap_remove(i);
                     return true;
@@ -353,7 +354,7 @@ impl Tracker {
     fn turn(pending: &mut Pending, memory: &mut bool, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) {
         let [mips, slices, _] = shape(&state.tex);
         let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
-        let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
+        let twins = [0, 1].map(|plane| state.tex.twin(plane).map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
         let (of, near) = ([mips, slices], state.tex.near);
         let mut each = range.each(mips, slices);
         let Some(first) = each.next() else { return };
@@ -395,6 +396,7 @@ impl Tracker {
         let [mips, slices, _] = shape(tex);
         if to == Layout::Written && tex.twin_bytes != 0 {
             tex.twin_asked.fetch_or(2, std::sync::atomic::Ordering::Relaxed);
+            tex.twins_used.again();
         }
         let state = self.entry(tex);
         range.each(mips, slices).for_each(|i| state.want[i] = to);
@@ -763,7 +765,7 @@ mod tests {
         for one in [true, false] {
             let textures = Textures::new(&gpu.device).expect("textures").on_one_queue(one);
             let depth = texture(&textures, 1, 1, 118, DEPTH | UNORDERED);
-            assert!(depth.twins[0].is_some());
+            assert!(depth.twin(0).is_some());
             let mut t = Tracker::default();
             t.enter();
             gpu.run(|l| {
@@ -880,7 +882,7 @@ mod tests {
         let device = &gpu.device;
         let textures = Textures::new(device).expect("textures");
         let tex = texture(&textures, 1, 3, 53, DEPTH | UNORDERED);
-        let twin = tex.twins[0].clone().expect("one for shaders to write");
+        let twin = tex.twin(0).cloned().expect("one for shaders to write");
         let bytes = crate::render::testgpu::committed(device, D3D12_HEAP_TYPE_DEFAULT, 6 * SLICE, D3D12_RESOURCE_FLAG_NONE);
         let texels: Vec<u8> = (0..3 * SLICE / 2).flat_map(|i| ((i * 37 + 11) as u16).to_le_bytes()).collect();
         gpu.write_buffer(&bytes, 0, &texels);
@@ -916,7 +918,7 @@ mod tests {
                 let w = crate::render::textures::as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&w);
                 for h in [&seen, &plain] {
                     let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h.GetCPUDescriptorHandleForHeapStart().ptr + (s * step) as usize };
-                    device.CreateUnorderedAccessView(tex.viewed(true, 0), None, Some(&w), at);
+                    device.CreateUnorderedAccessView(tex.viewed(true, 0).expect("there"), None, Some(&w), at);
                 }
             }
             (seen, plain, step)
@@ -1066,7 +1068,7 @@ mod tests {
                 let w = crate::render::textures::as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&w);
                 for h in [&seen, &plain] {
                     let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h.GetCPUDescriptorHandleForHeapStart().ptr + (part * step) as usize };
-                    device.CreateUnorderedAccessView(tex.viewed(true, plane), None, Some(&w), at);
+                    device.CreateUnorderedAccessView(tex.viewed(true, plane).expect("there"), None, Some(&w), at);
                 }
             }
             (seen, plain, step)
@@ -1080,9 +1082,9 @@ mod tests {
                 let card = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: seen.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(part * step) };
                 let here = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: plain.GetCPUDescriptorHandleForHeapStart().ptr + (part * step) as usize };
                 if part < 2 {
-                    l.ClearUnorderedAccessViewFloat(card, here, tex.viewed(true, 0), &[kind(value); 4], &[]);
+                    l.ClearUnorderedAccessViewFloat(card, here, tex.viewed(true, 0).expect("there"), &[kind(value); 4], &[]);
                 } else {
-                    l.ClearUnorderedAccessViewUint(card, here, tex.viewed(true, 1), &[value; 4], &[]);
+                    l.ClearUnorderedAccessViewUint(card, here, tex.viewed(true, 1).expect("there"), &[value; 4], &[]);
                 }
             }
         };

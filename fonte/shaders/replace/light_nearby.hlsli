@@ -140,4 +140,110 @@ float3 light_round(int2 pix, int2 last, uint kind, float3 N, float3 pos, float z
     return lerp(own, sum.xyz / sum.w, leaves ? 1.0f : saturate((float)(EARLY + 1 - frames) / 3.0f));
 }
 
+#ifdef FRUKI_MOTOR_LIGHT_ONCE
+// In `light_round` every point reads those round it for itself, up to four textures each. Of a group of 8 by 4 points most want the same ones: 32 times
+// eight are 96 places, 32 times twenty-four are 320. Here the group reads each place once into its own memory, with all that does not depend on who asks
+// worked out, and every point adds up from there what it would have read: the same places in the same order, by the same sums.
+
+/// The places a group reads for all of its points: those round it for nine points each, and for twenty-five.
+static const uint PLACES_OF_NINE = 96u;
+static const uint PLACES_OF_ALL = 320u;
+/// The rows read at a time. (The sixteen rows for twenty-five points come in two halves, for half the memory.)
+static const uint ROUND_ROWS = 8u;
+/// What stands for a place that is not in the picture or has nothing in it: no kind of surface.
+static const uint NOBODY = 4u;
+
+groupshared uint round_kind[160];
+groupshared float round_away[160];
+groupshared float3 round_faces[160];
+groupshared float3 round_light[160];
+
+/// `light_round` for the points of a group that ask (`asks`), and `own` for the others. All of a group have to come here, for they wait for each other; its 32
+/// points are one wave, so one count holds for all of them. `lane`: which of the group's points this is.
+float3 light_round_once(bool asks, uint lane, int2 pix, int2 last, uint kind, float3 N, float3 pos, float z, float3 ray, float3 right, float3 down, float2 toDepth, float3 own,
+    float exposure, int frames)
+{
+    const bool leaves = kind == LEAVES;
+    const bool wide = !leaves && frames <= 2;
+    const int side = wide ? 5 : 3;
+    const int apart = wide ? 3 : 2;
+    const uint wides = WaveActiveCountBits(asks && wide);
+    const uint others = WaveActiveCountBits(asks && !wide);
+    // How far round the group it reads: as far as twenty-five points go, or nine, or not at all, whichever takes the fewest places. (Each asks for eight or
+    // twenty-four. It is counted as if all four textures were read of each, where a point by itself leaves two of them out for what is of another kind.)
+    const uint nines = min(8u * others, PLACES_OF_NINE);
+    const int reach = 24u * wides + nines > PLACES_OF_ALL ? 6 : (8u * others > PLACES_OF_NINE ? 2 : 0);
+    const uint parts = reach == 6 ? 2u : (reach == 2 ? 1u : 0u);
+    const uint across = 8u + 2u * (uint)reach;
+    const int2 place = pix & int2(7, 3);
+    const int2 from = pix - place - reach;
+    const bool shares = asks && apart * (side / 2) <= reach;
+    const float invZ = 1.0f / max(9.99999975e-06f, z);
+    float4 sum = float4(own, 1.0f);
+    int row = 0;
+    for (uint part = 0u; part < parts; ++part)
+    {
+        for (uint n = lane; n < ROUND_ROWS * across; n += 32u)
+        {
+            const int2 at = from + int2(n % across, n / across + ROUND_ROWS * part);
+            const float depth = depthTex.Load(int3(at, 0)).x;
+            const uint flags = gbufMatTex.Load(int3(at, 0)).y;
+            const uint low = flags & 7u;
+            const uint its = (low & 3u) == 1u ? 1u : low == 2u ? 2u : (low == 3u || (flags & 64u) != 0u) ? 3u : 0u;
+            const uint3 n8 = uint3(255.0f * gbufNormTex.Load(int3(at, 0)).xyz);
+            const uint n24 = n8.x | (n8.y << 8u) | (n8.z << 16u);
+            round_kind[n] = any(at < 0) || any(at > last) || depth == 0.0f ? NOBODY : its;
+            round_away[n] = toDepth.x / ((toDepth.y + 1.0f) - depth);
+            round_faces[n] = decode_oct(mad(0.000488400517f, float2(n24 & 4095u, (n24 >> 12u) & 4095u), -1.0f));
+            round_light[n] = light_pressed(max(curDiffTex.Load(int3(at, 0)).xyz * exposure, 0.0f));
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (shares)
+        {
+            // (A point's rows that lie in the lower half wait for it.)
+            for (; row < side; ++row)
+            {
+                const int y = place.y + reach + apart * (row - side / 2) - (int)(ROUND_ROWS * part);
+                if (y >= (int)ROUND_ROWS)
+                {
+                    break;
+                }
+                for (int column = 0; column < side; ++column)
+                {
+                    const int2 off = apart * (int2(column, row) - side / 2);
+                    const uint i = across * (uint)y + (uint)(place.x + reach + off.x);
+                    if (all(off == 0) || round_kind[i] != kind)
+                    {
+                        continue;
+                    }
+                    const float away = round_away[i];
+                    float w;
+                    if (leaves)
+                    {
+                        w = 1.0f - saturate(20.0f * invZ * abs(away - z));
+                    }
+                    else
+                    {
+                        const float3 there = away * (ray + (float)off.x * right + (float)off.y * down);
+                        const float alike = dot(N, round_faces[i]);
+                        w = (1.0f - saturate(50.0f * invZ * abs(dot(N, there - pos)))) * saturate(4.0f * alike - 2.0f);
+                    }
+                    if (w > 0.0f)
+                    {
+                        sum += w * float4(round_light[i], 1.0f);
+                    }
+                }
+            }
+        }
+        // (The lower half goes where the upper one is read.)
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (asks && !shares)
+    {
+        return light_round(pix, last, kind, N, pos, z, ray, right, down, toDepth, own, exposure, frames);
+    }
+    return lerp(own, sum.xyz / sum.w, leaves ? 1.0f : saturate((float)(EARLY + 1 - frames) / 3.0f));
+}
+#endif
+
 #endif

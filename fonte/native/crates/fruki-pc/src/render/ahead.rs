@@ -52,7 +52,7 @@ fn sum(words: &[u8]) -> u64 {
 struct Beside {
     met: Vec<Wanted>,
     at: HashMap<Name, usize>,
-    /// The turn in which each piece of [`PIECE`] was given out last, nought for never.
+    /// The turn from which on each piece of [`PIECE`] is given out (again).
     given: Vec<AtomicU32>,
 }
 
@@ -68,16 +68,23 @@ impl Beside {
 
     /// Those beside one, without what was given out within the last `lately` turns.
     fn beside(&self, name: Name, turn: u32, lately: u32) -> impl Iterator<Item = &Wanted> {
-        let at = self.at.get(&name).copied();
-        let pieces = at.map_or(0..0, |at| at / PIECE..(at + PIECE / 2) / PIECE + 1);
         let fresh = move |piece: &usize| {
-            let turn = turn.max(1);
             self.given.get(*piece).is_some_and(|given| {
-                let last = given.load(Ordering::Relaxed);
-                (last == 0 || turn.saturating_sub(last) > lately) && given.compare_exchange(last, turn, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                let from = given.load(Ordering::Relaxed);
+                from <= turn && given.compare_exchange(from, turn + lately + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok()
             })
         };
-        pieces.filter(fresh).flat_map(|piece| self.met.iter().skip(piece * PIECE).take(PIECE))
+        self.pieces(name).filter(fresh).flat_map(|piece| self.met.iter().skip(piece * PIECE).take(PIECE))
+    }
+
+    /// The piece one stands in, and the next if it is near.
+    fn pieces(&self, name: Name) -> std::ops::Range<usize> {
+        self.at.get(&name).map_or(0..0, |at| at / PIECE..(at + PIECE / 2) / PIECE + 1)
+    }
+
+    /// Not all of those beside one had room in this turn: they are given out again from the next one on.
+    fn again(&self, name: Name, turn: u32) {
+        self.pieces(name).filter_map(|piece| self.given.get(piece)).for_each(|given| given.store(turn + 1, Ordering::Relaxed));
     }
 }
 
@@ -184,6 +191,11 @@ impl Drawn {
     /// What earlier runs met beside a pipeline, but for what was asked for that way within the last `lately` turns ([`Beside`]).
     pub(crate) fn beside(&self, of: &Pipeline, quad: bool, turn: u32, lately: u32) -> impl Iterator<Item = &Wanted> {
         self.beside.beside(name_of(of, quad), turn, lately)
+    }
+
+    /// Not all that [`Self::beside`] gave out in this turn had room.
+    pub(crate) fn again(&self, of: &Pipeline, quad: bool, turn: u32) {
+        self.beside.again(name_of(of, quad), turn);
     }
 
     /// Something is drawn with a pipeline. `words`: how the engine described it.
@@ -516,6 +528,18 @@ pub(super) mod tests {
         assert!(Drawn::open(&at).expect("a list").1.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), TAG);
         let _ = std::fs::remove_dir_all(&at);
+    }
+
+    /// What a draw brings comes once in a while; what had no room, with the next turn.
+    #[test]
+    fn what_had_no_room_beside_a_draw_is_given_out_again() {
+        let met: Vec<Wanted> = (1..=100).map(|hash| (of(&compute(hash)), false)).collect();
+        let name = name_of(&met[3].0, false);
+        let beside = Beside::of(met);
+        let given = |turn: u32| beside.beside(name, turn, STAYS).count();
+        assert_eq!([1, 1, 1 + STAYS, 2 + STAYS].map(given), [PIECE, 0, 0, PIECE]);
+        beside.again(name, 70);
+        assert_eq!([70, 71, 72].map(given), [0, PIECE, 0]);
     }
 
     #[test]

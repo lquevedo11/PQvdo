@@ -86,6 +86,11 @@ fn before() -> bool {
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
 const TRIED: u64 = 3 << 30;
+/// Whether Windows watches what the processor writes of the frames' data where it goes by copies too ([`Space::row_by_copies`]), where
+/// `FRUKI_MOTOR_COPIES_WATCH` does not say it. (On trial: nobody has measured it.)
+const COPIES_WATCH: bool = false;
+/// How often a place for that is looked for.
+const PLACES: usize = 8;
 /// Frames after which no list reads what was let go any more.
 const FRAMES: u64 = 6;
 /// In [`Part::shown_at`]: nobody needs the title's own memory there (any more).
@@ -249,9 +254,9 @@ struct Backing {
     /// Granules the last holder left, and in which frame.
     leaving: VecDeque<(u64, u64)>,
     /// The parts of the title's own memory that are open, by block and number.
-    open: BTreeMap<(usize, usize), ID3D12Heap>,
+    open: BTreeMap<(usize, usize), Opened>,
     /// Those that were closed, which go when the queue has come so far.
-    closed: VecDeque<(u64, ID3D12Heap)>,
+    closed: VecDeque<(u64, Opened)>,
     /// The last frame each of [`Self::leaving`] was left in: one can be held and left again before its first turn comes (Hustler-AMD).
     left: HashMap<u64, u64>,
     /// Granules whose bytes are a copy of the title's ([`Space::copy_for_now`]), with no buffer in them.
@@ -417,7 +422,35 @@ struct Shown {
     memory: Behind,
     /// When opening by address succeeded here. Pieces, opened when new or part by part, have no timestamp.
     opened: Option<Instant>,
+    /// It is no piece ([`pieces`]): what is open of it by parts is lent.
+    lent: bool,
     flags: D3D12_RESOURCE_FLAGS,
+}
+
+/// A heap over a part of the title's memory, which goes when this does.
+struct Opened {
+    heap: Option<ID3D12Heap>,
+    /// Where that begins and ends if it is no piece and may go again: it stays for as long as the heap is there ([`pieces::lend`]).
+    lent: Option<(usize, usize)>,
+}
+
+impl Opened {
+    /// Nothing yet, but the memory from `from` to `to` stays from now on.
+    fn lend(from: u64, to: u64) -> Opened {
+        let lent = (from as usize, to as usize);
+        pieces::lend(lent.0, lent.1);
+        Opened { heap: None, lent: Some(lent) }
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        // (The heap first.)
+        self.heap = None;
+        if let Some((from, to)) = self.lent {
+            pieces::returned(from, to);
+        }
+    }
 }
 
 /// What stands behind such a buffer.
@@ -446,6 +479,13 @@ struct PartOf {
 
 /// How much of the title's memory is opened at a time where that is done part by part. (They begin on multiples of it.)
 const PART: u64 = 512 << 10;
+
+/// The same for a block that is no piece (`lent`): its pages came one by one, for whoever was there before, and some may be gone. Linux takes only what
+/// came at one time for one mapping, and the driver opens nothing that lies in two. (vkd3d-proton says nothing then: it gives the card other memory,
+/// and that reads as noughts.) One granule is always of one.
+const fn part_size(lent: bool) -> u64 {
+    if lent { GRANULE } else { PART }
+}
 /// After how many frames without use a part is closed, how often that is looked at, and how many go at once. (Far more than lists are under way for:
 /// [`FRAMES`]. Taking memory away holds the card up, so it is done seldom and for many together.)
 const UNUSED: u64 = 300;
@@ -457,11 +497,32 @@ const RETRY: u64 = 60;
 const AHEAD: u64 = 4 << 20;
 
 /// The parts that the bytes from `at` to `end` of a block from `from` to `to` lie in: their numbers in the block, and where they begin and end.
-fn parts_of(from: u64, to: u64, at: u64, end: u64) -> impl Iterator<Item = (usize, u64, u64)> {
-    (at.max(from) / PART..end.min(to).div_ceil(PART)).map(move |n| ((n - from / PART) as usize, (n * PART).max(from), ((n + 1) * PART).min(to)))
+fn parts_of(part: u64, from: u64, to: u64, at: u64, end: u64) -> impl Iterator<Item = (usize, u64, u64)> {
+    (at.max(from) / part..end.min(to).div_ceil(part)).map(move |n| ((n - from / part) as usize, (n * part).max(from), ((n + 1) * part).min(to)))
 }
 
 impl Shown {
+    /// The parts of it that these bytes lie in ([`parts_of`]).
+    fn parts_in(&self, at: u64, end: u64) -> impl Iterator<Item = (usize, u64, u64)> {
+        parts_of(part_size(self.lent), self.from, self.to, at, end)
+    }
+
+    /// Where one of them begins and ends.
+    fn part_at(&self, i: usize) -> (u64, u64) {
+        let part = part_size(self.lent);
+        let begin = (self.from / part + i as u64) * part;
+        (begin.max(self.from), (begin + part).min(self.to))
+    }
+
+    /// Whether what lies at this address is open for the card and stays so for the lists of the next frames.
+    fn asked_lately(&self, address: u64, now: u64) -> bool {
+        match &self.memory {
+            Behind::Whole(_) => true,
+            Behind::Parts(parts) => self.parts_in(address, address + 1)
+                .all(|(i, ..)| parts[i].open.load(SeqCst) && parts[i].used.load(SeqCst) + LOOKED_AT >= now),
+        }
+    }
+
     /// All of these bytes are open, and stay so for whoever asks in frame `now`, for as long as a list lives.
     #[inline]
     fn has(&self, now: u64, address: u64, len: u64) -> bool {
@@ -469,7 +530,7 @@ impl Shown {
         end <= self.to
             && match &self.memory {
                 Behind::Whole(_) => true,
-                Behind::Parts(parts) => parts_of(self.from, self.to, address, end).fold(true, |all, (n, ..)| {
+                Behind::Parts(parts) => self.parts_in(address, end).fold(true, |all, (n, ..)| {
                     let part = &parts[n];
                     if part.used.load(SeqCst) < now {
                         part.used.store(now, SeqCst);
@@ -494,6 +555,8 @@ pub(crate) struct Space {
     copies: bool,
     /// The frames' data goes by copies, whatever the buffers do ([`Self::copies`]; `FRUKI_MOTOR_PC_RENDER_GPU_UPLOAD=buffers`).
     frames_by_copies: bool,
+    /// Of the lasting data only pages that somebody wrote go then ([`COPIES_WATCH`]).
+    copies_watch: bool,
     /// Whether the card has the frames' data in memory of its own then, too, as far as the engine says when it is done with them ([`super::mirror`]); or why not.
     pub(super) frames_on_card: Result<(), &'static str>,
     /// And the arena's pages, as far as contexts fill them ([`super::filled`]).
@@ -530,6 +593,8 @@ pub(crate) struct Counts {
     /// Those made ahead while the card was all but full ([`card::short`]): Windows may have put them beside it.
     pub(crate) when_short: AtomicU64,
     pub(crate) at_once: AtomicU64,
+    /// Bytes of all heaps of the card's that were made then and had their place before their rank ([`Space::heap_ranked`]).
+    pub(crate) ranked_late: AtomicU64,
     pub(crate) mappings: AtomicU64,
     pub(crate) mapping_us: AtomicU64,
     /// Granules a second window has too.
@@ -760,18 +825,10 @@ fn frames_on_card(copies: bool, maker: impl FnOnce() -> Option<u32>, said: Optio
         Some("0" | "off") => Err("it is switched off"),
         Some("1" | "on") => Ok(()),
         _ if maker() == Some(super::driver_profile::NVIDIA) => Ok(()),
-        _ => Err("nobody has tried that on a card that is not NVIDIA's"),
+        _ => Err("nobody has tried that on a card of this maker or on this system"),
     }
 }
 
-/// The same for the frame heap that only the card writes: where `FRUKI_MOTOR_COUNTS_ON_CARD` is 1, on any card.
-fn counts_on_card(copies: bool, said: Option<&str>) -> Result<(), &'static str> {
-    match said.map(str::trim) {
-        _ if !copies => Err("what the processor writes does not go by copies"),
-        Some("1" | "on") => Ok(()),
-        _ => Err("it is not switched on"),
-    }
-}
 
 impl Space {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Space, String> {
@@ -787,6 +844,12 @@ impl Space {
     fn made(device: &ID3D12Device, copies: bool) -> Result<Space, String> {
         let second = second();
         let on_card = |name| frames_on_card(copies, || super::figures::card_ids().map(|(maker, ..)| maker), std::env::var(name).ok().as_deref());
+        // (Measured under Windows only, `docs/PC_RENDER.md`. Not by itself under Wine.)
+        let counts_on_card = frames_on_card(
+            copies,
+            || super::figures::card_ids().map(|(maker, ..)| maker).filter(|_| !crate::panels::on_wine()),
+            std::env::var("FRUKI_MOTOR_COUNTS_ON_CARD").ok().as_deref(),
+        );
         let frames_on_card = on_card("FRUKI_MOTOR_FRAMES_ON_CARD");
         Ok(Space {
             second_from: second.as_ref().map_or(0, |s| s.from),
@@ -814,10 +877,11 @@ impl Space {
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
             frames_by_copies: copies || cvv::buffers_alone(),
+            copies_watch: super::carry::switched("FRUKI_MOTOR_COPIES_WATCH", COPIES_WATCH),
             frames_on_card,
             // (Tests write into the pages and tell nobody; the one that is about them turns it on.)
             pages_on_card: if cfg!(test) { Err("this is a test") } else { frames_on_card.and_then(|()| on_card("FRUKI_MOTOR_PAGES_ON_CARD")) },
-            counts_on_card: counts_on_card(copies, std::env::var("FRUKI_MOTOR_COUNTS_ON_CARD").ok().as_deref()),
+            counts_on_card,
             dealt: if before() {
                 HEAP
             } else {
@@ -993,9 +1057,12 @@ impl Space {
         }
         drop(b);
         // (What was not opened when it was new came from somewhere else, and may go again. Of what is opened part by part the rest reads as noughts.)
-        for s in self.shown.iter().filter_map(OnceLock::get).filter(|s| s.opened.is_none() && matches!(s.memory, Behind::Whole(_))).take(BLOCKS) {
+        let now = self.frame.load(SeqCst);
+        for s in self.shown.iter().filter_map(OnceLock::get).filter(|s| s.opened.is_none() && !s.lent).take(BLOCKS) {
             let granules = (s.to - s.from) / GRANULE;
-            for g in (0..granules).step_by(granules as usize / SOME + 1) {
+            // (Of a block that is opened by parts what was asked for lately: no other part is sure to be there when the card looks.)
+            let asked = (0..granules).filter(|g| s.asked_lately(s.from + g * GRANULE, now)).count();
+            for g in (0..granules).filter(|g| s.asked_lately(s.from + g * GRANULE, now)).step_by(asked / SOME + 1) {
                 let from = g * GRANULE;
                 all.push(super::alike::Both { what: "the title's own memory", resource: s.resource.clone(), at: from, cpu: (s.from + from) as usize, _holds: None });
             }
@@ -1129,7 +1196,7 @@ impl Space {
     }
 
     fn lock(&self) -> MutexGuard<'_, Backing> {
-        self.backing.lock().unwrap_or_else(|e| e.into_inner())
+        files::lock_timed(&self.backing, On::Space)
     }
 
     /// The window of a step, made at its first use (under the backing's lock).
@@ -1196,9 +1263,9 @@ impl Space {
                         if cell.get().is_none() {
                             let made = self.reserved(s.to - s.from - from).ok()?;
                             let block = self.shown.iter().position(|of| of.get().is_some_and(|of| std::ptr::eq(of, s)))?;
-                            for (n, begin, end) in parts_of(s.from, s.to, s.from, s.to) {
+                            for (n, begin, end) in s.parts_in(s.from, s.to) {
                                 if let Some(heap) = b.open.get(&(block, n)) {
-                                    self.lay(&made, s.from + from, Some(heap), begin, end);
+                                    self.lay(&made, s.from + from, heap.heap.as_ref(), begin, end);
                                 }
                             }
                             let _ = cell.set(made);
@@ -1405,7 +1472,7 @@ impl Space {
         let Behind::Parts(parts) = &s.memory else { return Ok(()) };
         let (now, began) = (self.frame.load(SeqCst), Instant::now());
         let (mut worked, mut some) = (Ok(()), false);
-        for (i, from, to) in parts_of(s.from, s.to, address, end) {
+        for (i, from, to) in s.parts_in(address, end) {
             let part = &parts[i];
             part.used.store(now, SeqCst);
             if part.open.load(SeqCst) {
@@ -1416,8 +1483,12 @@ impl Space {
                 continue;
             }
             some = true;
+            // (Lent before anybody looks whether it is there: from then on it does not go.)
+            let mut kept = if s.lent { Opened::lend(from, to) } else { Opened { heap: None, lent: None } };
+            let there = if s.lent { Self::committed(from, to).map(|_| ()) } else { Ok(()) };
             // SAFETY: committed memory of the title's that stays.
-            let opened = self.device.cast::<ID3D12Device13>().and_then(|device| unsafe { device.OpenExistingHeapFromAddress1(from as *const _, (to - from) as usize) });
+            let open = |device: ID3D12Device13| unsafe { device.OpenExistingHeapFromAddress1(from as *const _, (to - from) as usize) };
+            let opened = there.and_then(|()| self.device.cast::<ID3D12Device13>().and_then(open).map_err(|e| e.to_string()));
             let heap: ID3D12Heap = match opened {
                 Ok(heap) => heap,
                 Err(e) => {
@@ -1432,7 +1503,8 @@ impl Space {
                 }
             };
             self.lay_all(s, Some(&heap), from, to);
-            b.open.insert((n, i), heap);
+            kept.heap = Some(heap);
+            b.open.insert((n, i), kept);
             // (Whoever finds it open submits lists after this, and those wait for the mapping: [`Mapper::before`].)
             part.open.store(true, SeqCst);
             self.counts.parts_opened.fetch_add(1, Relaxed);
@@ -1473,7 +1545,7 @@ impl Space {
         let Behind::Parts(parts) = &s.memory else { return 0 };
         let end = (address + len.max(1)).min(s.to);
         let (mut first, mut count) = (None, 0u64);
-        for (i, ..) in parts_of(s.from, s.to, address, end) {
+        for (i, ..) in s.parts_in(address, end) {
             parts[i].views.fetch_add(1, SeqCst);
             first.get_or_insert(i as u64);
             count += 1;
@@ -1517,7 +1589,7 @@ impl Space {
             // (A view that lasts does not ask again for what could not be opened when it was written.)
             for (n, s) in self.shown.iter().enumerate().map_while(|(n, s)| Some((n, s.get()?))) {
                 let Behind::Parts(parts) = &s.memory else { continue };
-                for (i, from, to) in parts_of(s.from, s.to, s.from, s.to) {
+                for (i, from, to) in s.parts_in(s.from, s.to) {
                     if parts[i].views.load(SeqCst) != 0 && !parts[i].open.load(SeqCst) {
                         let _ = self.open_parts(&mut b, n, from, to);
                     }
@@ -1529,8 +1601,7 @@ impl Space {
             let Some(s @ Shown { memory: Behind::Parts(parts), .. }) = self.shown[n].get() else { continue };
             let part = &parts[i];
             let unused = || part.views.load(SeqCst) == 0 && part.used.load(SeqCst) + (UNUSED << part.closed.load(Relaxed).min(4)) <= now;
-            let begin = (s.from / PART + i as u64) * PART;
-            let (from, to) = (begin.max(s.from), (begin + PART).min(s.to));
+            let (from, to) = s.part_at(i);
             if !unused() || self.is_needed(&b, n, from, to) {
                 continue;
             }
@@ -1557,7 +1628,7 @@ impl Space {
     }
 
     /// Heaps over parts that were closed, to which nothing leads any more. (To be released outside the lock.)
-    fn closed(&self, b: &mut Backing) -> Vec<ID3D12Heap> {
+    fn closed(&self, b: &mut Backing) -> Vec<Opened> {
         if b.closed.is_empty() {
             return Vec::new();
         }
@@ -1573,8 +1644,7 @@ impl Space {
         let mut bytes = [0u64; 5];
         for &(n, i) in b.open.keys() {
             let Some(s @ Shown { memory: Behind::Parts(parts), .. }) = self.shown[n].get() else { continue };
-            let begin = (s.from / PART + i as u64) * PART;
-            let (from, to) = (begin.max(s.from), (begin + PART).min(s.to));
+            let (from, to) = s.part_at(i);
             let which = match &parts[i] {
                 p if p.views.load(Relaxed) != 0 => 0,
                 _ if self.is_needed(b, n, from, to) => 1,
@@ -1632,6 +1702,8 @@ impl Space {
     /// Opens the title's memory with these bytes in it for the card.
     fn open(&self, address: u64, end: u64, asks: &dyn std::fmt::Debug) -> Result<Shown, String> {
         let device: ID3D12Device13 = self.device.cast().map_err(err("a device that opens memory in place"))?;
+        // (Before the heap: that goes first if there is no buffer over it.)
+        let mut kept = None;
         let (from, to, heap, opened) = match pieces::around(address as usize) {
             Some(piece) if end > piece.to as u64 => return Err(format!("bytes in two pieces of the title's memory at {address:#x}, {} bytes", end - address)),
             Some(pieces::Piece { from, to, heap: Some(heap) }) => {
@@ -1646,11 +1718,7 @@ impl Space {
                 let (from, to) = (from as u64, to as u64);
                 // (Small ones too: what is laid into a reserved buffer is there when a list goes out, a buffer of its own may not be yet.)
                 if from % GRANULE == 0 && to % GRANULE == 0 {
-                    let resource = self.reserved(to - from)?;
-                    // SAFETY: a plain query.
-                    let va = unsafe { resource.GetGPUVirtualAddress() };
-                    let parts = parts_of(from, to, from, to).map(|_| PartOf::default()).collect();
-                    return Ok(Shown { resource, va, from, to, later: Default::default(), memory: Behind::Parts(parts), opened: None, flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS });
+                    return self.by_parts(from, to, false);
                 }
                 // SAFETY: committed memory of the title's that stays.
                 let heap: ID3D12Heap = unsafe { device.OpenExistingHeapFromAddress1(from as *const _, (to - from) as usize) }.map_err(err("opening memory in place"))?;
@@ -1661,7 +1729,19 @@ impl Space {
                 /// How many are told of; with `FRUKI_MOTOR_PC_RENDER_SPACE=1` all.
                 const TOLD: u64 = 16;
                 let (from, to) = Self::committed(address, end)?;
+                let later = pieces::later();
                 let tell = self.counts.by_address.fetch_add(1, Relaxed) < TOLD || says();
+                if later {
+                    if tell {
+                        tracing::warn!("space: {} bytes at {address:#x} are opened by their address while somebody uses them: {asks:?}", end - address);
+                    }
+                    return self.by_parts(from, to, true);
+                }
+                // (Under Wine it stays for good, as the heap does.)
+                kept = crate::panels::on_wine().then(|| Opened::lend(from, to));
+                if kept.is_some() {
+                    Self::committed(from, to)?;
+                }
                 // SAFETY: committed memory of the title's, whole granules of one allocation.
                 let heap: windows::core::Result<ID3D12Heap> = unsafe {
                     device.OpenExistingHeapFromAddress1(from as *const _, (to - from) as usize)
@@ -1686,9 +1766,47 @@ impl Space {
         let both = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
         let made = |flags| self.over(&heap, 0, to - from, flags).map(|r| (r, flags));
         let (resource, flags) = made(both).or_else(|_| made(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))?;
+        std::mem::forget(kept);
         // SAFETY: a plain query.
         let va = unsafe { resource.GetGPUVirtualAddress() };
-        Ok(Shown { resource, va, from, to, later: Default::default(), memory: Behind::Whole(heap), opened, flags })
+        Ok(Shown { resource, va, from, to, later: Default::default(), memory: Behind::Whole(heap), opened, lent: false, flags })
+    }
+
+    /// A block of which nothing is open yet ([`Self::open_parts`]).
+    fn by_parts(&self, from: u64, to: u64, lent: bool) -> Result<Shown, String> {
+        let resource = self.reserved(to - from)?;
+        // SAFETY: a plain query.
+        let va = unsafe { resource.GetGPUVirtualAddress() };
+        let parts = parts_of(part_size(lent), from, to, from, to).map(|_| PartOf::default()).collect();
+        Ok(Shown { resource, va, from, to, later: Default::default(), memory: Behind::Parts(parts), opened: None, lent, flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS })
+    }
+
+    /// What the card has open although it is not all there any more, or not to be written: under Wine the driver refuses every list then. (For the log,
+    /// when the card's device is gone.)
+    pub(crate) fn not_there(&self) -> Vec<String> {
+        // (Whoever has the lock may be waiting for the card, which does nothing any more.)
+        let Ok(b) = self.backing.try_lock() else { return Vec::new() };
+        let whole = self.shown.iter().map_while(|s| s.get()).filter(|s| matches!(s.memory, Behind::Whole(_))).map(|s| (s.from, s.to));
+        let parts = b.open.keys().filter_map(|&(n, i)| {
+            let s = self.shown[n].get()?;
+            Some(s.part_at(i))
+        });
+        let mut wrong = Vec::new();
+        for (from, to) in whole.chain(parts) {
+            let mut at = from;
+            while at < to {
+                let mut m = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: a plain query into our own structure.
+                if unsafe { VirtualQuery(Some(at as *const _), &mut m, size_of_val(&m)) } == 0 {
+                    break;
+                }
+                if m.State != MEM_COMMIT || m.Protect & PAGE_READWRITE == PAGE_PROTECTION_FLAGS(0) {
+                    wrong.push(format!("{at:#x} in {from:#x} to {to:#x}: state {:#x}, protection {:#x}", m.State.0, m.Protect.0));
+                }
+                at = m.BaseAddress as u64 + m.RegionSize as u64;
+            }
+        }
+        wrong
     }
 
     /// The whole granules some bytes lie in, if there is memory behind them that was asked for at one time.
@@ -2154,8 +2272,8 @@ impl Space {
             Some("off with FRUKI_MOTOR_PC_RENDER_CACHED_CHECK=1")
         } else if super::cached::lasting_diff_mode() != 0 {
             Some("off with FRUKI_MOTOR_CACHED_LASTING_DIFF")
-        } else if self.frames_by_copies {
-            Some("the frames' data goes by copies")
+        } else if self.frames_by_copies && !self.copies_watch {
+            Some("the frames' data goes by copies, and FRUKI_MOTOR_COPIES_WATCH is not on")
         } else if card == 0 {
             Some("whole arena in ordinary memory")
         } else {
@@ -2208,8 +2326,8 @@ impl Space {
             // (Without room on the card, too: it stays as it was.)
             Err(why) => tracing::info!("PC renderer: what the processor reads of the frames' data does not lie on the card a second time: {why} (FRUKI_MOTOR_FRAMES_ON_CARD)"),
         }
-        // (Whole granules of them: the arena's pages are 128 KiB each. What the processor wrote there is copied from where they lay: by copies both parts
-        // are one heap. After Mandy, MoonEyes, 793839d1, GPL-3.0-or-later.)
+        // (Whole granules of them: the arena's pages are 128 KiB each. What the processor wrote there is copied from where they lay: the first heap begins with
+        // them, whether both parts are one or not. After Mandy, MoonEyes, 793839d1, GPL-3.0-or-later.)
         let paged = (named / GRANULE).min(card);
         let there = match self.pages_on_card {
             Ok(()) if paged == 0 => Err("there are none".into()),
@@ -2482,6 +2600,13 @@ impl Space {
             }
             return Ok((vec![(card, self.heap(card)?)], card, None));
         }
+        if card != 0
+            && self.frames_by_copies
+            && want_watch
+            && let Some((first, why)) = self.row_by_copies(card, own)
+        {
+            return Ok((vec![(card, first)], 0, why));
+        }
         let looks = looks_for_a_row(crate::panels::on_wine(), std::env::var("FRUKI_MOTOR_FRAMES_ON_CARD").ok().as_deref());
         if card != 0 && !self.frames_by_copies && looks {
             // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
@@ -2539,6 +2664,37 @@ impl Space {
         Ok((vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)], 0, Some("ordinary memory came from a heap")))
     }
 
+    /// The same where the frames' data goes by copies. All of it is ordinary memory there, and one heap would do; but what Windows is to watch cannot come from
+    /// a heap. So that is asked for at the end of one for the rest, and Windows may refuse to watch it. `None`: no place for it was found (it is one heap then).
+    fn row_by_copies(&self, card: u64, own: u64) -> Option<(Heap, Option<&'static str>)> {
+        // (What does not fit is kept until the end, as above.)
+        let (began, mut busy, mut found) = (Instant::now(), Vec::new(), None);
+        while found.is_none() && busy.len() < PLACES {
+            let free = Holes::new();
+            let Ok(first) = self.heap_of(card, cvv::ORDINARY, D3D12_HEAP_FLAG_NONE) else { break };
+            let fits = ordinary_at(first.cpu + card as usize, own as usize, true);
+            drop(free);
+            match fits {
+                OrdinaryAt::Busy => busy.push(first),
+                OrdinaryAt::Watched => found = Some((first, None)),
+                OrdinaryAt::Plain => found = Some((first, Some("MEM_WRITE_WATCH unavailable"))),
+            }
+        }
+        self.counts.heaps.fetch_sub(busy.len() as u64 * card, Relaxed);
+        tracing::info!(
+            "PC renderer: the frames' data by copies: {} places for memory that Windows watches were taken, {} was free, {:.0} ms (FRUKI_MOTOR_COPIES_WATCH)",
+            busy.len(),
+            if found.is_some() { "the next" } else { "none" },
+            began.elapsed().as_secs_f64() * 1e3
+        );
+        if found.is_some() {
+            // (It counts with the heaps, as the block that is one does.)
+            let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
+            self.counts.heaps_most.fetch_max(now, Relaxed);
+        }
+        found
+    }
+
     /// Memory the processor writes in place: the card's, or where that cannot be, ordinary memory that the card reads over the bus.
     fn heap(&self, bytes: u64) -> Result<Heap, String> {
         if self.copies {
@@ -2559,32 +2715,58 @@ impl Space {
     }
 
     /// `first`: it comes before all the rest when the card has not enough, and Windows knows that before it looks for a place for it. (A heap has its
-    /// place as soon as it is made. With a full card that is beside the card, and a rank it gets afterwards does not bring it back.)
+    /// place as soon as it is made. With a full card that is beside the card, and a rank it gets afterwards does not bring it back. That is so for all that are
+    /// not `first`, and the log says how much: the other order has not been measured in the game on anybody's card.)
     fn heap_ranked(&self, bytes: u64, properties: D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, first: bool) -> Result<Heap, String> {
+        let cards = properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0;
         // (NVIDIA's own call to make one is not asked for that.)
-        let later = first && properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0 && (properties.Type != D3D12_HEAP_TYPE_GPU_UPLOAD || cvv::by_windows(&self.device));
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: bytes,
-            Properties: properties,
-            Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | flags | if later { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE },
+        let later = first && cards && (properties.Type != D3D12_HEAP_TYPE_GPU_UPLOAD || cvv::by_windows(&self.device));
+        let make = |later: bool| -> Result<ID3D12Heap, String> {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: bytes,
+                Properties: properties,
+                Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | flags | if later { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE },
+            };
+            // SAFETY: plain creations.
+            unsafe {
+                let heap = if properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD {
+                    cvv::heap(&self.device, &desc)?
+                } else {
+                    let mut heap: Option<ID3D12Heap> = None;
+                    self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
+                    heap.ok_or("no heap")?
+                };
+                if cards {
+                    card::stays(&self.device, &heap, first);
+                }
+                if later {
+                    self.device.MakeResident(&[Some(heap.cast().map_err(err("a heap that gets its place later"))?)]).map_err(err("a heap's place"))?;
+                }
+                Ok(heap)
+            }
+        };
+        // (Where Windows refuses it its place later, it is made as others are. The log says so once: whoever tries that order out has to know.)
+        let ordered = if later {
+            make(true)
+                .inspect_err(|why| {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| tracing::warn!(why, "PC renderer: a heap could not have its rank before its place, and is made as any other"));
+                })
+                .ok()
+        } else {
+            None
+        };
+        if cards && ordered.is_none() && card::short() {
+            self.counts.ranked_late.fetch_add(bytes, Relaxed);
+        }
+        let heap = match ordered {
+            Some(heap) => heap,
+            None => make(false)?,
         };
         let mut whole: Option<ID3D12Resource> = None;
         // SAFETY: plain creations; the whole heap as one buffer gives the processor's address of it, mapped for good.
         unsafe {
-            let heap = if properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD {
-                cvv::heap(&self.device, &desc)?
-            } else {
-                let mut heap: Option<ID3D12Heap> = None;
-                self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
-                heap.ok_or("no heap")?
-            };
-            if properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0 {
-                card::stays(&self.device, &heap, first);
-            }
-            if later {
-                self.device.MakeResident(&[Some(heap.cast().map_err(err("a heap that gets its place later"))?)]).map_err(err("a heap's place"))?;
-            }
             self.device
                 .CreatePlacedResource(&heap, 0, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
                 .map_err(err("a heap's buffer"))?;
@@ -2718,12 +2900,13 @@ impl Space {
         };
         format!(
             "space: {} MiB behind addresses, {} MiB in heaps ({dealt} of them dealt out in pieces: {empty} heaps empty, {half} not half full; {} made ahead ({} of them with the card all but full), {} \
-             when needed at once; at most {}; {} went back; {} mappings, {} ms, {} granules over a seam), {} writes with {} MiB, {} outside; title memory shown in place: {} blocks, {} MiB, {} opened by their address, {} refused; {} granules of it got the card's instead, {} are named by addresses alone, {} buffers of the card's lay there with others",
+             when needed at once; {} MiB so far had their place on a card all but full before their rank, and may lie beside it; at most {}; {} went back; {} mappings, {} ms, {} granules over a seam), {} writes with {} MiB, {} outside; title memory shown in place: {} blocks, {} MiB, {} opened by their address, {} refused; {} granules of it got the card's instead, {} are named by addresses alone, {} buffers of the card's lay there with others",
             (c.backed.load(Relaxed) - c.given_back.load(Relaxed)) >> 20,
             mib(&c.heaps),
             c.ahead.load(Relaxed),
             c.when_short.load(Relaxed),
             c.at_once.load(Relaxed),
+            mib(&c.ranked_late),
             mib(&c.heaps_most),
             c.heaps_gone.load(Relaxed),
             c.mappings.load(Relaxed),
@@ -2869,6 +3052,7 @@ fn one_after_the_other(first: &[usize], second: &[usize], long: usize) -> Option
 
 #[cfg(test)]
 mod tests {
+    use crate::system::memory;
     use windows::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 
     use super::*;
@@ -3132,11 +3316,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_counts_go_to_the_card_only_by_copies_and_where_somebody_said_so() {
-        assert_eq!([None, Some(""), Some("0"), Some("off"), Some("1"), Some(" on ")].map(|said| counts_on_card(true, said).is_ok()), [false, false, false, false, true, true]);
-        assert!(counts_on_card(false, Some("1")).is_err());
-    }
 
     /// What only the card writes can be its own memory there, by every address it has; what lies beside it stays as it was.
     #[test]
@@ -3258,16 +3437,18 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
-    /// There the card can have the frames' data in memory of its own: it sees all of it that the engine said it is done with, and nothing else.
+    /// There the card can have the frames' data in memory of its own: it sees all of it that the engine said it is done with, and nothing else. So it does where
+    /// Windows watches what is written of the lasting data.
     #[test]
     fn without_resizable_bar_the_frames_data_goes_to_the_cards_own_memory() {
         let Some(gpu) = Gpu::get() else { return };
         const READ: u64 = 100 * GRANULE;
         const LEN: u64 = 300 * GRANULE;
         // (The second lies over the border of two windows.)
-        for frames in [3u64 << 34, 0x2b_0000_0000 - 200 * GRANULE] {
+        let (inside, over) = (3u64 << 34, 0x2b_0000_0000 - 200 * GRANULE);
+        for (frames, watch) in [(inside, false), (over, false), (inside, true), (over, true)] {
             let mut space = Space::by_copies(&gpu.device).expect("the space");
-            space.frames_on_card = Ok(());
+            (space.frames_on_card, space.copies_watch) = (Ok(()), watch);
             let cpu = space.arena(frames, LEN, GRANULE, READ).expect("the arena");
             let own = cpu + READ as usize;
             // SAFETY: inside the block, which is mapped for good; nobody else is there.
@@ -3321,6 +3502,16 @@ mod tests {
             // SAFETY: as above.
             unsafe { space.written_back_lasting(own, mine.len()) };
             assert!(seen() == *mine, "all of it");
+            // A little of it is written again, and nobody says so but for the lasting data as a whole.
+            (mine[700_000], mine[9_000_001]) = (mine[700_000] ^ 1, mine[9_000_001] ^ 1);
+            // SAFETY: as above.
+            unsafe { space.written_back_lasting(own, mine.len()) };
+            assert!(seen() == *mine, "what was written since, watched: {watch}");
+            // (Whether Windows has a place for it is not ours to say. Without one all of it goes, and the card sees the same.)
+            let watches = space.cached().expect("the copy").write_watch_active();
+            let line = space.line();
+            assert!(watch || !watches, "nobody asked for it");
+            assert_eq!(line.contains("(2 pages, 1 full)"), watches, "{line}");
             // A word that the processor says behind it: it is on its way before any list is submitted.
             mine[500] ^= 1;
             let before = sent();
@@ -3338,7 +3529,7 @@ mod tests {
             let (window, at) = space.place(frames + 64).expect("a window");
             assert_eq!(gpu.read_buffer(window, at, 4), 77u32.to_le_bytes());
             assert_eq!(space.bytes_on_card(), LEN - READ);
-            println!("{}", sent());
+            println!("asked to watch: {watch}, watches: {watches}; {}", sent());
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
@@ -4033,7 +4224,7 @@ mod tests {
     fn whole_parts_of_a_block_are_opened_and_nothing_beside_it() {
         // A block that begins and ends inside a part.
         let (from, to) = (PART + GRANULE, 4 * PART + GRANULE);
-        let of = |at, end| parts_of(from, to, at, end).collect::<Vec<_>>();
+        let of = |at, end| parts_of(PART, from, to, at, end).collect::<Vec<_>>();
         assert_eq!(of(2 * PART + 5, 2 * PART + 6), [(1, 2 * PART, 3 * PART)]);
         assert_eq!(of(3 * PART - 1, 3 * PART + 1), [(1, 2 * PART, 3 * PART), (2, 3 * PART, 4 * PART)]);
         assert_eq!(of(2 * PART, 3 * PART), [(1, 2 * PART, 3 * PART)]);
@@ -4048,12 +4239,13 @@ mod tests {
     /// A block that is opened by parts, whatever card and system the tests run on. (On Windows the books are right and the card is lost with the first
     /// mapping: a heap opened by its address is shared by all cards, and such a one does not go into reserved buffers there. [`pieces::later`] is Wine's alone.)
     fn in_parts(space: &Space, from: u64, to: u64) -> u64 {
-        let resource = space.reserved(to - from).expect("a reserved buffer");
-        // SAFETY: a plain query.
-        let va = unsafe { resource.GetGPUVirtualAddress() };
-        let parts = parts_of(from, to, from, to).map(|_| PartOf::default()).collect();
+        in_parts_of(space, from, to, false)
+    }
+
+    fn in_parts_of(space: &Space, from: u64, to: u64, lent: bool) -> u64 {
+        let shown = space.by_parts(from, to, lent).expect("a reserved buffer");
+        let va = shown.va;
         let n = space.counts.shows.fetch_add(1, Relaxed) as usize;
-        let shown = Shown { resource, va, from, to, later: Default::default(), memory: Behind::Parts(parts), opened: None, flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
         assert!(space.shown[n].set(shown).is_ok());
         va
     }
@@ -4173,6 +4365,169 @@ mod tests {
         space.also(from + (64 << 20), 16);
         assert!(parts[1].open.load(SeqCst) && !parts[2].open.load(SeqCst));
         space.unpin(pin);
+    }
+
+    #[test]
+    fn streamed_memory_goes_back_while_the_card_was_shown_it() {
+        let Some(gpu) = Gpu::get() else { return };
+        // As `system::streamed` has it: a range of addresses, some pages of which have memory, for as long as somebody has them.
+        const BYTES: u64 = 2_058_240;
+        let at = memory::range(64 << 20, 0, false).expect("a range");
+        let all = BYTES.next_multiple_of(GRANULE) as usize;
+        assert!(memory::commit(at + (4 << 20), all));
+        let from = at as u64 + (4 << 20);
+        let other = pieces::new(4 << 20, 0).expect("a piece") as u64;
+        let space = Space::new(&gpu.device).expect("the space");
+        let read = |address: u64| {
+            space.mapper.settle();
+            let (buffer, place) = space.place(address).expect("a buffer");
+            gpu.read_buffer(buffer, place, 64)
+        };
+        assert_eq!(space.show(other, 100, Wants::Always("a test")), Ok(true));
+        assert_eq!(space.show(from, BYTES, Wants::Buffer), Ok(true));
+        // SAFETY: memory of this test's.
+        unsafe { std::ptr::write_bytes(from as *mut u8, 7, all) };
+        assert_eq!((read(from + BYTES - 64), read(other)), (vec![7; 64], vec![0; 64]));
+        // The texture goes, and then a part of its pages. Whatever the card does next has to work all the same.
+        space.no_longer(from, BYTES);
+        memory::empty(from as usize + (1 << 20), 4 * GRANULE as usize);
+        for _ in 0..20 {
+            assert_eq!(read(other), vec![0; 64]);
+        }
+        // SAFETY: a plain query.
+        assert!(unsafe { gpu.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn what_is_lent_goes_back_when_it_is_closed() {
+        // (The card reads here what is opened by parts, see [`in_parts`].)
+        if !crate::panels::on_wine() {
+            return;
+        }
+        let Some(gpu) = Gpu::get() else { return };
+        let at = memory::range(8 << 20, 2 << 20, false).expect("a range");
+        let (from, all) = (at as u64, 2usize << 20);
+        assert!(memory::commit(at, all));
+        let space = Space::new(&gpu.device).expect("the space");
+        in_parts_of(&space, from, from + (2 << 20), true);
+        let there = |at: usize| Space::committed(at as u64, at as u64 + 1).is_ok();
+        let frames = |n: u64| {
+            for _ in 0..n {
+                space.frame();
+                space.close_unused();
+            }
+        };
+        assert_eq!(space.show(from, 1 << 20, Wants::Buffer), Ok(true));
+        // The first two parts are open and stay, the other two go at once.
+        memory::empty(at, all);
+        assert!(there(at) && there(at + (1 << 20) - 1) && !there(at + (1 << 20)) && space.not_there().is_empty());
+        space.mapper.settle();
+        let (buffer, place) = space.place(from).expect("a buffer");
+        assert_eq!(gpu.read_buffer(buffer, place, 64), vec![0; 64]);
+        // Nobody uses them: they are closed, and then they go as well.
+        space.no_longer(from, 1 << 20);
+        frames(3 * UNUSED);
+        space.mapper.settle();
+        frames(LOOKED_AT);
+        let Behind::Parts(parts) = &space.shown[0].get().unwrap().memory else { panic!("no parts") };
+        assert!(parts.iter().all(|p| !p.open.load(SeqCst)) && space.lock().open.is_empty() && space.lock().closed.is_empty());
+        memory::empty(at, all);
+        assert!(!there(at));
+        // What is not there is not opened, and what came back is.
+        assert!(space.show(from, 100, Wants::Buffer).is_err() && space.not_there().is_empty());
+        assert!(memory::commit(at, all));
+        frames(2 * RETRY);
+        assert_eq!(space.show(from, 100, Wants::Buffer), Ok(true));
+        space.mapper.settle();
+        let (buffer, place) = space.place(from).expect("a buffer");
+        assert_eq!(gpu.read_buffer(buffer, place, 64), vec![0; 64]);
+    }
+
+    #[test]
+    fn what_is_looked_at_is_open() {
+        // (The card reads here what is opened by parts, see [`in_parts`].)
+        if !crate::panels::on_wine() {
+            return;
+        }
+        let Some(gpu) = Gpu::get() else { return };
+        let from = pieces::new(4 << 20, 0).expect("a piece") as u64;
+        let at = memory::range(4 << 20, 2 << 20, false).expect("a range");
+        assert!(memory::commit(at, 1 << 20));
+        let space = Space::new(&gpu.device).expect("the space");
+        in_parts(&space, from, from + (4 << 20));
+        in_parts_of(&space, at as u64, at as u64 + (1 << 20), true);
+        let own = || space.both().iter().filter(|b| b.what == "the title's own memory").map(|b| b.cpu as u64 - from).collect::<Vec<_>>();
+        assert!(own().is_empty());
+        assert_eq!(space.show(from + PART, 100, Wants::Buffer), Ok(true));
+        assert_eq!(space.show(at as u64, 100, Wants::Buffer), Ok(true));
+        // The one part, and nothing of what may go again.
+        assert_eq!(own(), (0..PART / GRANULE).map(|g| PART + g * GRANULE).collect::<Vec<_>>());
+        for _ in 0..2 * LOOKED_AT {
+            space.frame();
+        }
+        assert!(own().is_empty());
+    }
+
+    #[test]
+    fn a_part_with_gaps_is_opened_for_those_who_have_some_of_it() {
+        // (The card reads here what is opened by parts, see [`in_parts`].)
+        if !crate::panels::on_wine() {
+            return;
+        }
+        let Some(gpu) = Gpu::get() else { return };
+        let at = memory::range(8 << 20, 2 << 20, false).expect("a range");
+        let (from, all, page) = (at as u64, 2usize << 20, GRANULE as usize);
+        assert!(memory::commit(at, all));
+        let space = Space::new(&gpu.device).expect("the space");
+        in_parts_of(&space, from, from + (2 << 20), true);
+        assert_eq!(space.show(from, 2 << 20, Wants::Buffer), Ok(true));
+        space.no_longer(from, 2 << 20);
+        for _ in 0..3 * UNUSED {
+            space.frame();
+            space.close_unused();
+        }
+        space.mapper.settle();
+        drop(space.closed(&mut space.lock()));
+        memory::empty(at, all);
+        // Something small gets the first page, and nobody the ones beside it.
+        assert!(memory::commit(at, page));
+        // SAFETY: memory of this test's.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 9, page) };
+        assert_eq!(space.show(from, 100, Wants::Buffer), Ok(true));
+        space.mapper.settle();
+        let (buffer, place) = space.place(from).expect("a buffer");
+        assert_eq!(gpu.read_buffer(buffer, place, 64), vec![9; 64]);
+        assert!(space.not_there().is_empty());
+    }
+
+    #[test]
+    fn memory_that_came_page_by_page_is_opened_as_one() {
+        // (The card reads here what is opened by parts, see [`in_parts`].)
+        if !crate::panels::on_wine() {
+            return;
+        }
+        let Some(gpu) = Gpu::get() else { return };
+        let at = memory::range(8 << 20, 2 << 20, false).expect("a range");
+        let page = GRANULE as usize;
+        let fill = |first: usize, pages: usize, with: u8| {
+            assert!(memory::commit(at + first * page, pages * page));
+            // SAFETY: memory of this test's.
+            unsafe { std::ptr::write_bytes((at + first * page) as *mut u8, with, pages * page) };
+        };
+        // Both ends first, each used by somebody, and then what is between them; some of it goes and comes back.
+        fill(0, 3, 1);
+        fill(6, 4, 2);
+        fill(3, 3, 3);
+        memory::empty(at + 7 * page, page);
+        fill(7, 1, 4);
+        let space = Space::new(&gpu.device).expect("the space");
+        in_parts_of(&space, at as u64, at as u64 + 10 * GRANULE, true);
+        assert_eq!(space.show(at as u64, 10 * GRANULE, Wants::Buffer), Ok(true));
+        space.mapper.settle();
+        for (n, with) in [(0, 1), (2, 1), (3, 3), (6, 2), (7, 4), (9, 2)] {
+            let (buffer, place) = space.place(at as u64 + n * GRANULE).expect("a buffer");
+            assert_eq!(gpu.read_buffer(buffer, place, 64), vec![with; 64], "page {n}");
+        }
     }
 
     #[test]

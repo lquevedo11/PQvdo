@@ -1081,7 +1081,7 @@ fn a_wait_for_the_books_is_told_of() {
     std::thread::scope(|s| {
         let waits = s.spawn(|| {
             let before = told();
-            drop(super::lock_timed(&books));
+            drop(super::lock_timed(&books, super::On::Books));
             told() - before
         });
         std::thread::sleep(std::time::Duration::from_millis(60));

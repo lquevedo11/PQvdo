@@ -1599,3 +1599,10 @@ first one, and with the figures how many there were and how it stands. Nobody ha
 * HDR and Reflex are there, but only their parts are tested: nobody has yet seen the game run with them.
 * What the base tells Ray Reconstruction besides: smudges of glass, colours before what is seen through.
 * HDR on a screen that has it: only the shader is tested, and the engine is told that there is none.
+
+## What leaves a full card first (2027-01-01)
+
+* Twins of depth that no shader wrote go first on cards with less than 12 GB (`FRUKI_MOTOR_TWINS_FIRST_OUT=0` turns it off).
+* A picture larger than those the frame is made of, which nobody wrote for 3600 frames (the map, a photograph), counts as over with (`stale.rs`, `over_with`).
+* Off, measured on an RTX 4050: `FRUKI_MOTOR_LIGHT_ROUND_ONCE` (0.78 to 0.81 ms with the picture at rest) and `FRUKI_MOTOR_SHORT_PROGRAMS` (2 to 4 % less for some, two write
+  something else, and the card was lost in one's test).

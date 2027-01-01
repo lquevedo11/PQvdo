@@ -266,9 +266,13 @@ impl State {
         let each = |n: u64| n as f64 / frames as f64;
         let micros = |all: u64, n: u64| all as f64 / self.ticks as f64 / n.max(1) as f64;
         (frames > 0 && of(What::Slept) + of(What::Found) > 0).then(|| {
+            // (Each by itself, if it slept once a frame: some may come to a processor far later than others of the same rank.)
+            let of_thread = |c: &Counts, what: What| c.0[turn][what as usize].load(Relaxed);
+            let mut late: Vec<_> = counts.iter().filter(|c| of_thread(c, What::Slept) >= frames).map(|c| micros(of_thread(c, What::Late), of_thread(c, What::Slept)) as u64).collect();
+            late.sort_unstable();
             format!(
                 "jobs: {} look on for {} us: {}each with {:.0} jobs; {:.0} found so, {:.0} looks for nothing, {:.2} ms of looking; {:.0} times asleep, up {:.1} us after \
-                 the call; {:.0} calls of {:.1} us, {:.2} ms",
+                 the call; {:.0} calls of {:.1} us, {:.2} ms; up by thread after {late:?} us",
                 if look.at_once >= ALL { "all".to_string() } else { look.at_once.to_string() },
                 look.micros,
                 if turn == LOADING {
@@ -315,6 +319,7 @@ unsafe extern "system" fn next(pool: *const Pool) -> usize {
     match STATE.get() {
         // (A pool with one worker has work now and then: that one sleeps.)
         Some(state) if job == 0 && pool.count > 1 => {
+            crate::render::slow::makes(crate::render::slow::Makes::Jobs);
             let turn = state.now.load(Relaxed);
             // SAFETY: as above.
             MINE.with(|mine| unsafe { look_on(state, state.look(turn), pool, take, |what, n| mine.add(turn, what, n)) })
@@ -531,6 +536,19 @@ mod tests {
         (0..15).for_each(|_| f.one(Duration::from_micros(25_000)));
         (0..5).for_each(|_| f.one(Duration::from_secs(1)));
         assert_eq!((f.count(), f.no_longer(500), f.no_longer(990), f.no_longer(999)), (1000, 16.6, 25.0, 204.7));
+    }
+
+    #[test]
+    fn the_line_tells_threads_that_come_up_late_from_others() {
+        let state = State::new(0, vec![USUAL]);
+        let thread = |slept: u64, micros: u64| -> &'static Counts {
+            let mine: &'static Counts = Box::leak(Box::default());
+            mine.add(LOADING, What::Slept, slept);
+            mine.add(LOADING, What::Late, slept * micros * state.ticks);
+            mine
+        };
+        let line = state.line(LOADING, &[thread(10, 130), thread(20, 8), thread(0, 0)]).unwrap();
+        assert!(line.contains("30 times asleep, up 48.7 us after the call") && line.ends_with("; up by thread after [8, 130] us"), "{line}");
     }
 
     #[test]

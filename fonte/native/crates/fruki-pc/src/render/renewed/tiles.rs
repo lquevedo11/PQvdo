@@ -263,7 +263,7 @@ fn run(gpu: &Gpu, code: &[u8], picture: &[usize], early: [u32; 6]) -> [BTreeSet<
     sorted
 }
 
-fn warp() -> Gpu {
+pub(super) fn warp() -> Gpu {
     // SAFETY: plain creations.
     unsafe {
         let adapter: IDXGIAdapter1 = CreateDXGIFactory1::<IDXGIFactory4>().unwrap().EnumWarpAdapter().unwrap();

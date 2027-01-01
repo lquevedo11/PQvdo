@@ -43,7 +43,8 @@ fn look(seen: &mut Seen, memory: u64, room: u64) -> Option<u64> {
 /// Some seconds of play are over.
 pub(super) fn looked_at() {
     static SEEN: Mutex<Seen> = Mutex::new(Seen::Nothing);
-    let Some((memory, [_, room])) = card::get().map(|card| card.memory).zip(card::given()) else { return };
+    // (Of memory that is the PC's everybody has some.)
+    let Some((memory, [_, room])) = card::get().filter(|card| !card.shared).map(|card| card.memory).zip(card::given()) else { return };
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(taken) = look(&mut seen, memory, room) {
         drop(seen);

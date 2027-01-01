@@ -38,9 +38,10 @@ const PREV_HALF: usize = 16;
 const MIRRORED: usize = 17;
 const HALF: usize = 18;
 const LIGHT: usize = 19;
-/// Of what is written: the light, and kind and frames.
+/// Of what is written: the light, kind and frames, and the picture of half the size.
 const SAYS_LIGHT: usize = 8;
 const SAYS_META: usize = 4;
+const SAYS_HALF: usize = 10;
 
 pub(super) const OTHER: u32 = 0;
 pub(super) const LEAVES: u32 = 3;
@@ -234,8 +235,7 @@ fn launch(
         };
         let pipeline: ID3D12PipelineState = gpu.device.CreateComputePipelineState(&desc).unwrap();
         ManuallyDrop::drop(&mut desc.pRootSignature);
-        let began = std::time::Instant::now();
-        gpu.run(|l| {
+        let list = |l: &ID3D12GraphicsCommandList7| {
             l.SetDescriptorHeaps(&[Some(heap.clone())]);
             l.SetComputeRootSignature(&signature);
             l.SetPipelineState(&pipeline);
@@ -247,18 +247,43 @@ fn launch(
                 l.Dispatch(groups[0], groups[1], 1);
                 l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
             }
-        });
+        };
+        // (A card that had nothing to do runs slowly at first: what wakes it is not counted.)
+        if times > 1 {
+            gpu.run(list);
+        }
+        let began = std::time::Instant::now();
+        gpu.run(list);
         began.elapsed().as_secs_f32() * 1000.0 / times as f32
     }
 }
 
 /// The program with its views at registers, compiled here.
 pub(super) fn ours() -> Option<Vec<u8>> {
+    made("")
+}
+
+/// The same where a group reads what is round its points once ([`super::LIGHT_ONCE`]).
+fn ours_once() -> Option<Vec<u8>> {
+    made("#define FRUKI_MOTOR_LIGHT_ONCE\n")
+}
+
+fn made(with: &str) -> Option<Vec<u8>> {
     let shared = include_str!("../../../../../../shaders/replace/view_heap_layout.hlsli");
     let nearby = include_str!("../../../../../../shaders/replace/light_nearby.hlsli");
     let program = include_str!("../../../../../../shaders/replace/34fb51b8a0312e82.compute.hlsl");
     let program = program.replace("#include \"view_heap_layout.hlsli\"", shared).replace("#include \"light_nearby.hlsli\"", nearby);
-    compiled("cs_6_6", &format!("#define FRUKI_MOTOR_PACK_TABLES\n{program}"))
+    compiled("cs_6_6", &format!("#define FRUKI_MOTOR_PACK_TABLES\n{with}{program}"))
+}
+
+/// Numbers of chance from 0 to 1.
+fn chance(mut seed: u32) -> impl FnMut() -> f32 {
+    move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed >> 8) as f32 / 16_777_216.0
+    }
 }
 
 pub(super) const SIZE: [u32; 2] = [64, 32];
@@ -439,30 +464,96 @@ fn behind_what_drives_is_neither_a_ring_nor_grain() {
     }
 }
 
-/// What the program takes of the card at 2560x1440 by how much of the picture is new, as in a turn of the camera.
+/// Whether a group reads what is round its points once or each point for itself, the program writes the same: with none, some or all of a group's points asking, for nine
+/// points or twenty-five, at the picture's edges, beside the sky, and over depths, kinds and directions of chance.
+#[test]
+fn what_a_group_reads_once_says_the_same() {
+    let (Some(gpu), Some(each), Some(once)) = (Gpu::get(), ours(), ours_once()) else { return };
+    let size = [256u32, 126];
+    let mut unit = chance(0x2545_f491);
+    let mut s = Scene::of(size, |_, _| NOW, |_, _| BEFORE);
+    for i in 0..(size[0] * size[1]) as usize {
+        let (x, y) = (i as u32 % size[0], i as u32 / size[0]);
+        // From left to right more and more points have a young light; and down the picture it is a new one, one of two frames, of three to six, and any of these.
+        let (young, row) = (unit() * 7.0 < (x / 32) as f32, y / 21);
+        let any = (unit() * 6.0) as u32;
+        let frames = match (young, row) {
+            (false, _) => 12,
+            (_, 0) => 0,
+            (_, 1) => 1,
+            (_, 2) => 2 + any % 4,
+            _ => any,
+        };
+        let away = 10.0 + 0.3 * unit();
+        let kind = if row == 4 { (unit() * 4.0) as u32 } else { (x / 16 + y / 16) % 4 };
+        let sky = row == 5 && unit() < 0.2;
+        s.put(DEPTH, i, &[(if sky { 0.0 } else { 1.0 - 1.0 / away }).to_bits()]);
+        s.put(PREV_DEPTH, i, &[(if frames == 0 { 100.0 } else { away }).to_bits()]);
+        s.put(KIND, i, &[0, kind]);
+        s.put(PREV_META, i, &[kind << 6 | frames.max(1)]);
+        let [light, before] = [0; 2].map(|_| [0; 3].map(|_| (unit() * 6.0).to_bits()));
+        s.put(LIGHT, i, &light);
+        s.put(PREV_LIGHT, i, &before);
+        if row >= 3 && unit() < 0.3 {
+            s.put(NORMAL, i, &[0; 3].map(|_| (((unit() * 255.0).floor() + 0.25) / 255.0).to_bits()));
+        }
+    }
+    let [a, b] = [&each, &once].map(|c| s.run(&gpu, c, 1).0);
+    let of = |frames: std::ops::RangeInclusive<u32>| a[SAYS_META].iter().filter(|m| frames.contains(&(*m & 15))).count();
+    let (first, later) = (of(1..=2), of(3..=6));
+    assert!(first > 3000 && later > 1000, "{first} points of two frames or fewer, {later} of three to six");
+    for (n, &f) in WRITTEN.iter().enumerate() {
+        // (Less than half a step of the nine bits the title keeps a light in: the compiler may put the same sums together in another way.)
+        let near = |a: f32, b: f32| (a - b).abs() <= 1e-3 * a.abs().max(0.05);
+        let off = a[n].iter().zip(&b[n]).filter(|(a, b)| a != b && (matches!(f, WORD | WORDS) || !near(f32::from_bits(**a), f32::from_bits(**b)))).count();
+        println!("written {n}: {off} of {} numbers differ", a[n].len());
+        // (That picture's five and six bits are cut off, not rounded: there the last bit of a sum can turn one.)
+        assert!(off == 0 || n == SAYS_HALF && off * 200 < a[n].len(), "written {n}: {off} of {}", a[n].len());
+    }
+}
+
+/// What the program takes of the card by how much of the picture is new, as in a turn of the camera: each point reading for itself, and a group once.
 #[test]
 #[ignore = "a measurement"]
 fn what_new_light_takes_of_the_card() {
-    let (Some(gpu), Some(code)) = (Gpu::get(), ours()) else { return };
-    let [w, h] = [2560u32, 1440];
-    let cases: [(&str, fn(u32) -> u32); 6] = [
-        ("all of it old", |_| 12),
-        ("a tenth new", |x| if x < 256 { 1 } else { 12 }),
-        ("a turn, a twentieth of the picture a frame", |x| (x / 128 + 1).min(12)),
-        ("a fast turn, a sixth a frame", |x| x / 427 + 1),
-        ("all of it four frames old", |_| 4),
-        ("all of it new", |_| 1),
+    let (Some(gpu), Some(each), Some(once)) = (Gpu::get(), ours(), ours_once()) else { return };
+    // (By the column of a picture 2560 points wide, and by which of its group's 32 a point is. Where 12 or 13 of them are new each still reads for itself,
+    // and from 14 on the group does; of those four frames old from 13 on.)
+    let cases: [(&str, fn(u32, u32) -> u32); 11] = [
+        ("all of it old", |_, _| 12),
+        ("a tenth new", |x, _| if x < 256 { 1 } else { 12 }),
+        ("a turn, a twentieth of the picture a frame", |x, _| (x / 128 + 1).min(12)),
+        ("a fast turn, a sixth a frame", |x, _| x / 427 + 1),
+        ("8 points of 32 four frames old", |_, n| if n < 8 { 4 } else { 12 }),
+        ("13 points of 32 four frames old", |_, n| if n < 13 { 4 } else { 12 }),
+        ("16 points of 32 four frames old", |_, n| if n < 16 { 4 } else { 12 }),
+        ("12 points of 32 new", |_, n| if n < 12 { 1 } else { 12 }),
+        ("14 points of 32 new", |_, n| if n < 14 { 1 } else { 12 }),
+        ("all of it four frames old", |_, _| 4),
+        ("all of it new", |_, _| 1),
     ];
-    for (what, frames) in cases {
-        let was = move |x: u32, _| match frames(x) {
-            1 => Before { away: 100.0, ..BEFORE },
-            n => Before { frames: n - 1, ..BEFORE },
-        };
-        let s = Scene::of([w, h], |x, y| Now { light: grain(x, y, 0), ..NOW }, was);
-        s.run(&gpu, &code, 200);
-        let mut took = [0; 7].map(|_| s.run(&gpu, &code, 400).1);
-        took.sort_by(f32::total_cmp);
-        println!("{what}: {:.3} ms ({:.3} to {:.3})", took[3], took[0], took[6]);
+    for [w, h] in [[1280u32, 720]] {
+        for (what, frames) in cases {
+            let was = move |x: u32, y: u32| match frames(x * 2560 / w, y % 4 * 8 + x % 8) {
+                1 => Before { away: 100.0, ..BEFORE },
+                n => Before { frames: n - 1, ..BEFORE },
+            };
+            let s = Scene::of([w, h], |x, y| Now { light: grain(x, y, 0), ..NOW }, was);
+            let mut took = [Vec::new(), Vec::new()];
+            // (Short turns, one after the other: a laptop's card changes its clock meanwhile, and both have to see the same of it.)
+            for turn in 0..8 {
+                for which in [turn % 2, 1 - turn % 2] {
+                    took[which].push(s.run(&gpu, [&each, &once][which], 200).1);
+                }
+            }
+            let [a, b] = took.map(|mut all| {
+                // (The first one wakes the card.)
+                all.remove(0);
+                all.sort_by(f32::total_cmp);
+                format!("{:.3} ms ({:.3} to {:.3})", all[3], all[1], all[5])
+            });
+            println!("{w}x{h}, {what}: {a}, once for a group {b}");
+        }
     }
 }
 
@@ -476,14 +567,7 @@ fn all_else_is_as_the_titles_own_program_has_it() {
     let (Some(gpu), Some(code)) = (Gpu::get(), ours()) else { return };
     let pack = Pack::open(&real()).unwrap();
     let theirs = pack.program(0x34fb_51b8_a031_2e82, Stage::Compute).unwrap();
-    let mut seed = 0x1234_5678u32;
-    let mut any = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        seed
-    };
-    let mut unit = move || (any() >> 8) as f32 / 16_777_216.0;
+    let mut unit = chance(0x1234_5678);
     let size = [256u32, 128];
     let mut s = Scene::of(size, |x, y| Now { kind: (x / 32 + y / 32) % 3, ..NOW }, |x, y| Before { kind: (x / 32 + y / 32) % 3, ..BEFORE });
     for i in 0..(size[0] * size[1]) as usize {

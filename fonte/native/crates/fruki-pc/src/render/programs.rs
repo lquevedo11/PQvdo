@@ -48,6 +48,29 @@ pub(crate) struct Program {
     pub(crate) role: Option<super::recorder::estimate::Role>,
     /// It adds to what the dispatch right before it has cleared ([`adds_up`]).
     pub(crate) adds_up: bool,
+    /// It makes pieces of textures, and there is a wait before it and one behind it ([`MAKES_TEXTURES`]).
+    pub(crate) makes_textures: bool,
+}
+
+/// Programs that make a piece of a texture for others to take up at once, in a place that is soon written over for the next piece: first the ground's painter,
+/// which is a pixel program, then compute programs. The engine does not ask for every wait there should be between them, and a card that does more side by side
+/// than the console's then reads a piece too early or too late: small squares of wrong colours in the grass and by the water, on RX 7000 cards. So we wait
+/// before each and behind it ([`Program::makes_textures`]), on every card, for none has to keep an order nobody asked for.
+/// (The numbers are from what others report, not from a capture of ours, and which of the waits it takes has not been shown.)
+pub(super) const MAKES_TEXTURES: [u64; 9] = [
+    0x7684_dd77_8f02_c82f, // paints the ground
+    0x542c_f11d_9113_c8ad, // packs the ground (BC1)
+    0x4e29_6b18_85c3_7b29, // BC1
+    0x9598_8cc1_e16f_1d89, // BC3
+    0xa2fb_d6dd_5d79_1513, // BC5
+    0xba2e_a928_faff_d2b0, // BC7
+    0x829c_b781_768e_05c0, // skin: its tattoos, and what clothes cover
+    0x6c41_60ea_b4a5_73bb,
+    0xdc33_a831_d92a_ddd1,
+];
+
+fn makes_textures(of: &Pipeline) -> bool {
+    [of.pixel, of.compute].into_iter().flatten().any(|hash| MAKES_TEXTURES.contains(&hash))
 }
 
 /// Adds up how much of the picture is how bright, for the exposure. The engine clears its two buffers with one dispatch and adds to them with the next, and
@@ -245,7 +268,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, every_pixel, samples, sample_mask }))
+                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), makes_textures: makes_textures(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, every_pixel, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -308,7 +331,7 @@ impl Programs {
         let began = Instant::now();
         self.counts.standing.fetch_add(1, Relaxed);
         self.beside(&p.of, quad);
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        let there = !self.wait.is_zero() && super::driver_aside::while_a_draw_waits(|| made.wait(self.wait).is_some());
         self.counts.standing.fetch_sub(1, Relaxed);
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began.elapsed());
@@ -324,16 +347,32 @@ impl Programs {
     }
 
     /// A draw waits for a pipeline: has those made that earlier runs met beside it. Only what is kept on disk: whoever has no more than the one to
-    /// compile gets the processor for that.
+    /// compile gets the processor for that. And only as many as [`Pipelines::room`] says: perhaps no draw ever wants them.
     fn beside(&self, of: &Pipeline, quad: bool) {
         let kept = |of: &Pipeline, quad: bool| self.pipelines.missing(of, quad).is_ok_and(|(what, _)| what == super::pipelines::Missing::Nothing);
         let Some(drawn) = self.drawn.as_ref().filter(|_| !self.wait.is_zero()) else { return };
-        let mut others = drawn.beside(of, quad, self.pipelines.turn_now(), super::pipelines::STAYS).peekable();
-        if others.peek().is_some() && kept(of, quad) {
-            others.filter(|(of, quad)| kept(of, *quad)).for_each(|(of, quad)| {
+        let turn = self.pipelines.turn_now();
+        let mut others = drawn.beside(of, quad, turn, super::pipelines::STAYS).peekable();
+        if others.peek().is_none() || !kept(of, quad) {
+            return;
+        }
+        let (mut room, mut left) = (self.pipelines.room(), false);
+        for (of, quad) in others {
+            if self.pipelines.stays(of, *quad) {
+                continue;
+            }
+            if room == 0 {
+                left = true;
+            } else if kept(of, *quad) {
+                room -= 1;
                 self.counts.beside.fetch_add(1, Relaxed);
                 drop(self.pipelines.prepare(of, *quad));
-            });
+                self.pipelines.stays(of, *quad);
+            }
+        }
+        if left {
+            // (There may be room when the turn is over.)
+            drawn.again(of, quad, turn);
         }
     }
 

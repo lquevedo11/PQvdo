@@ -166,6 +166,9 @@ const FRAMES: usize = 0x75D_F140;
 const CREATE: usize = 0x6_DC20;
 const UNLOCK: usize = 0x4E8_ABE0;
 const RELEASE: usize = 0x4FA_FDB0;
+/// A function with the unlock of the lights' list in it, the lock and the grid its arguments: `push rsi`, `sub rsp, 32`, `mov rsi, rdx`, the call, and back.
+const LIST_UNLOCKED: usize = 0xA0_5D80 - 8;
+const LIST_UNLOCKED_CODE: &[u8] = &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD6, 0xE8, 0x5B, 0x4E, 0x48, 0x04, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3];
 const QUERY_END: usize = 0x248_2AE0;
 const FRAME_END: usize = 0x248_46D0;
 const STRUCTURE_MEMORY: usize = 0x7_5440;
@@ -302,7 +305,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     assert_eq!((functions.len(), hooks::places(false).len()), (86, 85));
     // (The engine's allocator is only called: it goes on to the test's.)
     let there = [&[0x48, 0xB8][..], &(memory as *const () as usize).to_le_bytes(), &[0xFF, 0xE0]].concat();
-    let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (INSISTS, INSISTS_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
+    let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (INSISTS, INSISTS_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false), (LIST_UNLOCKED, LIST_UNLOCKED_CODE, false)]].concat();
     let all = [all, on256::places().into_iter().map(|(place, was)| (place, was, false)).collect()].concat();
     let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL]);
     BASE.store(base, Relaxed);
@@ -542,6 +545,16 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     put(lock + 0x3c, 2u8);
     assert_eq!(at_place!(UNLOCK, fn(usize) -> u64)(lock), 0x101);
     assert_eq!((calls()[0].0, on_card(&d)), (UNLOCK, 32));
+    // Where the engine unlocks the lights' list the grid says how many numbers it wrote: none go, two, all sixteen, and all where it says more than there are.
+    let (list_unlocked, grid) = (at_place!(LIST_UNLOCKED, fn(usize, usize) -> u64), d.m.take(0x28));
+    // SAFETY: the image of the test's, which nobody runs in now.
+    unsafe { hooks::written::put_in(base, hooks::written::How::Part) }.unwrap();
+    for (count, value, has) in [(0u32, 100u32, [32, 0, 0, 0]), (2, 200, [200, 200, 0, 0]), (16, 300, [300; 4]), (17, 400, [400; 4])] {
+        put(AT, [value; 16]);
+        put(grid + 0x24, count);
+        assert_eq!((list_unlocked(lock, grid), calls()[0].0), (0x101, UNLOCK));
+        assert_eq!([0, 1, 2, 15].map(|i| d.gpu.word_at(&d.r.space, (AT + 4 * i) as u64)), has, "{count} numbers");
+    }
     plain(RELEASE, buffer, 0);
     // A buffer of constants the engine takes memory for: ours takes it, on 256 bytes, and the bytes are in it before the engine's function.
     let made = |bind: u16, init: usize| {

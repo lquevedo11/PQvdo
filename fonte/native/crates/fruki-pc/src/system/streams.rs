@@ -118,7 +118,7 @@ extern "system" fn end(_device: usize, stream: *mut Stream) {
     if !stream.is_null() {
         // SAFETY: made by `make`, and the engine is done with it.
         let stream = unsafe { Box::from_raw(stream) };
-        stream.left.wait();
+        reads::wait(&stream.left);
     }
 }
 
@@ -235,7 +235,7 @@ extern "system" fn wait(_device: usize, this: *mut Stream) -> u64 {
     }
     // SAFETY: as above.
     let stream = unsafe { stream(this) };
-    stream.left.wait();
+    reads::wait(&stream.left);
     stream.reset();
     stream.handed_in = false;
     1

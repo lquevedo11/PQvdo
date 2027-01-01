@@ -281,8 +281,9 @@ impl Cached {
     /// # Safety
     /// As [`Self::written_back_whole`].
     pub(crate) unsafe fn written_back_lasting(&self, at: usize, bytes: usize) {
-        // (Marked it goes whole too: the ways below leave out what the processor did not change, and the card may have written there.)
-        if self.watch.is_some() || self.marks.is_some() {
+        // (Marked it goes whole too, unless Windows watches it: to compare would leave out what the processor wrote again as it was, and the card may have
+        // written there. A page that is watched goes whatever was written, and one that nobody wrote keeps what the card put there, as in the card's own memory.)
+        if self.watch.is_some() || self.marks.is_some() && self.lasting_watch.is_none() {
             // SAFETY: caller's contract.
             unsafe { self.written_back_whole(at, bytes) };
             return;
@@ -1250,25 +1251,37 @@ mod tests {
         }
     }
 
-    /// Pages nobody wrote are left out for a copy in the card's memory. Marked they go too, whatever the pages say: the card may have written there.
+    /// What is to go on to the card is marked whole each time, and where Windows watches the pages only those that somebody wrote: also with what they had. The copy
+    /// is the same either way.
     #[test]
-    fn what_is_marked_goes_whole_though_windows_watches_the_pages() {
+    fn of_watched_pages_those_that_were_written_are_marked() {
         const LEN: usize = 2 * BLOCK;
-        let own = alloc_write_watch(LEN);
-        let room = vec![0u64; LEN / 8 + 8];
-        let card = (room.as_ptr() as usize).next_multiple_of(LINE);
-        let marks = Arc::new(Marks::new(LEN));
-        // SAFETY: `own` is `MEM_WRITE_WATCH`, `card` is aligned, both outlive `c`; nobody but this thread is there.
-        unsafe {
-            let c = Cached::new_with_watch(own, card, LEN, true).marking(marks.clone());
-            assert!(c.write_watch_active() && c.is_marking());
-            for _ in 0..2 {
-                ((card + BLOCK + 100) as *mut u8).write_volatile(0xee);
+        for watched in [false, true] {
+            let own = alloc_write_watch(LEN);
+            let room = vec![0u64; LEN / 8 + 8];
+            let card = (room.as_ptr() as usize).next_multiple_of(LINE);
+            let marks = Arc::new(Marks::new(LEN));
+            let all = vec![(0, LEN as u64)];
+            // SAFETY: `own` is `MEM_WRITE_WATCH`, `card` is aligned, both outlive `c`; nobody but this thread is there.
+            unsafe {
+                let c = Cached::new_with_watch(own, card, LEN, watched).marking(marks.clone());
+                assert_eq!((c.write_watch_active(), c.is_marking()), (watched, true));
+                let mine = || std::slice::from_raw_parts(own as *const u8, LEN).to_vec();
+                ((own + 5) as *mut u8).write_volatile(3);
                 c.written_back_lasting(own, LEN);
-                assert_eq!(marks.take(), [(0, LEN as u64)]);
-                assert_eq!(((card + BLOCK + 100) as *const u8).read_volatile(), 0);
+                assert_eq!(marks.take(), all, "the first time");
+                assert!(c.beside() == mine());
+                // One byte is another, one is written as it was.
+                ((own + PAGE + 100) as *mut u8).write_volatile(7);
+                ((own + BLOCK + 100) as *mut u8).write_volatile(0);
+                c.written_back_lasting(own, LEN);
+                let written = vec![(PAGE as u64, PAGE as u64), (BLOCK as u64, PAGE as u64)];
+                assert_eq!(marks.take(), if watched { written } else { all.clone() });
+                assert!(c.beside() == mine());
+                c.written_back_lasting(own, LEN);
+                assert_eq!(marks.take(), if watched { vec![] } else { all }, "nobody wrote since");
+                free_write_watch(own);
             }
-            free_write_watch(own);
         }
     }
 

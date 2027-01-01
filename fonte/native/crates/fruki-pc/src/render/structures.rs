@@ -4,20 +4,9 @@ use super::super::records;
 use super::*;
 use crate::system::pieces;
 
-/// Room for builds to work in, at first. A build that needs more gets it.
-const BENCH: u64 = 32 << 20;
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
-
-/// Memory of the card's for what lies between the engine's data and a structure: unpacked triangles and corners, the builder's own notes, and
-/// the sizes structures can be made smaller to. What one build wrote there is of no use to the next.
-pub(super) struct Bench {
-    buffer: ID3D12Resource,
-    va: u64,
-    bytes: u64,
-    used: u64,
-}
 
 /// A structure the engine wants built.
 struct Job {
@@ -273,10 +262,10 @@ impl Recorder {
 
     /// Room on the bench, which was seen to have it.
     fn bench(&mut self, bytes: u64) -> u64 {
-        let b = self.bench.as_mut().expect("a bench");
-        let at = b.used;
-        b.used = (at + bytes).next_multiple_of(256);
-        debug_assert!(b.used <= b.bytes);
+        let b = self.bench.as_ref().expect("a bench");
+        let at = self.on_bench;
+        self.on_bench = (at + bytes).next_multiple_of(256);
+        debug_assert!(self.on_bench <= b.bytes);
         b.va + at
     }
 
@@ -442,27 +431,22 @@ impl Recorder {
         (space.room(space.title_address(address)) + u64::from(at)).min(0xffff_fff0) as u32 & !3
     }
 
+    /// Its builds share no bench with other recorders': a compute queue's lists run beside all others.
+    pub(super) fn own_bench(&self) -> bool {
+        self.compute_queue || !rays::one_bench()
+    }
+
     /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other.)
     unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64) -> Result<(), String> {
-        let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
+        let all = &self.shared().rays;
+        all.counts.bench_most.fetch_max(bytes, Relaxed);
+        let full = self.bench.as_ref().is_none_or(|b| self.on_bench + bytes > b.bytes);
         if full || batch.builds.iter().any(|b| b.to == to) {
             // SAFETY: the caller's.
             unsafe { self.finish(batch) };
         }
         if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
-            let r = self.shared();
-            let bytes = bytes.next_power_of_two().max(BENCH);
-            let buffer = rays::own_buffer(&r.device, bytes)?;
-            // SAFETY: a plain query.
-            let va = unsafe { buffer.GetGPUVirtualAddress() };
-            let counts = &r.rays.counts;
-            counts.bench_bytes.fetch_add(bytes, Relaxed);
-            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
-                counts.bench_bytes.fetch_sub(old.bytes, Relaxed);
-                r.rays.no_longer(old.buffer);
-            } else {
-                counts.benches.fetch_add(1, Relaxed);
-            }
+            self.bench = Some(all.bench_for(bytes, self.own_bench())?);
         }
         Ok(())
     }
@@ -500,10 +484,11 @@ impl Recorder {
     /// Records everything of a batch.
     unsafe fn finish(&mut self, batch: &mut Batch) {
         let mut batch = std::mem::take(batch);
-        if let Some(b) = &mut self.bench {
-            b.used = 0;
-        }
-        if batch.builds.is_empty() {
+        self.on_bench = 0;
+        // (Where the list is cut in here the next one has no bench yet, and what the builds leave is on this one.)
+        let bench = self.bench.clone();
+        // (No list is open where one was cut and there was no other to be had.)
+        if batch.builds.is_empty() || self.open.is_none() {
             return;
         }
         let r = self.shared();
@@ -567,7 +552,7 @@ impl Recorder {
                 if let Some(p) = r.space.pointer(address) {
                     p.cast::<u64>().write_unaligned(0);
                 }
-                let (Some((buffer, to)), Some(bench)) = (r.space.place(address), &self.bench) else {
+                let (Some((buffer, to)), Some(bench)) = (r.space.place(address), &bench) else {
                     r.why("a structure's smaller size has nowhere to go");
                     continue;
                 };

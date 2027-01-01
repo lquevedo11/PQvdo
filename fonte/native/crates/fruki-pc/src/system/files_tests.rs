@@ -115,6 +115,26 @@ pub(in crate::system) fn packed(blocks: &[(u64, Vec<u8>)]) -> Vec<u8> {
     data
 }
 
+/// Counts what is said as an error.
+struct Errors;
+static ERRORS: AtomicU64 = AtomicU64::new(0);
+
+impl tracing::Subscriber for Errors {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        ERRORS.fetch_add(u64::from(*event.metadata().level() == tracing::Level::ERROR), Relaxed);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 #[test]
 fn the_folder_for_photos_can_always_be_listed() {
     let home = std::env::temp_dir().join(format!("fruki_listed_{}", std::process::id()));
@@ -136,8 +156,9 @@ fn the_folder_for_photos_can_always_be_listed() {
     assert!(!storage.exists());
     assert_eq!(list(&storage), Ok(u16::from(b'.')));
     assert!(storage.is_dir());
-    // Another is not made, and the engine can ask why it cannot be listed (3: there is no such path).
-    assert_eq!(list(&home.join("other")), Err(Some(3)));
+    // Another is not made, and the engine can ask why it cannot be listed (3: there is no such path). It is no error.
+    assert_eq!(tracing::subscriber::with_default(Errors, || list(&home.join("other"))), Err(Some(3)));
+    assert_eq!(ERRORS.load(Relaxed), 0);
     assert!(!home.join("other").exists());
     std::fs::remove_dir_all(&home).unwrap();
 }

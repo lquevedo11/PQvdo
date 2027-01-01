@@ -471,7 +471,7 @@ impl Recorder {
         rows.tight && !self.r.space.named(rows.address, rows.bytes)
     }
 
-    /// Pictures nobody writes lie beside a full card, and on the card again once somebody does.
+    /// Pictures nobody writes lie beside a full card, and on the card again once somebody does ([`Textures::moves`]).
     ///
     /// # Safety
     /// See [`Self::begin`].
@@ -486,8 +486,8 @@ impl Recorder {
         self.mark(clock::COPIES, || "pictures that lie elsewhere from now on".into());
         let r = self.shared();
         let mut moved = HashMap::new();
-        for (object, old) in these {
-            let new = match r.textures.elsewhere(&old) {
+        for (object, old, beside) in these {
+            let new = match r.textures.elsewhere(&old, beside) {
                 Ok(new) => new,
                 Err(why) => {
                     r.why_of("a picture that could not lie elsewhere", || why);
@@ -520,8 +520,8 @@ impl Recorder {
         let shown = p.show(&self.r.space);
         // A buffer of the card's lay there until now, and lists that still run may read it. (That memory goes between two frames, so what an
         // asynchronous list wrote is not looked for again before the next frame's end either.) Not every texture is written each frame: one that was
-        // written once would never get there.
-        if shown == Ok(false) && p.waits() {
+        // written once would never get there. (Nor would one whose memory could not be opened a moment ago: that is tried again after a while.)
+        if shown != Ok(true) && p.waits() {
             self.r.textures.counts.rows_later.fetch_add(1, Relaxed);
             self.r.textures.wrote(vec![t.clone()]);
             return;
@@ -695,6 +695,11 @@ impl Recorder {
         unsafe {
             let from_side = self.side(get(from + end::OBJECT), false)?;
             let to_side = self.side(get(to + end::OBJECT), true)?;
+            // (No shader writes a texture of blocks: what comes into one from a texture shaders do write was packed there, most likely just now. The copy is
+            // behind all of that, also where the program that packed is none of those we know ([`super::super::programs::MAKES_TEXTURES`]).)
+            if matches!((&to_side, &from_side), (Side::Ours(a), Side::Ours(b)) if compressed(a.format) && b.written()) {
+                self.tracker.memory();
+            }
             let (n_to, n_from) = (get::<u32>(to + end::PART), get::<u32>(from + end::PART));
             let all = n_to == u32::MAX || n_from == u32::MAX;
             if all

@@ -182,10 +182,15 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     }
     let own = program::own().ok_or("this is not the game's own PC program")?;
     BASE.store(base, Relaxed);
+    // (What the player says, counts.)
+    let follows = game.stream_budget.is_none();
+    let cards = crate::render::card_own_memory().filter(|_| follows);
+    let target = game.stream_budget.or_else(|| small_card(crate::render::limit::of(crate::render::card_memory()), cards.is_some()));
     let asked = streamed::Asked {
-        target: game.stream_budget.or_else(|| small_card(crate::render::limit::of(crate::render::card_memory()))),
-        // (What the player says, counts.)
-        follows: game.stream_budget.is_none(),
+        target,
+        follows,
+        // (By what the card calls its own. One that says it has nothing gives back nothing: until now it had all the console has, for good.)
+        least: cards.and_then(|own| small_card(crate::render::limit::of(own), false).or(target)),
         awaited: reads::into,
     };
     let store = game.unpacked.as_ref().filter(|_| !crate::mods::file_reads::changed()).and_then(|(folder, bytes)| {
@@ -222,9 +227,11 @@ fn reading_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
 }
 
-/// How much of the world the game should aim for at first with a card of so many bytes: for one with less than 10 GiB, a third of them.
-fn small_card(bytes: u64) -> Option<u64> {
-    (bytes != 0 && bytes < 10 << 30).then_some(bytes / 3)
+/// How much of the world the game should aim for at first with a card of so many bytes: for one with less than 10 GiB, a third of them. Where they are the
+/// PC's (`shared`), no less than the least a player can choose in the menu.
+fn small_card(bytes: u64, shared: bool) -> Option<u64> {
+    const LEAST: u64 = 2000 << 20;
+    (bytes != 0 && bytes < 10 << 30).then_some((bytes / 3).max(if shared { LEAST } else { 0 }))
 }
 
 /// The engine begins a frame: once a second what it aims to have follows the room on the card, if that has little memory.
@@ -282,4 +289,17 @@ fn text(at: *const c_char) -> Option<String> {
 fn registration() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::small_card;
+
+    #[test]
+    fn a_card_begins_with_a_third_and_the_pcs_memory_with_no_less_than_the_menus_least() {
+        let of = |shared| [0, 128, 512, 4096, 7950, 10 * 1024, 12 * 1024].map(|mib: u64| small_card(mib << 20, shared));
+        // A card with memory of its own: to the byte what it was.
+        assert_eq!(of(false), [None, Some(44_739_242), Some(178_956_970), Some(1_431_655_765), Some(2650 << 20), None, None]);
+        assert_eq!(of(true), [None, Some(2000 << 20), Some(2000 << 20), Some(2000 << 20), Some(2650 << 20), None, None]);
+    }
 }

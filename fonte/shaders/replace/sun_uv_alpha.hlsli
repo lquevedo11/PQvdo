@@ -11,7 +11,7 @@
 // render/renewed/leaves.rs.)
 #include "view_heap_layout.hlsli"
 
-uint sun_vertex_index(ByteAddressBuffer indices, uint offset)
+uint sun_vertex_index(LANE_RAW indices, uint offset)
 {
     uint pair = indices.Load(offset & ~3u);
     return (offset & 2u) ? pair >> 16u : pair & 0xffffu;
@@ -19,7 +19,7 @@ uint sun_vertex_index(ByteAddressBuffer indices, uint offset)
 
 // Packed triangles (the title's index stream of its ray tracing geometry). Check counts against the
 // remaining bytes before multiplying, including the whole last index dword.
-bool sun_triangle_indices(ByteAddressBuffer indices, uint shift, uint bytes, uint primitive, out uint3 ids)
+bool sun_triangle_indices(LANE_RAW indices, uint shift, uint bytes, uint primitive, out uint3 ids)
 {
     ids = 0u;
     uint2 header = indices.Load2(shift);
@@ -48,7 +48,7 @@ bool sun_triangle_indices(ByteAddressBuffer indices, uint shift, uint bytes, uin
     return true;
 }
 
-float2 sun_vertex_uv(ByteAddressBuffer vertices, uint at, bool is_float, float scale)
+float2 sun_vertex_uv(LANE_RAW vertices, uint at, bool is_float, float scale)
 {
     if (is_float)
         return asfloat(vertices.Load2(at));
@@ -110,8 +110,8 @@ bool sun_uv_alpha_passes(ByteAddressBuffer records, uint shift, uint record,
     if (((index_shift | bias) & ~12u) != 0u || view_shifts.Load(texture_slot * 4u) != 0u)
         return true;
 
-    ByteAddressBuffer indices = ResourceDescriptorHeap[NonUniformResourceIndex(slots.x)];
-    ByteAddressBuffer vertices = ResourceDescriptorHeap[NonUniformResourceIndex(slots.y)];
+    LANE_RAW indices = LANE_RAW_AT(slots.x);
+    LANE_RAW vertices = LANE_RAW_AT(slots.y);
     uint index_bytes, vertex_bytes;
     indices.GetDimensions(index_bytes);
     vertices.GetDimensions(vertex_bytes);
@@ -150,7 +150,7 @@ bool sun_uv_alpha_passes(ByteAddressBuffer records, uint shift, uint record,
     if (!all(isfinite(unwrapped)))
         return true;
     float2 texcoord = frac(unwrapped);
-    Texture2D<float4> material = ResourceDescriptorHeap[NonUniformResourceIndex(texture_slot)];
+    LANE_PICTURE material = LANE_PICTURE_AT(texture_slot);
     uint tex_width, tex_height;
     material.GetDimensions(tex_width, tex_height);
     uint smaller = min(tex_width, tex_height);

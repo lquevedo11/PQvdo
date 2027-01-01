@@ -260,23 +260,24 @@ impl Buffers {
         self.took(began);
     }
 
-    /// The processor is through with writing, by the engine's record of its lock (before the engine's own function ends that).
+    /// The processor is through with writing, by the engine's record of its lock (before the engine's own function ends that). `written`: only so many
+    /// bytes from the first on, if somebody knows that; where there are not so many it says nothing. Answers how many bytes went to the card.
     ///
     /// # Safety
     /// `lock` is a lock of the engine's (64 bytes), its object and the memory it hands out alive for the call.
-    pub(crate) unsafe fn unlocked(&self, lock: usize) {
+    pub(crate) unsafe fn unlocked(&self, lock: usize, written: Option<u64>) -> u64 {
         const TO_READ: u8 = 1;
         // SAFETY: the caller's.
         let (from, object, mode) = unsafe { (get::<usize>(lock), get::<usize>(lock + 0x30), get::<u8>(lock + 0x3c)) };
         if from == 0 || object == 0 || mode == TO_READ {
-            return;
+            return 0;
         }
         let began = Instant::now();
         // SAFETY: the caller's.
         let s = unsafe { self.seen(object) };
         if self.space.in_arena(s.address) {
             self.space.in_place(s.address, s.len);
-            return;
+            return 0;
         }
         if s.texture() {
             // Rows of texels, which the card copies from where it has memory for them.
@@ -285,24 +286,29 @@ impl Buffers {
             if len != 0 && self.space.backed(from as u64, len) {
                 // SAFETY: the memory of the lock.
                 unsafe { self.put(from as u64, from, len) };
+                return len;
             }
-            return;
+            return 0;
         }
         if s.len == 0 || !Space::holds(s.address, s.len) {
-            return;
+            return 0;
         }
         // SAFETY: the caller's: what was written, if the engine says it (from the first byte of the whole).
         let [begin, end] = unsafe { get::<[u64; 2]>(lock + 0x20) };
         let inside = s.flags & INSIDE != 0;
         let part = !inside && begin < end && end <= s.len;
-        let (at, len) = if part { (begin, end - begin) } else { (0, s.len) };
+        let written = written.filter(|n| !part && *n <= s.len);
+        let (at, len) = if part { (begin, end - begin) } else { (0, written.unwrap_or(s.len)) };
         self.counts.unlocks.fetch_add(1, Relaxed);
-        self.counts.parts.fetch_add(u64::from(part), Relaxed);
+        self.counts.parts.fetch_add(u64::from(part || written.is_some()), Relaxed);
         // (Inside another object's bytes the pointer says where.)
         let address = if inside { from as u64 } else { s.address };
-        // SAFETY: the memory of the lock, or the part of it that was written.
-        unsafe { self.put(address + at, from + at as usize, len) };
+        if len != 0 {
+            // SAFETY: the memory of the lock, or the part of it that was written.
+            unsafe { self.put(address + at, from + at as usize, len) };
+        }
         self.took(began);
+        len
     }
 
     /// The processor wrote a buffer's bytes without a lock (the engine's copies of vertices for its editor).
@@ -505,13 +511,20 @@ mod tests {
         assert_eq!(buffers.books().by_object[&at(&a)], ((m + 0x100) as u64, 32));
         // Written again, but the lock says only which part; then all of it; a lock to read changes nothing.
         put(m + 0x100, [10u32, 20, 30, 40, 50]);
-        unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [4, 12], 2).as_ptr() as usize) };
+        unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [4, 12], 2).as_ptr() as usize, None) };
         assert_eq!([0, 4, 8, 12].map(|i| on_card(m + 0x100 + i)), [1, 20, 30, 4]);
         put(m + 0x100, [11u32, 21]);
-        unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [0, 0], 1).as_ptr() as usize) };
+        unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [0, 0], 1).as_ptr() as usize, None) };
         assert_eq!(on_card(m + 0x100), 1);
-        unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [0, 0], 2).as_ptr() as usize) };
+        unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [0, 0], 2).as_ptr() as usize, None) };
         assert_eq!([0, 4, 8].map(|i| on_card(m + 0x100 + i)), [11, 21, 30]);
+        // Somebody knows how much was written though the lock does not say it: nothing, two words, all 32 bytes, and more than there are (then all of it goes).
+        for (written, went, value, has) in [(0, 0, 100u32, [11, 21, 30]), (8, 8, 200, [200, 200, 30]), (32, 32, 300, [300; 3]), (33, 32, 400, [400; 3])] {
+            put(m + 0x100, [value; 8]);
+            assert_eq!(unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [0, 0], 2).as_ptr() as usize, Some(written)) }, went);
+            assert_eq!([0, 4, 8].map(|i| on_card(m + 0x100 + i)), has, "{written} bytes");
+        }
+        assert_eq!((buffers.counts.unlocks.load(Relaxed), buffers.counts.parts.load(Relaxed)), (6, 4));
         // Without a lock.
         put(m + 0x100, 12u32);
         unsafe { buffers.filled(at(&a)) };
@@ -559,7 +572,7 @@ mod tests {
         unsafe { buffers.created(at(&c)) };
         put(m + 0x200, 6u32);
         assert_eq!(on_card(m + 0x200), 5);
-        unsafe { buffers.unlocked(lock(m + 0x200, at(&c), [0, 0], 2).as_ptr() as usize) };
+        unsafe { buffers.unlocked(lock(m + 0x200, at(&c), [0, 0], 2).as_ptr() as usize, None) };
         assert_eq!(on_card(m + 0x200), 6);
 
         // Constants: the record is passed on.

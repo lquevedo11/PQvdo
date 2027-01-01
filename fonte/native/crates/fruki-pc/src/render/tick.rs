@@ -16,7 +16,7 @@ const APART_US: u64 = 500_000;
 
 /// A thread at a moment.
 #[derive(Clone, Copy)]
-struct At {
+pub(crate) struct At {
     when: Instant,
     /// By the processor's own count, which goes at the speed of `clock` whatever core it is.
     ran: u64,
@@ -25,7 +25,7 @@ struct At {
 }
 
 impl At {
-    fn now() -> At {
+    pub(crate) fn now() -> At {
         let mut ran = 0;
         // SAFETY: this thread's own count, and a counter every x64 processor has.
         unsafe {
@@ -35,7 +35,7 @@ impl At {
     }
 
     /// Microseconds since `earlier`, and those of them it ran.
-    fn since(&self, earlier: &At) -> (u64, u64) {
+    pub(crate) fn since(&self, earlier: &At) -> (u64, u64) {
         let all = self.when.saturating_duration_since(earlier.when).as_micros() as u64;
         let (ran, clock) = (self.ran.saturating_sub(earlier.ran), self.clock.saturating_sub(earlier.clock).max(1));
         (all, (all as f64 * (ran as f64 / clock as f64).min(1.0)) as u64)
@@ -44,14 +44,14 @@ impl At {
 
 /// Since the last line: how many, their microseconds, those of them the thread ran, the longest.
 #[derive(Default)]
-struct Sum([AtomicU64; 4]);
+pub(crate) struct Sum([AtomicU64; 4]);
 
 impl Sum {
     const fn new() -> Sum {
         Sum([const { AtomicU64::new(0) }; 4])
     }
 
-    fn add(&self, (all, ran): (u64, u64)) {
+    pub(crate) fn add(&self, (all, ran): (u64, u64)) {
         for (count, more) in self.0.iter().zip([1, all, ran]) {
             count.fetch_add(more, Relaxed);
         }
@@ -59,7 +59,7 @@ impl Sum {
     }
 
     /// How many, and in milliseconds: each, at work, not at work, the longest.
-    fn take(&self) -> (u64, [f64; 4]) {
+    pub(crate) fn take(&self) -> (u64, [f64; 4]) {
         let [n, all, ran, longest] = self.0.each_ref().map(|c| c.swap(0, Relaxed));
         let each = |us: u64| us as f64 / 1000.0 / n.max(1) as f64;
         (n, [each(all), each(ran), each(all.saturating_sub(ran)), longest as f64 / 1000.0])
@@ -110,6 +110,7 @@ fn slow(cores: &[(u8, u8)]) -> u64 {
 
 /// `tick`, with the time of its thread counted.
 pub(super) fn timed<T>(tick: impl FnOnce() -> T) -> T {
+    super::slow::makes(super::slow::Makes::Tick);
     let begins = At::now();
     if let Some(ended) = ENDED.lock().unwrap_or_else(PoisonError::into_inner).take().filter(|e| e.thread == begins.thread) {
         let apart = begins.since(&ended);

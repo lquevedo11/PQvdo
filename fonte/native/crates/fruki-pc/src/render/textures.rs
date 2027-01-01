@@ -9,7 +9,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
@@ -49,6 +49,9 @@ const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
 
 /// So many kinds of textures the game copies into are named in the log ([`Textures::took_over`]).
 const KINDS: usize = 64;
+
+/// Twins the card had no memory for: after so many frames that is tried again.
+pub(super) const AGAIN: u64 = 120;
 
 /// How often something was done with one whose place another had taken already: what was written then is lost.
 static LATE: AtomicU64 = AtomicU64::new(0);
@@ -90,6 +93,21 @@ impl Shape {
     /// The game draws or computes into it.
     pub(crate) fn drawn(&self) -> bool {
         self.flags & (TARGET | DEPTH | UNORDERED) != 0
+    }
+    /// One of this shape as the card is asked for it: in a format and with flags of the card's own.
+    fn on_card(&self, format: u32, flags: u32) -> D3D12_RESOURCE_DESC1 {
+        D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION(self.dimension as i32),
+            Width: self.width,
+            Height: self.height,
+            DepthOrArraySize: self.depth.max(1) as u16,
+            MipLevels: self.mips as u16,
+            Format: DXGI_FORMAT(format as i32),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: self.samples, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAGS(flags as i32),
+            ..Default::default()
+        }
     }
 }
 
@@ -168,17 +186,28 @@ pub(crate) struct Tex {
     pub(crate) flags: u32,
     pub(crate) planes: u32,
     /// The card has no depth texture that shaders write. They write these of the same texels, one for each plane, which lie at home as well;
-    /// the copies there and back are made where the engine says who comes next (`layouts.rs`).
-    pub(crate) twins: [Option<ID3D12Resource>; 2],
-    /// Memory of the card behind all of that.
-    pub(crate) bytes: u64,
+    /// the copies there and back are made where the engine says who comes next (`layouts.rs`). Once they are there they stay as long as the
+    /// texture does ([`late_twins`]: they may come later than that).
+    twins: OnceLock<[Option<ID3D12Resource>; 2]>,
+    /// Memory of the card behind the texture itself.
+    own: u64,
     pub(crate) in_place: Option<InPlace>,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
     pub(super) used: stale::Used,
-    /// Bytes of the twins, and whether a view for shaders to write was ever of one (1), and whether the texels were ever theirs (2).
+    /// Bytes of the twins, there or yet to come (0: it needs none), and whether a view for shaders to write was ever of one (1), and whether the texels
+    /// were ever theirs (2), and when last.
     pub(crate) twin_bytes: u64,
     pub(crate) twin_asked: AtomicU8,
+    pub(super) twins_used: stale::Used,
+    /// They count least: no shader was about to write them so far ([`stale::unwritten_go_first`]).
+    twins_least: AtomicBool,
+    /// It needs none, or every view for shaders to write shows them ([`super::views::Views::shaders_write`]).
+    pub(super) twins_shown: AtomicBool,
+    /// The frame from which on they are tried for again: the card had no memory for them.
+    twins_again: AtomicU64,
+    /// They lie in the PC's own memory for that, though the texture itself is on the card ([`Textures::moves`]).
+    twins_apart: AtomicBool,
     /// It lies in the PC's own memory ([`Textures::moves`]).
     pub(crate) beside: bool,
     /// How often it came back from there.
@@ -191,6 +220,11 @@ pub(crate) struct Tex {
 unsafe impl Send for Tex {}
 // SAFETY: as above.
 unsafe impl Sync for Tex {}
+
+/// The planes of a texture made in this format.
+fn planes_of(format: u32) -> u32 {
+    if matches!(format, 19 | 44) { 2 } else { 1 }
+}
 
 /// The plain numbers shaders write in place of plane `plane` of a depth texture made in the typeless `format`.
 fn twin_format(format: u32, plane: u32) -> u32 {
@@ -215,33 +249,81 @@ impl Tex {
 
     /// It counts as much as others that are drawn into, or most ([`stale::goes_last`]).
     fn counts_again(&self) {
-        if stale::goes_last(self.bytes, self.flags) {
-            stale::count_most(&self.memory());
+        if stale::goes_last(self.own + self.twin_bytes, self.flags) {
+            stale::count_most(&self.counted());
         } else {
-            stale::count(&self.memory(), false);
+            stale::count(&self.counted(), false);
+        }
+    }
+
+    /// Shaders are about to write its twins: they count as what is drawn into from here on, if they counted least until now.
+    #[inline]
+    pub(super) fn twins_count(&self) {
+        if self.twins_least.load(Relaxed) && self.twins_least.swap(false, Relaxed) {
+            if stale::goes_last(self.own + self.twin_bytes, self.flags) {
+                stale::count_most(&self.its_twins());
+            } else {
+                stale::count_by_size(&self.its_twins(), self.twin_bytes);
+            }
         }
     }
 
     /// All that has memory of its own.
     pub(super) fn memory(&self) -> Vec<&ID3D12Resource> {
-        std::iter::once(&self.resource).chain(self.twins.iter().flatten()).collect()
+        std::iter::once(&self.resource).chain(self.its_twins()).collect()
+    }
+
+    /// The same without twins that count least whatever the texture does.
+    fn counted(&self) -> Vec<&ID3D12Resource> {
+        if self.twins_least.load(Relaxed) { vec![&self.resource] } else { self.memory() }
+    }
+
+    fn its_twins(&self) -> Vec<&ID3D12Resource> {
+        self.twins.get().into_iter().flatten().flatten().collect()
+    }
+
+    /// How much that is.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.own + if self.twins.get().is_some() { self.twin_bytes } else { 0 }
+    }
+
+    /// What shaders write in place of plane `plane`, if that is there.
+    pub(super) fn twin(&self, plane: usize) -> Option<&ID3D12Resource> {
+        self.twins.get()?.get(plane)?.as_ref()
+    }
+
+    /// It is time to look whether the card has room for twins that lie apart. (Every [`AGAIN`] frames.)
+    fn twins_due(&self, now: u64) -> bool {
+        self.twins_apart.load(Relaxed) && now.checked_sub(self.twins_again.load(Relaxed)).is_some_and(|n| n.is_multiple_of(AGAIN))
+    }
+
+    /// The driver has a name for these of its, for when the card stops.
+    fn name(&self, these: &[&ID3D12Resource]) {
+        if super::crash::watched() {
+            let name = HSTRING::from(format!("picture {}, {}x{}x{} format {}", self.id, self.title.width, self.title.height, self.title.depth, self.format));
+            for r in these {
+                // SAFETY: a texture just made; the name is copied.
+                let _ = unsafe { r.SetName(&name) };
+            }
+        }
     }
 
     pub(crate) fn depth(&self) -> bool {
         self.flags & DEPTH != 0
     }
 
-    /// Shaders may write it.
+    /// Shaders may write it as it is now. (Depth that needs twins: only once they are there.)
     pub(crate) fn written(&self) -> bool {
-        self.flags & UNORDERED != 0 || self.twins[0].is_some()
+        self.flags & UNORDERED != 0 || self.twins.get().is_some()
     }
 
-    /// The texture a view for shaders is of, whose plane is `plane`.
-    pub(crate) fn viewed(&self, unordered: bool, plane: u32) -> &ID3D12Resource {
-        if unordered && self.twin_bytes != 0 {
-            self.twin_asked.fetch_or(1, Relaxed);
+    /// The texture a view for shaders is of, whose plane is `plane`. `None`: they are to write twins that are not there.
+    pub(crate) fn viewed(&self, unordered: bool, plane: u32) -> Option<&ID3D12Resource> {
+        if !unordered || self.twin_bytes == 0 {
+            return Some(&self.resource);
         }
-        self.twins.get(plane as usize).and_then(Option::as_ref).filter(|_| unordered).unwrap_or(&self.resource)
+        self.twin_asked.fetch_or(1, Relaxed);
+        self.twin(plane as usize)
     }
 
     /// Whether it is what the title's description asks for. (The number of levels may be given as "all".)
@@ -255,7 +337,7 @@ impl Tex {
         if self.format == 39 && matches!(pc_format(self.title.format), 53 | 55) {
             f = super::depth16::viewed_as(f);
         }
-        if unordered && self.twins[0].is_some() {
+        if unordered && self.twin_bytes != 0 {
             // (Its depth format, or none: the plain numbers. 16-bit depth beside a stencil is 32-bit here, the same number.)
             let plain = twin_format(self.format, plane);
             let own = f == 0 || f == self.format || matches!(f, 20..=22 | 40 | 55) || (self.format, plane, f) == (19, 0, 56);
@@ -342,7 +424,7 @@ impl Tex {
 
     /// A shader (`unordered`: unordered access) view's words as the card takes them, and the part of the texture they name.
     pub(crate) fn view(&self, words: Option<&[u32; 10]>, unordered: bool) -> Option<([u32; 10], Part)> {
-        if unordered && !self.written() {
+        if unordered && self.flags & UNORDERED == 0 && self.twin_bytes == 0 {
             return None;
         }
         let mut w = words.copied().unwrap_or_else(|| self.whole(unordered));
@@ -468,10 +550,12 @@ struct Cards {
     device: ID3D12Device10,
 }
 
-/// A texture that was given up: in which frame, and whether it was to go before that has passed, but somebody had it.
+/// A texture that was given up: in which frame, and whether it was to go before that has passed, but somebody had it. Its bytes then: twins that come
+/// later, for a list that still has it, are not among them.
 struct Gone {
     frame: u64,
     held: bool,
+    bytes: u64,
     tex: Arc<Tex>,
 }
 
@@ -506,8 +590,10 @@ pub(crate) struct Textures {
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
-    /// Some may lie beside the card.
+    /// Some may lie beside the card, or their twins.
     beside: AtomicBool,
+    /// [`late_twins`].
+    late: bool,
     /// Those the log has heard of ([`Self::took_over`]).
     kinds: Mutex<HashSet<(Shape, bool)>>,
 }
@@ -519,6 +605,9 @@ pub(crate) struct Counts {
     pub(crate) failed: AtomicU64,
     pub(crate) released: AtomicU64,
     pub(crate) twins: AtomicU64,
+    /// Of those made when shaders were about to write them: microseconds in all, with their views, and the longest.
+    pub(super) twins_took: AtomicU64,
+    pub(super) twins_longest: AtomicU64,
     /// Textures of the files' kind the game copied into.
     pub(crate) taken_over: AtomicU64,
     pub(crate) bytes: AtomicU64,
@@ -536,6 +625,12 @@ pub(crate) struct Counts {
     /// Textures that came back to the card, and that went beside it; the bytes of both.
     moved: [AtomicU64; 2],
     moved_bytes: AtomicU64,
+    /// Looks at a full card from which none went: none was old enough, or the PC had no memory for them.
+    stayed: [AtomicU64; 2],
+    /// Bytes of those that went beside it only for a switch, and whether those that go now do: before it was full ([`stale::soon`]), and on what the page
+    /// files may grow by ([`stale::by_growth`]).
+    pub(super) switched_bytes: [AtomicU64; 2],
+    switched: [AtomicBool; 2],
     /// Bytes given up so far.
     given_up: AtomicU64,
     /// Bytes made and given up until the frame before.
@@ -569,6 +664,7 @@ impl Textures {
             born: OnceLock::new(),
             left: OnceLock::new(),
             beside: AtomicBool::new(false),
+            late: late_twins(),
             kinds: Mutex::default(),
         })
     }
@@ -625,111 +721,203 @@ impl Textures {
     /// The same in the card's memory, or `beside` it in the PC's own.
     fn make_there(&self, title: Shape, beside: bool) -> Result<Tex, String> {
         let (format, mut casts, flags) = self.plan(&title);
-        let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
-            Dimension: D3D12_RESOURCE_DIMENSION(title.dimension as i32),
-            Width: title.width,
-            Height: title.height,
-            DepthOrArraySize: title.depth.max(1) as u16,
-            MipLevels: title.mips as u16,
-            Format: DXGI_FORMAT(format as i32),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: title.samples, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAGS(flags as i32),
-            ..Default::default()
-        };
-        // (Not the twins of depth, which are neither.)
-        let near = |flags: u32| self.cards.one_queue && flags & (TARGET | DEPTH) != 0;
-        let create = |format: u32, flags: u32, casts: &[u32]| -> windows::core::Result<Option<ID3D12Resource>> {
-            let list: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
-            let mut r: Option<ID3D12Resource> = None;
-            // SAFETY: a plain creation; the descriptions and the list live for the call.
-            unsafe {
-                self.cards.device.CreateCommittedResource3(
-                    &if beside { super::limit::ordinary() } else { D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() } },
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc(format, flags),
-                    if near(flags) { D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON } else { D3D12_BARRIER_LAYOUT_COMMON },
-                    None,
-                    None,
-                    if list.is_empty() { None } else { Some(&list) },
-                    &mut r,
-                )?;
-            }
-            Ok(r)
-        };
         let mut used = format;
-        let mut made = create(format, flags, &casts);
+        let mut made = self.create(&title, beside, format, flags, &casts);
         if !matches!(made, Ok(Some(_))) && !casts.is_empty() {
             // Typeless shows as all of its family; only what other families read is lost.
             casts.clear();
             used = family(format);
-            made = create(used, flags, &[]);
+            made = self.create(&title, beside, used, flags, &[]);
         }
         let resource = match made {
             Ok(Some(r)) => r,
             Ok(None) => return Err(format!("{title:?}: nothing came back")),
             Err(e) => return Err(format!("{title:?} as format {used}: {e}")),
         };
-        // SAFETY: a plain query of a live texture's description.
-        let bytes = |format: u32, flags: u32| unsafe { self.cards.device.GetResourceAllocationInfo2(0, 1, &desc(format, flags), None) }.SizeInBytes;
-        let mut all = bytes(used, flags);
-        let planes = if matches!(used, 19 | 44) { 2 } else { 1 };
+        let planes = planes_of(used);
         // (24-bit depth is copied to and from nothing else; the console has none.)
-        let own = all;
-        let mut twins = [None, None];
-        if title.flags & (DEPTH | UNORDERED) == DEPTH | UNORDERED && matches!(used, 19 | 39 | 53) && title.samples == 1 {
-            for (plane, twin) in twins.iter_mut().enumerate().take(planes as usize) {
-                let format = family(twin_format(used, plane as u32));
-                *twin = create(format, UNORDERED, &[]).map_err(|e| format!("{title:?}, the one shaders write: {e}"))?;
-                all += bytes(format, UNORDERED);
-            }
+        let needs = title.flags & (DEPTH | UNORDERED) == DEPTH | UNORDERED && matches!(used, 19 | 39 | 53) && title.samples == 1;
+        let twin_bytes: u64 = if needs { (0..planes).map(|plane| self.size(&title, family(twin_format(used, plane)), UNORDERED)).sum() } else { 0 };
+        let twins = OnceLock::new();
+        if needs && !self.late {
+            let _ = twins.set(self.twins(&title, used, beside)?);
             self.counts.twins.fetch_add(1, Relaxed);
         }
         // (All levels: the title may leave their number to the API.)
-        // SAFETY: as above.
+        // SAFETY: a plain query of a live texture's description.
         let mips = unsafe { resource.GetDesc() }.MipLevels.into();
-        self.counts.bytes.fetch_add(all, Relaxed);
-        if stale::goes_last(all, flags) {
-            let these: Vec<&ID3D12Resource> = [Some(&resource), twins[0].as_ref(), twins[1].as_ref()].into_iter().flatten().collect();
-            stale::count_most(&these);
+        let t = Tex {
+            near: self.near(flags),
+            id: self.next.fetch_add(1, Relaxed),
+            own: self.size(&title, used, flags),
+            title: Shape { mips, ..title },
+            format: used,
+            casts,
+            flags,
+            planes,
+            in_place: None,
+            laid: 0,
+            used: stale::Used::now(),
+            twin_bytes,
+            twin_asked: AtomicU8::new(0),
+            twins_used: stale::Used::now(),
+            // (Those that come late are written at once. Beside the card there is nothing to make room for.)
+            twins_least: AtomicBool::new(needs && !self.late && !beside && stale::unwritten_go_first()),
+            twins_shown: AtomicBool::new(!(needs && self.late)),
+            twins_again: AtomicU64::new(0),
+            twins_apart: AtomicBool::new(false),
+            beside,
+            back: 0,
+            left: AtomicBool::new(false),
+            twins,
+            resource,
+        };
+        self.counts.bytes.fetch_add(t.bytes(), Relaxed);
+        // (By what it may come to: one with twins that are yet to come counts as if it had them.)
+        if stale::goes_last(t.own + t.twin_bytes, flags) {
+            stale::count_most(&t.counted());
         }
-        let id = self.next.fetch_add(1, Relaxed);
-        super::listing::made(id, title.width, title.height, format);
-        if super::crash::watched() {
-            let name = HSTRING::from(format!("picture {id}, {}x{}x{} format {format}", title.width, title.height, title.depth));
-            for r in [Some(&resource), twins[0].as_ref(), twins[1].as_ref()].into_iter().flatten() {
-                // SAFETY: a texture just made; the name is copied.
-                let _ = unsafe { r.SetName(&name) };
-            }
+        if t.twins_least.load(Relaxed) {
+            stale::count(&t.its_twins(), true);
         }
-        Ok(Tex { resource, near: near(flags), id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0, used: stale::Used::now(), twin_bytes: all - own, twin_asked: AtomicU8::new(0), beside, back: 0, left: AtomicBool::new(false) })
+        super::listing::made(t.id, title.width, title.height, format);
+        t.name(&t.memory());
+        Ok(t)
     }
 
-    /// Which are to lie elsewhere from this frame's end on, and their objects: those beside the card that something was done with since they lie there,
-    /// and if the card is `full` (in that frame) some of those on it that are over with ([`stale::over_with`]) and that nobody wrote for long
-    /// ([`stale::go_beside`]). (An old one that is only read, as maps of shadows are, would be read over the bus from then on: reading brings none back.)
-    pub(super) fn moves(&self, full: Option<u32>) -> Vec<(usize, Arc<Tex>)> {
+    /// [`Tex::near`]. (Not the twins of depth, which are neither.)
+    fn near(&self, flags: u32) -> bool {
+        self.cards.one_queue && flags & (TARGET | DEPTH) != 0
+    }
+
+    fn create(&self, title: &Shape, beside: bool, format: u32, flags: u32, casts: &[u32]) -> windows::core::Result<Option<ID3D12Resource>> {
+        let list: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: a plain creation; the descriptions and the list live for the call.
+        unsafe {
+            self.cards.device.CreateCommittedResource3(
+                &if beside { super::limit::ordinary() } else { D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() } },
+                D3D12_HEAP_FLAG_NONE,
+                &title.on_card(format, flags),
+                if self.near(flags) { D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON } else { D3D12_BARRIER_LAYOUT_COMMON },
+                None,
+                None,
+                if list.is_empty() { None } else { Some(&list) },
+                &mut r,
+            )?;
+        }
+        Ok(r)
+    }
+
+    /// The memory such a texture takes.
+    fn size(&self, title: &Shape, format: u32, flags: u32) -> u64 {
+        // SAFETY: a plain query about a description.
+        unsafe { self.cards.device.GetResourceAllocationInfo2(0, 1, &title.on_card(format, flags), None) }.SizeInBytes
+    }
+
+    /// What shaders write in place of the planes of a depth texture made in the typeless `format`.
+    fn twins(&self, title: &Shape, format: u32, beside: bool) -> Result<[Option<ID3D12Resource>; 2], String> {
+        #[cfg(test)]
+        if TEST_NO_TWINS.get() > 0 {
+            TEST_NO_TWINS.set(TEST_NO_TWINS.get() - 1);
+            return Err("no memory for one shaders write, says the test".to_owned());
+        }
+        let mut twins = [None, None];
+        for (plane, twin) in (0..planes_of(format)).zip(&mut twins) {
+            *twin = self.create(title, beside, family(twin_format(format, plane)), UNORDERED, &[]).map_err(|e| format!("{title:?}, the one shaders write: {e}"))?;
+        }
+        Ok(twins)
+    }
+
+    /// A depth texture that was made without its twins ([`late_twins`]) gets them, in the PC's own memory where the card has none for them (until it has:
+    /// [`Self::moves`]). `false`: there are none. The texture goes on without, what shaders write of it is lost, and after [`AGAIN`] frames that is tried
+    /// again. (One at a time, and not for one that has them: [`super::views::Views::shaders_write`].)
+    pub(super) fn add_twins(&self, t: &Tex) -> bool {
+        let now = self.frame.load(Relaxed);
+        if now < t.twins_again.load(Relaxed) {
+            return false;
+        }
+        let mut made = self.twins(&t.title, t.format, t.beside);
+        let apart = made.is_err() && !t.beside && super::limit::ordinary_has(t.twin_bytes);
+        if apart {
+            made = self.twins(&t.title, t.format, true);
+        }
+        let twins = match made {
+            Ok(twins) => twins,
+            Err(why) => {
+                t.twins_again.store(now + AGAIN, Relaxed);
+                self.fails(why);
+                return false;
+            }
+        };
+        let these: Vec<&ID3D12Resource> = twins.iter().flatten().collect();
+        if stale::goes_last(t.own + t.twin_bytes, t.flags) {
+            stale::count_most(&these);
+        }
+        t.name(&these);
+        let _ = t.twins.set(twins);
+        if apart {
+            t.twins_again.store(now + AGAIN, Relaxed);
+            t.twins_apart.store(true, Relaxed);
+            // (After that: whoever takes this back looks at all of them next.)
+            self.beside.store(true, Release);
+        }
+        self.counts.twins.fetch_add(1, Relaxed);
+        self.counts.bytes.fetch_add(t.twin_bytes, Relaxed);
+        true
+    }
+
+    /// A texture could not be made: the log hears of each kind once.
+    fn fails(&self, why: String) {
+        self.counts.failed.fetch_add(1, Relaxed);
+        let mut f = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if f.len() < 16 && !f.contains(&why) {
+            tracing::warn!(why, "PC renderer: a texture could not be made");
+            f.push(why);
+        }
+    }
+
+    /// Which are to have another place from this frame's end on, their objects, and whether that is beside the card. On the card: those beside it that
+    /// something was done with since they lie there, and those whose twins had to go there without them, once the card has room for both (every write of
+    /// such a one goes over the bus twice; in its new place it gets twins with the next). Beside it, if the card is `full` (in that frame): some of those
+    /// on it that are over with ([`stale::over_with`]) and that nobody wrote for long ([`stale::go_beside`]). (An old one that is only read, as maps of
+    /// shadows are, would be read over the bus from then on: reading brings none back.)
+    pub(super) fn moves(&self, full: Option<u32>) -> Vec<(usize, Arc<Tex>, bool)> {
         let mut these = Vec::new();
-        if self.beside.load(Relaxed) {
+        // (Taken back before they are looked at: another thread may say so again meanwhile, and that has to stay.)
+        if self.beside.swap(false, AcqRel) {
+            let now = self.frame.load(Relaxed);
             let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
-            self.beside.store(all.values().any(|t| t.beside), Relaxed);
-            these.extend(all.iter().filter(|(_, t)| t.beside && !t.used.is_least()).map(|(&o, t)| (o, t.clone())));
+            self.beside.fetch_or(all.values().any(|t| t.beside || t.twins_apart.load(Relaxed)), AcqRel);
+            super::limit::set_idle(all.values().filter(|t| t.beside).map(|t| t.bytes()).sum());
+            let mut comes = 0;
+            for (&object, t) in all.iter().filter(|(_, t)| !t.used.is_least()) {
+                let bytes = t.own + t.twin_bytes;
+                if t.beside || t.twins_due(now) && stale::has_room(comes + bytes) {
+                    comes += bytes;
+                    these.push((object, t.clone(), false));
+                }
+            }
         }
         if let Some(now) = full {
             // (What the title's processor reads in place is written for it; one with samples is no picture that waits for anybody.)
             let all: Vec<_> = self.all().into_iter().filter(|(_, t)| !t.beside && t.used.is_least() && t.in_place.is_none() && t.title.samples == 1).collect();
-            let idle: Vec<_> = all.iter().map(|(_, t)| stale::Idle { bytes: t.bytes, last: t.used.last(), back: t.back }).collect();
+            let idle: Vec<_> = all.iter().map(|(_, t)| stale::Idle { bytes: t.bytes(), last: t.used.last(), back: t.back }).collect();
             let go = stale::go_beside(&idle, now);
-            if super::limit::ordinary_has(go.iter().map(|&i| idle[i].bytes).sum()) {
-                these.extend(go.into_iter().map(|i| all[i].clone()));
+            if go.is_empty() {
+                self.counts.stayed[0].fetch_add(1, Relaxed);
+            } else if let Some(grows) = super::limit::ordinary_has_for_idle(go.iter().map(|&i| idle[i].bytes).sum()) {
+                self.counts.switched.iter().zip([stale::has_room(0), grows]).for_each(|(switched, only)| switched.store(only, Relaxed));
+                these.extend(go.into_iter().map(|i| (all[i].0, all[i].1.clone(), true)));
+            } else {
+                self.counts.stayed[1].fetch_add(1, Relaxed);
             }
         }
         these
     }
 
-    /// One like `t` for its place, beside the card if that lies on it, and on the card if not. (Nothing is in it yet.)
-    pub(super) fn elsewhere(&self, t: &Tex) -> Result<Arc<Tex>, String> {
-        let beside = !t.beside;
+    /// One like `t` for its place, on the card or `beside` it. (Nothing is in it yet.)
+    pub(super) fn elsewhere(&self, t: &Tex, beside: bool) -> Result<Arc<Tex>, String> {
         let new = self.make_there(t.title, beside)?;
         Ok(Arc::new(Tex { laid: t.laid, used: stale::Used::of_another(t.used.last(), beside), back: t.back + u32::from(t.beside), ..new }))
     }
@@ -749,7 +937,12 @@ impl Textures {
             old.left.store(true, Relaxed);
             old.used.goes_first();
             self.counts.moved[usize::from(new.beside)].fetch_add(1, Relaxed);
-            self.counts.moved_bytes.fetch_add(new.bytes, Relaxed);
+            self.counts.moved_bytes.fetch_add(new.bytes(), Relaxed);
+            for (bytes, only) in self.counts.switched_bytes.iter().zip(&self.counts.switched) {
+                if new.beside && only.load(Relaxed) {
+                    bytes.fetch_add(old.bytes(), Relaxed);
+                }
+            }
         }
         self.retire(if took { old } else { new }.clone());
         took
@@ -816,7 +1009,7 @@ impl Textures {
                     let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(first) = there(&all) {
                         // (Nobody has seen this one.)
-                        self.counts.given_up.fetch_add(t.bytes, Relaxed);
+                        self.counts.given_up.fetch_add(t.bytes(), Relaxed);
                         return Some(first);
                     }
                     all.insert(object, t.clone())
@@ -833,12 +1026,7 @@ impl Textures {
                 Some(t)
             }
             Err(why) => {
-                self.counts.failed.fetch_add(1, Relaxed);
-                let mut f = self.failed.lock().unwrap_or_else(|e| e.into_inner());
-                if f.len() < 16 && !f.contains(&why) {
-                    tracing::warn!(why, "PC renderer: a texture could not be made");
-                    f.push(why);
-                }
+                self.fails(why);
                 None
             }
         }
@@ -912,15 +1100,16 @@ impl Textures {
                 tell(p.rows.address, p.rows.bytes);
             }
         }
-        self.counts.given_up.fetch_add(t.bytes, Relaxed);
-        self.waiting.fetch_add(t.bytes, Relaxed);
+        let bytes = t.bytes();
+        self.counts.given_up.fetch_add(bytes, Relaxed);
+        self.waiting.fetch_add(bytes, Relaxed);
         let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
-        gone.push_back(Gone { frame: self.frame.load(Relaxed), held: false, tex: t });
+        gone.push_back(Gone { frame: self.frame.load(Relaxed), held: false, bytes, tex: t });
     }
 
     /// How many bytes were given up and are not gone yet.
     pub(crate) fn given_up(&self) -> u64 {
-        self.gone.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|g| g.tex.bytes).sum()
+        self.gone.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|g| g.bytes).sum()
     }
 
     /// The engine is about to make a texture the card writes. If much was given up and waits for its frames to pass, that goes first: when a setting
@@ -959,14 +1148,14 @@ impl Textures {
             for mut g in std::mem::take(&mut *gone) {
                 // Who still has one may begin a list with it: that waits as before. (Nobody comes to have one any more.)
                 if these.contains(&g.tex.id) && !g.held {
-                    self.waiting.fetch_sub(g.tex.bytes, Relaxed);
+                    self.waiting.fetch_sub(g.bytes, Relaxed);
                     g.held = Arc::strong_count(&g.tex) > 1;
-                    held += if g.held { g.tex.bytes } else { 0 };
+                    held += if g.held { g.bytes } else { 0 };
                 }
                 if these.contains(&g.tex.id) && Arc::strong_count(&g.tex) == 1 { went.push(g.tex) } else { gone.push_back(g) }
             }
         }
-        let (count, bytes) = (went.len(), went.iter().map(|t| t.bytes).sum::<u64>());
+        let (count, bytes) = (went.len(), went.iter().map(|t| t.bytes()).sum::<u64>());
         // (Released outside the lock.)
         drop(went);
         tracing::info!(
@@ -1006,8 +1195,8 @@ impl Textures {
                 done.extend(gone.pop_front());
             }
         }
-        self.waiting.fetch_sub(done.iter().filter(|g| !g.held).map(|g| g.tex.bytes).sum(), Relaxed);
-        self.tell_of_many(done.iter().map(|g| g.tex.bytes).sum());
+        self.waiting.fetch_sub(done.iter().filter(|g| !g.held).map(|g| g.bytes).sum(), Relaxed);
+        self.tell_of_many(done.iter().map(|g| g.bytes).sum());
         // (Freed outside the lock, and not by the engine's thread: [`super::away`].)
         super::away::goes(done.into_iter().map(|g| g.tex));
         let Some(now) = stale::frame() else { return HashSet::new() };
@@ -1021,12 +1210,12 @@ impl Textures {
         let over = stale::written_over(&lies(&all), now);
         let (mut these, mut bytes) = (HashSet::new(), 0);
         for (object, t) in all.iter().zip(over).filter(|((_, t), over)| *over && t.in_place.is_none() && t.title.drawn()).map(|(t, _)| t) {
-            if bytes + t.bytes > AT_A_TIME && bytes != 0 {
+            if bytes + t.bytes() > AT_A_TIME && bytes != 0 {
                 break;
             }
             // (Something may have been done with it just now.)
             if now.saturating_sub(t.used.last()) >= stale::OLD {
-                bytes += t.bytes;
+                bytes += t.bytes();
                 self.released(*object, t.id);
                 these.insert(t.id);
             }
@@ -1055,37 +1244,40 @@ impl Textures {
         let now = all.iter().map(|(_, t)| t.used.last()).max().unwrap_or(0);
         let lies = lies(&all);
         let over_with = stale::over_with(&lies, now);
-        let whole: u64 = all.iter().zip(stale::written_over(&lies, now)).filter(|((_, t), over)| *over && !t.beside).map(|((_, t), _)| t.bytes).sum();
+        let whole: u64 = all.iter().zip(stale::written_over(&lies, now)).filter(|((_, t), over)| *over && !t.beside).map(|((_, t), _)| t.bytes()).sum();
         let mut kinds: Vec<([u64; 4], u64, u64)> = Vec::new();
         let (mut old, mut over, mut least, mut beside) = ([0; 2], [0; 2], 0, [0; 2]);
         for ((_, t), over_with) in all.iter().zip(over_with) {
             if t.beside {
-                beside = [beside[0] + 1, beside[1] + t.bytes];
+                beside = [beside[0] + 1, beside[1] + t.bytes()];
                 continue;
             }
             if over_with {
-                over = [over[0] + 1, over[1] + t.bytes];
+                over = [over[0] + 1, over[1] + t.bytes()];
             }
             if t.used.is_least() {
-                least += t.bytes;
+                least += t.bytes();
             }
             if !stale::is_old(t.used.last(), now) {
                 continue;
             }
-            old = [old[0] + 1, old[1] + t.bytes];
+            old = [old[0] + 1, old[1] + t.bytes()];
             let kind = [t.title.width, t.title.height.into(), t.title.depth.into(), t.title.format.into()];
             match kinds.iter_mut().find(|(k, ..)| *k == kind) {
-                Some((_, n, bytes)) => (*n, *bytes) = (*n + 1, *bytes + t.bytes),
-                None => kinds.push((kind, 1, t.bytes)),
+                Some((_, n, bytes)) => (*n, *bytes) = (*n + 1, *bytes + t.bytes()),
+                None => kinds.push((kind, 1, t.bytes())),
             }
         }
         kinds.sort_by_key(|&(_, _, bytes)| std::cmp::Reverse(bytes));
         let most: Vec<String> = kinds.iter().take(8).map(|([w, h, d, f], n, bytes)| format!("{n}x {w}x{h}x{d} f{f} {}", bytes >> 20)).collect();
         let moved = [&self.counts.moved[1], &self.counts.moved[0], &self.counts.moved_bytes, &LATE].map(|n| n.load(Relaxed));
+        let stayed = self.counts.stayed.each_ref().map(|n| n.load(Relaxed));
+        let switched = self.counts.switched_bytes.each_ref().map(|n| n.load(Relaxed) >> 20);
         format!(
-            "; {} with {} MiB nobody wrote for {} frames ({}); {} with {} MiB are surely over with, {} MiB go first when the card is full, {} MiB lie wholly under others; {} with {} MiB went for that; {} with {} MiB lie beside the card ({} went there, {} came back, {} MiB in all, {} written too late)",
+            "; {} with {} MiB nobody wrote for {} frames ({}); {} with {} MiB are surely over with, {} MiB go first when the card is full, {} MiB lie wholly under others; {} with {} MiB went for that; {} with {} MiB lie beside the card ({} went there, {} came back, {} MiB in all, {} written too late; of the looks at a full card {} found none to go there, and {} no memory of the PC's for them: {}; {} MiB went before it was full: {}, and {} only on what the page files may grow by: {})",
             old[0], old[1] >> 20, stale::OLD, most.join(", "), over[0], over[1] >> 20, least >> 20, whole >> 20, self.counts.let_go.load(Relaxed), self.counts.let_go_bytes.load(Relaxed) >> 20,
-            beside[0], beside[1] >> 20, moved[0], moved[1], moved[2] >> 20, moved[3]
+            beside[0], beside[1] >> 20, moved[0], moved[1], moved[2] >> 20, moved[3], stayed[0], stayed[1], super::limit::idle_line(),
+            switched[0], stale::soon(), switched[1], stale::by_growth()
         )
     }
 
@@ -1120,19 +1312,29 @@ impl Textures {
 
     /// The bytes of those that are there.
     pub(super) fn bytes_there(&self) -> u64 {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.bytes).sum()
+        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.bytes()).sum()
     }
 
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
-        let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
-        // Of the twins there are: their bytes, those no view was ever of, and those that never had the texels.
-        let twins = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold([0; 3], |[all, unseen, unused], t| {
-            let (asked, n) = (t.twin_asked.load(Relaxed), t.twin_bytes);
-            [all + n, unseen + if asked & 1 == 0 { n } else { 0 }, unused + if asked & 2 == 0 { n } else { 0 }]
+        let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes()));
+        // Of the twins there are: their bytes, those no view was ever of, those that never had the texels, and those that did not have them lately. And
+        // the bytes of those nobody needed so far, and how many lie apart from their textures.
+        let now = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.used.last()).max().unwrap_or(0);
+        let twins = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold([0; 6], |[all, unseen, unused, old, not_yet, apart], t| {
+            let (asked, n) = (t.twin_asked.load(Relaxed), t.bytes() - t.own);
+            let old_too = now.saturating_sub(t.twins_used.last()) >= stale::OLD_PICTURE;
+            [
+                all + n,
+                unseen + if asked & 1 == 0 { n } else { 0 },
+                unused + if asked & 2 == 0 { n } else { 0 },
+                old + if old_too { n } else { 0 },
+                not_yet + t.twin_bytes - n,
+                apart + u64::from(t.twins_apart.load(Relaxed)),
+            ]
         });
         format!(
-            "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write: {} MiB there, {} of them in no view so far and {} never written, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
+            "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write: {} MiB there, {} of them in no view so far, {} never written and {} not for {} frames, {} MiB more not needed so far; those made late took {:.1} ms, the longest {:.2}, and those of {} lie in the PC's own memory until the card has room; {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              reads, for which {} copies carried {} MiB ({} of them by a queue of their own, {} put off by a frame){}",
             bytes >> 20,
             c.made.load(Relaxed),
@@ -1143,6 +1345,12 @@ impl Textures {
             twins[0] >> 20,
             twins[1] >> 20,
             twins[2] >> 20,
+            twins[3] >> 20,
+            stale::OLD_PICTURE,
+            twins[4] >> 20,
+            c.twins_took.load(Relaxed) as f32 / 1e3,
+            c.twins_longest.load(Relaxed) as f32 / 1e3,
+            twins[5],
             c.taken_over.load(Relaxed),
             c.bytes.load(Relaxed) >> 20,
             c.in_place.load(Relaxed),
@@ -1159,6 +1367,25 @@ impl Textures {
 fn lets_go() -> bool {
     static KEEPS: OnceLock<bool> = OnceLock::new();
     !*KEEPS.get_or_init(|| !std::env::var("FRUKI_MOTOR_PC_RENDER_KEEPS_ALL").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// With `FRUKI_MOTOR_PC_RENDER_LATE_TWINS=1` a depth texture begins without its twins and gets them at the first write ([`Textures::add_twins`]). On trial:
+/// nobody has looked yet for dark blocks or broken shadows with it, neither on NVIDIA's cards nor on AMD's.
+fn late_twins() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    if TEST_LATE.get() {
+        return true;
+    }
+    *ASKED.get_or_init(|| std::env::var("FRUKI_MOTOR_PC_RENDER_LATE_TWINS").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The textures made from here on get their twins late.
+    pub(super) static TEST_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// So many times there is no memory for twins, on the card or beside it.
+    pub(super) static TEST_NO_TWINS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// A view description from its words.
@@ -1256,8 +1483,40 @@ mod tests {
         assert_eq!([&c.made, &c.again, &c.released].map(|n| n.load(Relaxed)), [2, 0, 0]);
         // One of another shape is put in its place, and the one before goes with the frames.
         let next = all.of(0x2000, &words(3, 128, 64, 1, 1, 10, 1, TARGET)).unwrap();
-        assert!(next.id != first.id && all.given_up() == first.bytes);
+        assert!(next.id != first.id && all.given_up() == first.bytes());
         assert_eq!([&c.made, &c.again].map(|n| n.load(Relaxed)), [3, 1]);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// Twins that come late count from then on, are tried for again after a while when there was no memory for them, and what was given up is taken off as
+    /// it was put on, also when they come to a texture that is given up already.
+    #[test]
+    fn twins_that_come_late_count_from_then_on() {
+        let Some(gpu) = Gpu::get() else { return };
+        TEST_LATE.set(true);
+        let all = Textures::new(&gpu.device).expect("textures");
+        TEST_LATE.set(false);
+        let depth = |object| all.of(object, &words(3, 128, 128, 1, 1, 40, 1, DEPTH | UNORDERED)).expect("made");
+        let (with, without, after) = (depth(0x1000), depth(0x2000), depth(0x3000));
+        let (own, twin) = (with.bytes(), with.twin_bytes);
+        assert!(twin != 0 && with.viewed(true, 0).is_none() && with.viewed(false, 0).is_some() && with.view(None, true).is_some());
+        TEST_NO_TWINS.set(2);
+        assert!(!all.add_twins(&with));
+        TEST_NO_TWINS.set(0);
+        assert!(!all.add_twins(&with), "not at once");
+        assert_eq!((with.written(), with.bytes(), all.counts.failed.load(Relaxed)), (false, own, 1));
+        all.frame.fetch_add(AGAIN, Relaxed);
+        assert!(all.add_twins(&with) && with.written() && with.viewed(true, 0).is_some());
+        assert_eq!((with.bytes(), all.bytes_there()), (own + twin, 3 * own + twin));
+        for object in [0x1000, 0x2000, 0x3000] {
+            all.let_go(object, 0);
+        }
+        assert!(all.add_twins(&after));
+        assert_eq!((all.given_up(), all.waiting.load(Relaxed)), (3 * own + twin, 3 * own + twin));
+        drop((with, without, after));
+        (0..FRAMES).for_each(|_| _ = all.frame());
+        assert_eq!((all.given_up(), all.waiting.load(Relaxed)), (0, 0));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }
@@ -1295,13 +1554,51 @@ mod tests {
         if let Some(gpu) = Gpu::get() {
             let all = Textures::new(&gpu.device).expect("textures");
             let t = all.of(0x9000, &words(3, 128, 128, 6, 1, 53, 1, DEPTH | UNORDERED)).expect("made");
-            assert_eq!((t.format, t.planes, t.twins[0].is_some()), (39, 1, true));
+            assert_eq!((t.format, t.planes, t.twin(0).is_some()), (39, 1, true));
             let seen = |asked: u32, unordered| t.view_format(asked, unordered, 0);
             assert_eq!([54, 56, 0].map(|f| seen(f, false)), [Some(41); 3]);
             assert_eq!(([55, 56, 57, 0].map(|f| seen(f, true)), seen(28, true)), ([Some(41), Some(41), Some(42), Some(41)], None));
             assert_eq!(t.target_view(None, true).map(|(w, _)| w[0]), Some(40));
         }
         super::super::card::TEST_INTEL.set(None);
+    }
+
+    /// What shaders are to write of a depth texture counts least, where that is asked for, until they do, whatever else is done with the texture, and as much
+    /// as Windows has it from then on. With twins that come late there is nothing to put away.
+    #[test]
+    fn twins_go_first_until_shaders_write_them() {
+        let Some(gpu) = Gpu::get() else { return };
+        let ranked = || stale::TEST_RANKED.take();
+        let depth = |all: &Textures, object| all.of(object, &words(3, 2048, 2048, 1, 1, 40, 1, DEPTH | UNORDERED)).expect("made");
+        let all = Textures::new(&gpu.device).expect("textures");
+        ranked();
+        depth(&all, 0x1000).twins_count();
+        assert!(ranked().is_empty(), "nobody asked");
+        stale::TEST_UNWRITTEN.set(true);
+        let t = depth(&all, 0x2000);
+        let of = |r: &ID3D12Resource| r.as_raw() as usize;
+        let (own, twin) = (of(&t.resource), of(t.twin(0).expect("a twin")));
+        assert_eq!(ranked(), [(twin, D3D12_RESIDENCY_PRIORITY_MINIMUM.0)]);
+        // Drawn into again after it counted least itself.
+        t.used.goes_first();
+        t.touch();
+        assert_eq!(ranked(), [(own, D3D12_RESIDENCY_PRIORITY_HIGH.0)]);
+        t.twins_count();
+        t.twins_count();
+        assert_eq!(ranked(), [(twin, D3D12_RESIDENCY_PRIORITY_HIGH.0 + 1)], "16 MiB, and once");
+        t.used.goes_first();
+        t.touch();
+        assert_eq!(ranked().len(), 2);
+        TEST_LATE.set(true);
+        let late = Textures::new(&gpu.device).expect("textures");
+        TEST_LATE.set(false);
+        let t = depth(&late, 0x3000);
+        assert!(late.add_twins(&t));
+        t.twins_count();
+        stale::TEST_UNWRITTEN.set(false);
+        assert!(ranked().is_empty());
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
     }
 
     /// Every kind of texture the game draws into, made on the card, with views of every kind made of it: the debug layer has no word
@@ -1365,7 +1662,7 @@ mod tests {
                     let mut asked = None;
                     typed(&mut asked, true);
                     let (d, _) = t.view(asked.as_ref(), true).unwrap_or_else(|| panic!("{name}: no unordered view"));
-                    gpu.device.CreateUnorderedAccessView(t.viewed(true, 0), None, Some(&as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&d)), views);
+                    gpu.device.CreateUnorderedAccessView(t.viewed(true, 0).expect("there"), None, Some(&as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&d)), views);
                 } else {
                     assert!(t.view(None, true).is_none(), "{name}");
                 }
@@ -1399,7 +1696,7 @@ mod tests {
                 let asked = if dimension == 4 { [asked, 4, 0, plane, 0, 0, 0, 0, 0, 0] } else { [asked, 5, 0, 0, 1, plane, 0, 0, 0, 0] };
                 let (d, part) = t.view(Some(&asked), true).expect("a half shaders write");
                 assert_eq!((d[0], part.plane, d[if dimension == 4 { 3 } else { 5 }]), (is, u32::from(is == 62), 0));
-                let of = t.viewed(true, part.plane);
+                let of = t.viewed(true, part.plane).expect("the half's own");
                 gpu.device.CreateUnorderedAccessView(of, None, Some(&as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&d)), views);
             }
             let mut asked = t.whole(false);

@@ -59,6 +59,38 @@ fn helpers_come_when_many_wait() {
     assert!(lanes.next_for_help(12).is_none() && lanes.waiting() == 11);
 }
 
+/// What somebody stands still for has every other turn, in its order, and the helpers come for it alone while few wait. The rest keeps its order and its share.
+#[test]
+fn what_somebody_stands_still_for_goes_ahead_and_the_rest_goes_on() {
+    let mut lanes = Lanes::default();
+    let mut there = [0; 64];
+    let (left, other) = (Arc::new(Left::default()), Arc::new(Left::default()));
+    let mut add = |lanes: &mut Lanes, lane: usize, at: usize, left: &Arc<Left>| {
+        let read = read_from(Source::Memory(at), 64, Packing::None, &mut there);
+        lanes.add(lane, std::iter::once(Underway::new(read, left.clone())));
+    };
+    for n in 0..5 {
+        add(&mut lanes, URGENT, 100 + n, &other);
+        add(&mut lanes, URGENT, 1 + n, &left);
+    }
+    let later = Arc::new(Left::default());
+    add(&mut lanes, SOMETIME, 50, &later);
+    let which = |(lane, next): (usize, Underway)| match next.read.from {
+        Source::Memory(at) => (lane, at),
+        Source::File(..) => (lane, 0),
+    };
+    assert!(lanes.next_for_help(50).is_none());
+    // (What has time stays in its line, though somebody stands still for it.)
+    assert_eq!((lanes.first(&left), lanes.first(&left), lanes.first(&later), lanes.waiting()), (5, 0, 0, 11));
+    let helped: Vec<_> = [50, 50, 9].into_iter().filter_map(|from| lanes.next_for_help(from)).map(which).collect();
+    assert_eq!(helped, [(WAITED, 1), (WAITED, 2), (URGENT, 100)], "the last with as many waiting as helpers come for anyway");
+    let by_turns: Vec<_> = std::iter::from_fn(|| lanes.take()).take(5).map(which).collect();
+    assert_eq!(by_turns, [(WAITED, 3), (SOMETIME, 50), (WAITED, 4), (URGENT, 101), (WAITED, 5)]);
+    assert!(lanes.next_for_help(50).is_none());
+    let rest: Vec<_> = std::iter::from_fn(|| lanes.take()).map(which).collect();
+    assert_eq!(rest, [(URGENT, 102), (URGENT, 103), (URGENT, 104)]);
+}
+
 #[test]
 fn a_small_processor_has_helpers_enough_for_its_drive() {
     assert_eq!([2, 3, 4, 6].map(helpers), [4, 4, 4, 6]);
@@ -94,7 +126,8 @@ fn no_more_unpack_at_once_than_may_and_nobody_waits_for_good() {
 fn what_is_late_is_not_unpacked_behind_the_game() {
     let (soon, late) = (LATE - Duration::from_millis(1), LATE);
     assert_eq!([SOON, SOMETIME].map(|lane| unpacked_at(true, lane, soon)), [THREAD_PRIORITY_BELOW_NORMAL; 2]);
-    assert_eq!([(true, URGENT, soon), (true, SOON, late), (true, SOMETIME, late), (false, SOMETIME, soon)].map(|(h, l, w)| unpacked_at(h, l, w)), [THREAD_PRIORITY_NORMAL; 4]);
+    let normal = [(true, URGENT, soon), (true, SOON, late), (true, SOMETIME, late), (false, SOMETIME, soon), (true, WAITED, soon)];
+    assert_eq!(normal.map(|(h, l, w)| unpacked_at(h, l, w)), [THREAD_PRIORITY_NORMAL; 5]);
 }
 
 #[test]
@@ -339,7 +372,7 @@ fn many_threads_ask_at_once() {
                     left.add(reads.len());
                     let first = reads[0].to;
                     start((t % 3) as usize, reads.into_iter().map(|read| Underway::new(read, left.clone())).collect());
-                    left.wait();
+                    wait(&left);
                     assert!(!into(first, 64 * 3000), "round {round}");
                     for (i, out) in out.chunks(3000).enumerate() {
                         assert!(out == &says[from(i)..from(i) + 3000], "thread {t}, round {round}, read {i}");

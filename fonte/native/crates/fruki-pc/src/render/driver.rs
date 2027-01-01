@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +51,35 @@ pub(super) fn learnt_nothing(device: &ID3D12Device) -> Result<(), String> {
     // SAFETY: a plain call; there is nothing to signal.
     unsafe { device.SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS, None, None) }
         .map_err(err("what the driver learnt"))
+}
+
+/// The bytes of [`thread`]'s stack, by `FRUKI_MOTOR_WORKER_STACK_MB`. None: as many as Rust gives any thread.
+fn stack_of(said: Option<&str>) -> Option<usize> {
+    match said.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => None,
+        Some(mib) => Some(mib.min(1024) << 20),
+        None => Some(64 << 20),
+    }
+}
+
+/// A thread of ours that pipelines are made on. The driver compiles on the stack of whoever asks it to, and the 2 MiB Rust gives a thread can be too few: on an
+/// RTX 5080 NVIDIA's compiler went over them (`0xc00000fd` in nvgpucomp64.dll) and refused all it was given from then on, others report. Of a larger one
+/// Windows only sets the addresses aside; memory goes to what is used of it.
+pub(super) fn thread() -> std::thread::Builder {
+    static STACK: OnceLock<Option<usize>> = OnceLock::new();
+    let stack = *STACK.get_or_init(|| {
+        let stack = stack_of(std::env::var("FRUKI_MOTOR_WORKER_STACK_MB").ok().as_deref());
+        match stack {
+            Some(bytes) => tracing::info!("PC renderer: threads that pipelines are made on have a stack of up to {} MiB (FRUKI_MOTOR_WORKER_STACK_MB=0: Rust's own 2)", bytes >> 20),
+            None => tracing::info!("PC renderer: threads that pipelines are made on have the stack Rust gives them (FRUKI_MOTOR_WORKER_STACK_MB=0)"),
+        }
+        stack
+    });
+    let thread = std::thread::Builder::new();
+    match stack {
+        Some(bytes) => thread.stack_size(bytes),
+        None => thread,
+    }
 }
 
 /// A number no start had before, as far as anybody can tell.
@@ -240,6 +270,7 @@ pub(super) fn look(last: &mut Option<(Instant, Duration)>, aside: &mut Vec<u32>)
     let threads = its_threads();
     super::driver_aside::put(&threads, aside);
     let now = (Instant::now(), took(&threads));
+    super::driver_aside::say(now.1);
     if let Some((when, was)) = last.replace(now) {
         // (One of them may have ended, and its time with it.)
         LATELY.store((now.1.saturating_sub(was).as_secs_f64() / (now.0 - when).as_secs_f64().max(0.001) * 1e6) as u64, Relaxed);
@@ -326,6 +357,19 @@ mod tests {
             assert!(local.join(name).exists(), "{name}");
         }
         let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn a_thread_that_makes_pipelines_has_a_large_stack() {
+        assert_eq!([None, Some("much"), Some("0"), Some(" 8 "), Some("4096")].map(stack_of), [Some(64 << 20), Some(64 << 20), None, Some(8 << 20), Some(1 << 30)]);
+        let room = || {
+            let (mut low, mut high) = (0, 0);
+            // SAFETY: a plain question about this thread, with two numbers for the answer.
+            unsafe { windows::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+            high - low
+        };
+        let has = thread().spawn(room).unwrap().join().unwrap();
+        assert!(has >= 64 << 20, "{has:#x}");
     }
 
     #[test]

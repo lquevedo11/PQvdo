@@ -40,7 +40,7 @@ fn memory_goes_to_who_gives_it_back() {
     assert!(r.given_back(a, "") && !r.given_back(0x1234_5600, ""));
     assert_eq!(r.at(a), None);
     assert_ne!(r.take(1000).unwrap(), a);
-    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame(true));
     assert_eq!(r.take(1000).unwrap(), a);
 
     // A stretch the engine deals out: pieces are its own to give back, the whole is ours.
@@ -60,11 +60,38 @@ fn memory_goes_to_who_gives_it_back() {
     for at in [b, a] {
         r.given_back(at, "");
     }
-    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame(true));
     // (The second thousand is still taken.)
     assert_eq!(r.structures.bytes().0, quiet + 1024, "{}", r.line());
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn a_bench_grows_by_steps() {
+    let mib = |(needs, own): (u64, bool)| bench_size(needs, own) >> 20;
+    assert_eq!([(1, false), (64 << 20, false), ((64 << 20) + 1, false), (1, true), (33 << 20, true)].map(mib), [64, 64, 96, 32, 64]);
+}
+
+/// A list that was recorded with a bench may be sent long after others got a larger one: then the card must still find it.
+#[test]
+fn a_bench_goes_some_frames_after_the_last_who_had_it() {
+    let Some((_gpu, r)) = rays() else { return };
+    let first = r.bench_for(1, false).unwrap();
+    let larger = r.bench_for(65 << 20, false).unwrap();
+    assert!(Arc::ptr_eq(&larger, &r.bench_for(65 << 20, false).unwrap()) && Arc::ptr_eq(&larger, &r.bench_for(1, false).unwrap()), "one for all");
+    let waiting = || r.benches().others.len();
+    let frames = |n: u64, sure: bool| (0..n).for_each(|_| r.frame(sure));
+    frames(20, true);
+    assert_eq!(waiting(), 1, "somebody has it");
+    drop(first);
+    // (A list does not end, and the frames go on without it.)
+    frames(20, false);
+    assert_eq!(waiting(), 1);
+    frames(super::super::field::FRAMES - 1, true);
+    assert_eq!(waiting(), 1);
+    frames(1, true);
+    assert_eq!(waiting(), 0);
 }
 
 /// The API's description of a geometry of triangles with the engine's formats in it.
@@ -94,10 +121,10 @@ fn what_is_kept_beside_a_structure_follows_it() {
     // (Not before the card is through with the frames that name it.)
     r.given_back(b, "");
     for _ in 1..super::super::field::FRAMES {
-        r.frame();
+        r.frame(true);
         assert_eq!(place(b), UNKEPT, "a list of instances on its way still finds it");
     }
-    r.frame();
+    r.frame(true);
     assert_eq!(place(b), NOWHERE);
     // Pieces of the engine's stretch are dealt out again when it likes. One built at the same place meanwhile stays; one that lies over another
     // ends it at once.
@@ -108,7 +135,7 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert!(r.piece(stretch, 1024));
     assert_eq!(place(stretch), UNKEPT);
     r.built(stretch, is, 0, false);
-    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame(true));
     assert_eq!(place(stretch), UNKEPT, "the new one's");
     r.piece(stretch + 1024, 1024);
     r.built(stretch + 1024, is, 0, false);

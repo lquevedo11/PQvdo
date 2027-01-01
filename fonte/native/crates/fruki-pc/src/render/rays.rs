@@ -318,9 +318,9 @@ pub(crate) struct Counts {
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
-    /// The buffers builds work in, one of each recorder that has built, and their bytes. They stay.
-    pub(super) benches: AtomicU64,
-    pub(super) bench_bytes: AtomicU64,
+    /// The buffers for builds that were made, and the most a single build wanted of one.
+    benches: AtomicU64,
+    pub(super) bench_most: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
     asked: AtomicU64,
     taken: AtomicU64,
@@ -328,6 +328,51 @@ pub(crate) struct Counts {
     refused: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
+}
+
+/// Memory of the card's for what lies between the engine's data and a structure: unpacked triangles and corners, the builder's own notes, and
+/// the sizes structures can be made smaller to. What one build wrote there is of no use to the next.
+pub(super) struct Bench {
+    pub(super) buffer: ID3D12Resource,
+    pub(super) va: u64,
+    pub(super) bytes: u64,
+}
+
+/// A bench grows by this, and one that a recorder has for itself begins with it.
+const BENCH_STEP: u64 = 32 << 20;
+/// What the one for all begins with.
+const BENCH: u64 = 64 << 20;
+
+/// Recorders for the graphics queue build on one bench together, but not on AMD's and Intel's cards, where nobody has seen that yet.
+/// `FRUKI_MOTOR_PC_RENDER_ONE_BENCH` says it for every card: `0` gives each its own, as before 3.3.0, `1` one for all. (The way back until cards of all
+/// three makers have built on the one, and to compare what the two take.)
+pub(super) fn one_bench() -> bool {
+    static ONE: OnceLock<bool> = OnceLock::new();
+    *ONE.get_or_init(|| match std::env::var("FRUKI_MOTOR_PC_RENDER_ONE_BENCH").as_deref().map(str::trim) {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => super::card::radeon().is_none() && !super::card::is_intel(),
+    })
+}
+
+/// How large a bench is made for a build that needs so much. (`own`: see [`Rays::bench_for`].)
+fn bench_size(needs: u64, own: bool) -> u64 {
+    needs.next_multiple_of(BENCH_STEP).max(if own { BENCH_STEP } else { BENCH })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The card has room for no larger bench on this thread (tests).
+    pub(super) static TEST_BENCH_MOST: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+#[derive(Default)]
+struct Benches {
+    /// The graphics queue's. No two batches of builds are on it at once: what a batch records first is a barrier behind all that went before, in its own list
+    /// and in those the queue ran earlier (`Recorder::finish`).
+    shared: Option<Arc<Bench>>,
+    /// Outgrown ones, and those that recorders have for themselves: in which frame somebody last had them.
+    others: Vec<(u64, Arc<Bench>)>,
 }
 
 /// See the module.
@@ -363,7 +408,8 @@ pub(crate) struct Rays {
     /// One of AMD's cards: see [`Self::may_be_updated`] and [`Self::at_once`].
     radeon: Option<Radeon>,
     frame: AtomicU64,
-    old: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// Locked to take one or to put another in its place, never while something is recorded.
+    benches: Mutex<Benches>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
     pub(super) counts: Counts,
@@ -516,7 +562,7 @@ impl Rays {
             signature,
             programs,
             frame: AtomicU64::new(0),
-            old: Mutex::default(),
+            benches: Mutex::default(),
             past: Mutex::default(),
             counts: Counts::default(),
         })
@@ -800,12 +846,38 @@ impl Rays {
         self.taken().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
     }
 
-    /// A buffer the lists recorded so far still use.
-    pub(super) fn no_longer(&self, buffer: ID3D12Resource) {
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
+    fn benches(&self) -> MutexGuard<'_, Benches> {
+        self.benches.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn frame(&self) {
+    /// A bench with room for a build that needs so much, for the list that is being recorded: whoever has it keeps it until nothing more of that list is
+    /// built on it. `own`: for a recorder that shares none ([`super::recorder::Recorder::own_bench`]) and keeps it for its next lists as well.
+    pub(super) fn bench_for(&self, needs: u64, own: bool) -> Result<Arc<Bench>, String> {
+        let mut all = self.benches();
+        // (Under the lock: of two that want a larger one at the same time, the second finds the first one's.)
+        if let Some(there) = all.shared.as_ref().filter(|b| !own && b.bytes >= needs) {
+            return Ok(there.clone());
+        }
+        let make = |bytes: u64| -> Result<Arc<Bench>, String> {
+            #[cfg(test)]
+            if bytes > TEST_BENCH_MOST.get() {
+                return Err("no room for a bench, says a test".to_owned());
+            }
+            let buffer = own_buffer(&self.device, bytes)?;
+            // SAFETY: a plain query.
+            let va = unsafe { buffer.GetGPUVirtualAddress() };
+            Ok(Arc::new(Bench { buffer, va, bytes }))
+        };
+        // (Where the card has no room for all of a step there may be some for this build.)
+        let made = make(bench_size(needs, own)).or_else(|_| make(needs))?;
+        self.counts.benches.fetch_add(1, Relaxed);
+        let before = if own { Some(made.clone()) } else { all.shared.replace(made.clone()) };
+        all.others.extend(before.map(|b| (self.frame.load(Relaxed), b)));
+        Ok(made)
+    }
+
+    /// `sure`: the frames say how far the card is ([`super::ends::Ends::sure`]).
+    pub(super) fn frame(&self, sure: bool) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         // (Before the memory is anybody's again. Where something was built since, the entry is that one's.)
         {
@@ -820,8 +892,19 @@ impl Rays {
         }
         self.structures.frame(now);
         self.pool.frame(now);
-        let old: Vec<_> = self.old.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(since, _)| *since + super::field::FRAMES <= now).collect();
-        super::away::goes(old.into_iter().map(|(_, buffer)| buffer));
+        // (Nobody can come to have one of these any more. A list that was recorded with one may not be sent for long yet, so the frames count from the last
+        // one in which somebody had it, and only while they wait for such a list.)
+        let old: Vec<_> = self
+            .benches()
+            .others
+            .extract_if(.., |(since, bench)| {
+                if !sure || Arc::strong_count(bench) > 1 {
+                    *since = now;
+                }
+                *since + super::field::FRAMES <= now
+            })
+            .collect();
+        super::away::goes(old.into_iter().filter_map(|(_, bench)| Arc::into_inner(bench)).map(|bench| bench.buffer));
     }
 
     /// The buffers programs look a hit's triangle up in, for files: what their names end in, and the bytes that are used.
@@ -854,11 +937,15 @@ impl Rays {
         }
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
+        let (benches, room) = {
+            let all = self.benches();
+            all.shared.iter().chain(all.others.iter().map(|(_, b)| b)).fold((0u64, 0u64), |(n, bytes), b| (n + 1, bytes + b.bytes))
+        };
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; \
-             the builds work in {} buffers of {} MiB",
+             the builds work in {benches} buffers of {} MiB ({} made so far; the most that one build needed was {} KiB)",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -879,8 +966,9 @@ impl Rays {
             n(&c.given_back),
             n(&c.refused),
             n(&c.early),
+            room >> 20,
             n(&c.benches),
-            n(&c.bench_bytes) >> 20
+            n(&c.bench_most) >> 10
         )
     }
 }

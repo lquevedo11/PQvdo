@@ -17,6 +17,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::files::File;
 use super::store::{Key, Store};
+use crate::render::slow::{self, On};
 use crate::render::{Landing, landed, landing};
 
 /// What was done to a file's bytes, and has to be undone.
@@ -123,17 +124,25 @@ impl Underway {
 pub(super) const URGENT: usize = 0;
 pub(super) const SOON: usize = 1;
 pub(super) const SOMETIME: usize = 2;
+/// Those somebody stands still for ([`Lanes::first`]). They have every other turn and pay nothing.
+const WAITED: usize = 3;
+
+/// Whether what somebody stands still for goes ahead where `FRUKI_MOTOR_READS_WAITED_FIRST` says nothing. Not yet: on a quick drive it hardly comes to that
+/// (3 reads in a flight through the city), and slow drives nobody has measured.
+const WAITED_FIRST: bool = false;
 
 /// The reads nobody has begun yet, by how urgent they are. Each kind pays for what it takes, the more urgent ones less, and the one that has paid
 /// least is next.
 #[derive(Default)]
 struct Lanes {
-    waiting: [VecDeque<Underway>; 3],
-    paid: [u64; 3],
+    waiting: [VecDeque<Underway>; 4],
+    paid: [u64; 4],
+    /// Whose turn it was the last time.
+    last: usize,
 }
 
 impl Lanes {
-    const PRICE: [u64; 3] = [1, 4, 16];
+    const PRICE: [u64; 4] = [1, 4, 16, 0];
 
     fn add(&mut self, lane: usize, reads: impl Iterator<Item = Underway>) {
         // (One that had nothing to do cannot save up for later.)
@@ -145,15 +154,37 @@ impl Lanes {
         self.waiting[lane].extend(reads);
     }
 
+    /// Somebody stands still until those of `left` are done: the urgent ones of them leave the line, in their order. How many there were. (The engine marks
+    /// nearly all of its reads as urgent, so such a wait can take as long as all that was asked for before. What it says has time stays where it is: who
+    /// stands still for that only loads, and what plays next is not to wait for it.)
+    fn first(&mut self, left: &Arc<Left>) -> usize {
+        let theirs = |one: &Underway| Arc::ptr_eq(&one.left, left);
+        if !self.waiting[URGENT].iter().any(theirs) {
+            return 0;
+        }
+        let (first, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.waiting[URGENT]).into_iter().partition(theirs);
+        let n = first.len();
+        self.waiting[WAITED].extend(first);
+        self.waiting[URGENT] = rest;
+        n
+    }
+
     #[cfg(test)]
     fn next(&mut self) -> Option<Underway> {
         self.take().map(|(_, next)| next)
     }
 
     /// The next one for a helper and how urgent it is, if so many wait that it is wanted. (Urgent ones too: the engine marks nearly all of its reads
-    /// so. While they were left out, no helper did a read in any of 38 play logs, with up to 1979 waiting and the longest wait 5.8 s.)
+    /// so. While they were left out, no helper did a read in any of 38 play logs, with up to 1979 waiting and the longest wait 5.8 s.) However few there
+    /// are, those somebody stands still for, and no others then: a helper unpacks what has time behind the game's threads ([`unpacked_at`]). The rest have
+    /// their turns with the threads that do not help.
     fn next_for_help(&mut self, from: usize) -> Option<(usize, Underway)> {
-        (self.waiting() >= from).then(|| self.take()).flatten()
+        if self.waiting() >= from {
+            return self.take();
+        }
+        let next = self.waiting[WAITED].pop_front()?;
+        self.last = WAITED;
+        Some((WAITED, next))
     }
 
     fn waiting(&self) -> usize {
@@ -184,8 +215,12 @@ impl Lanes {
     }
 
     fn take(&mut self) -> Option<(usize, Underway)> {
-        let lane = (0..3).filter(|&lane| !self.waiting[lane].is_empty()).min_by_key(|&lane| self.paid[lane])?;
+        let paid_least = (0..WAITED).filter(|&lane| !self.waiting[lane].is_empty()).min_by_key(|&lane| self.paid[lane]);
+        // (By turns: the engine only asks now and then whether most of its reads are there, and those could wait for good while one thread after the other
+        // stands still for some.)
+        let lane = paid_least.filter(|_| self.last == WAITED || self.waiting[WAITED].is_empty()).unwrap_or(WAITED);
         let next = self.waiting[lane].pop_front()?;
+        self.last = lane;
         self.paid[lane] += next.cost() * Self::PRICE[lane];
         Some((lane, next))
     }
@@ -242,6 +277,10 @@ struct Counts {
     /// That waited for [`LATE`] or longer.
     late: AtomicU64,
     failed: AtomicU64,
+    /// How often one of the engine's threads stood still for some, for how long in all (microseconds), and how many went ahead for that.
+    stood: AtomicU64,
+    stood_for: AtomicU64,
+    first: AtomicU64,
 }
 
 /// A read that waited for so long is not one of many that can wait.
@@ -252,7 +291,7 @@ const LATE: Duration = Duration::from_millis(500);
 /// 6 threads: 39 MiB a second for each of ours, for 200 to 800 elsewhere, up to 2,700 reads waiting and the longest 1 to 3 s all the time; the
 /// road and what stands beside it were missing.)
 fn unpacked_at(helps: bool, lane: usize, waited: Duration) -> THREAD_PRIORITY {
-    if helps && lane != URGENT && waited < LATE { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }
+    if helps && [SOON, SOMETIME].contains(&lane) && waited < LATE { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }
 }
 
 /// So many threads unpack at once, if there is a limit (`FRUKI_MOTOR_PC_UNPACK_AT_ONCE`, a test): they take a processor each from the game's own.
@@ -299,6 +338,8 @@ struct Reads {
     help_from: usize,
     /// When more wait than this, all the threads have something to do.
     enough: usize,
+    /// See [`WAITED_FIRST`].
+    waited_first: bool,
     places: Mutex<Places>,
     numbers: AtomicU64,
     store: Option<Store>,
@@ -380,6 +421,7 @@ impl Reads {
             help: Condvar::new(),
             help_from: threads * 4,
             enough: threads,
+            waited_first: WAITED_FIRST,
             places: Mutex::default(),
             numbers: AtomicU64::new(1),
             store,
@@ -410,6 +452,28 @@ impl Reads {
         if waiting >= self.help_from {
             self.help.notify_all();
         }
+    }
+
+    /// Somebody stands still until those of `left` are done.
+    fn hurry(&self, left: &Arc<Left>) {
+        if !self.waited_first {
+            return;
+        }
+        let n = lock(&self.lanes).first(left);
+        self.counts.first.fetch_add(n as u64, Relaxed);
+        // (The others are at work as long as anything waits.)
+        match n {
+            0 => {}
+            1 => self.help.notify_one(),
+            _ => self.help.notify_all(),
+        }
+    }
+
+    /// Somebody stood still for some since then.
+    fn stood(&self, began: Instant) {
+        slow::spent(On::Reads, began.elapsed());
+        self.counts.stood.fetch_add(1, Relaxed);
+        self.counts.stood_for.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 
     /// What each thread does. `helps`: only when many reads wait.
@@ -666,6 +730,17 @@ pub(super) fn start(lane: usize, all: Vec<Underway>) {
     reads().start(lane, all);
 }
 
+/// Comes back when all of `left` are done.
+pub(super) fn wait(left: &Arc<Left>) {
+    if left.none() {
+        return;
+    }
+    let began = Instant::now();
+    reads().hurry(left);
+    left.wait();
+    reads().stood(began);
+}
+
 /// Does these, comes back when all of them are done, and says whether all of them worked.
 pub(super) fn now(all: Vec<Read>) -> bool {
     thread_local! {
@@ -673,17 +748,20 @@ pub(super) fn now(all: Vec<Read>) -> bool {
     }
     /// So many whoever asks does alone: the threads would not have woken up sooner.
     const ALONE: usize = 2;
+    let began = Instant::now();
     let left = Arc::new(Left::default());
     left.add(all.len());
     let mut all: Vec<Underway> = all.into_iter().map(|read| Underway::new(read, left.clone())).collect();
     let mine = if all.len() <= ALONE { all.split_off(0) } else { Vec::new() };
     if !all.is_empty() {
         start(URGENT, all);
+        reads().hurry(&left);
     }
     for read in mine {
         ROOM.with_borrow_mut(|room| reads().finish(read, None, room));
     }
     left.wait();
+    reads().stood(began);
     left.failed.load(SeqCst) == 0
 }
 
@@ -705,7 +783,8 @@ pub(super) fn line() -> String {
     let (counts, mb) = (&reads.counts, |bytes: u64| bytes as f64 / (1 << 20) as f64);
     let waiting = lock(&reads.lanes).waiting();
     format!(
-        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {} by helpers; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed, {} together with the one before, {} late; {}",
+        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {} by helpers; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed, {} together with the one before, {} late; the engine stood still for some {} times, {} ms in all threads, and {} went ahead for that \
+         (FRUKI_MOTOR_READS_WAITED_FIRST: {}); {}",
         take(&counts.reads),
         mb(take(&counts.stored)),
         mb(take(&counts.bytes)),
@@ -718,6 +797,10 @@ pub(super) fn line() -> String {
         take(&counts.failed),
         take(&counts.together),
         take(&counts.late),
+        take(&counts.stood),
+        take(&counts.stood_for) / 1000,
+        take(&counts.first),
+        if reads.waited_first { "on" } else { "off" },
         reads.store.as_ref().map_or_else(|| "nothing is kept".into(), Store::line),
     )
 }
@@ -736,7 +819,8 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
     if let Some(n) = at_once {
         tracing::info!("files: {n} threads unpack at once, no more (FRUKI_MOTOR_PC_UNPACK_AT_ONCE)");
     }
-    if READS.set(Reads { turns: at_once.map(Turns::new), ..Reads::new(threads, store) }).is_err() {
+    let waited_first = crate::render::switched("FRUKI_MOTOR_READS_WAITED_FIRST", WAITED_FIRST);
+    if READS.set(Reads { turns: at_once.map(Turns::new), waited_first, ..Reads::new(threads, store) }).is_err() {
         return Err("the threads that read are there already".into());
     }
     for i in 0..threads + helpers(threads) {

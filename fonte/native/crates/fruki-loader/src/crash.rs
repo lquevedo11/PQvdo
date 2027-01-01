@@ -193,7 +193,33 @@ pub fn step_over_checks(base: usize, bytes: usize, on: bool) {
     STEP_OVER.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Where the title of build b99f876b stops itself because three frames or more in a row were slow and its watchdog knows no reason for it. Behind the
+/// `int3` stands a short jump to where that function ends as it always does, so nothing is wrong afterwards. the base Classic always goes past it: it had
+/// ended the game on cards short of memory (GTX 1660 Ti, RTX 2060 6 GB, 3050, 4060 8 GB).
+const SLOW_FRAMES: usize = 0x227_9daa;
+const SLOW_FRAMES_CODE: [u8; 2] = [0xcc, 0xeb];
+/// That address (nought: it is left as it is), and how often it was stepped over.
+static SLOW_FRAMES_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SLOW_FRAMES_TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Has the title go on where its watchdog stops it over slow frames, with or without [`step_over_checks`]. `build`: the hash of its program, which is
+/// mapped at `base`. Whether that is the known one with the known code there; another one is left as it is.
+pub fn step_over_slow_frames(build: &str, base: usize) -> bool {
+    let at = base.wrapping_add(SLOW_FRAMES);
+    let on = build.starts_with("b99f876b") && base != 0 && diagnostic_bytes(at) == Some(SLOW_FRAMES_CODE);
+    SLOW_FRAMES_AT.store(if on { at } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
 fn steps_over(at: usize, context: &mut CONTEXT) -> bool {
+    if at != 0 && at == SLOW_FRAMES_AT.load(std::sync::atomic::Ordering::Relaxed) && diagnostic_bytes(at) == Some(SLOW_FRAMES_CODE) {
+        let times = SLOW_FRAMES_TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if times.is_power_of_two() {
+            tracing::warn!("the title would have stopped itself over slow frames at +{SLOW_FRAMES:#x}; it goes on ({times} times by now)");
+        }
+        context.Rip = at as u64 + 1;
+        return true;
+    }
     if !STEP_OVER.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
@@ -1240,6 +1266,34 @@ mod check_tests {
         step_over_checks(base + 2, 1, true);
         assert!(!steps_over(base + 1, &mut context), "not the title's");
         step_over_checks(0, 0, false);
+    }
+
+    #[test]
+    fn the_stop_over_slow_frames_is_stepped_over_in_its_own_build_alone() {
+        let mut image = vec![0u8; SLOW_FRAMES + 2];
+        let base = image.as_mut_ptr() as usize;
+        let stop = base + SLOW_FRAMES;
+        // SAFETY: plain data.
+        let (mut context, mut fault): (CONTEXT, windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) = unsafe { std::mem::zeroed() };
+        image[SLOW_FRAMES..].copy_from_slice(&[0xcc, 0xe8]);
+        assert!(!step_over_slow_frames("b99f876b74d4a77f", base), "no short jump behind it");
+        image[SLOW_FRAMES + 1] = 0xeb;
+        assert!(!step_over_slow_frames("0000000000000000", base) && !step_over_slow_frames("b99f876b74d4a77f", 0));
+        assert!(!steps_over(stop, &mut context), "nobody asked for it");
+
+        // Through the handler of exceptions.
+        assert!(step_over_slow_frames("b99f876b74d4a77f", base));
+        context.Rip = stop as u64;
+        fault.ExceptionCode = EXCEPTION_BREAKPOINT;
+        fault.ExceptionAddress = stop as *mut _;
+        let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut fault, ContextRecord: &mut context };
+        // SAFETY: both records live here.
+        assert_eq!(unsafe { handler(&mut info) }, -1);
+        assert_eq!(context.Rip, stop as u64 + 1);
+        assert!(!steps_over(stop + 1, &mut context), "another place");
+        image[SLOW_FRAMES + 1] = 0x90;
+        assert!(!steps_over(stop, &mut context), "changed since");
+        assert!(!step_over_slow_frames("b99f876b74d4a77f", base));
     }
 }
 

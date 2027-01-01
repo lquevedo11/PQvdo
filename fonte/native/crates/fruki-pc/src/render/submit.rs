@@ -26,6 +26,7 @@ use windows::Win32::System::Threading::{
 use windows::core::Interface;
 
 use super::away::{Away, Trip};
+use super::carry::Took;
 use super::clock;
 use super::files::word;
 use super::labels;
@@ -204,8 +205,11 @@ pub(crate) struct Counts {
     stale: AtomicU64,
     nowhere: AtomicU64,
     wrong: AtomicU64,
-    /// Time in the queues' `ExecuteCommandLists`.
+    /// Time in the queues' `ExecuteCommandLists`, with all that comes before and behind it.
     microseconds: AtomicU64,
+    /// Of that: until all is on its way that the lists need (copies, memory), and the call itself.
+    before: Took,
+    itself: Took,
     /// The longest time from a list's beginning until the card was through with it, in microseconds, since the last line. (What lists use is given
     /// back some frames after its last use: they have to be through by then.)
     longest: AtomicU64,
@@ -327,6 +331,8 @@ impl Submission {
         if self.mapper.before(queue).unwrap_or(false) {
             g.behind |= super::work::MEMORY;
         }
+        slow::spent(On::Ahead, began.elapsed());
+        self.counts.before.since(began);
         let behind = std::mem::take(&mut g.behind);
         if which == 0 {
             super::lead::sent(g.signalled + 1);
@@ -335,8 +341,10 @@ impl Submission {
         if std::mem::take(&mut g.own_rows) {
             self.away.first(queue, g.rows);
         }
+        let itself = Instant::now();
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
+        self.counts.itself.since(itself);
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
         g.group.clear();
         if !g.trips.is_empty()
@@ -439,7 +447,7 @@ impl Submission {
             let done = self.land();
             if done.contains(&u64::MAX) {
                 if !std::mem::replace(&mut gone, true) {
-                    tracing::error!("PC renderer: nothing that was sent to the card comes back{}", super::crash::told(&self.device));
+                    tracing::error!("PC renderer: nothing that was sent to the card comes back{}{}", super::crash::told(&self.device), super::hooks::not_there());
                 }
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
@@ -542,8 +550,8 @@ impl Submission {
         let all = |v: &[AtomicU64]| v.iter().map(|v| n(v).to_string()).collect::<Vec<_>>().join("+");
         let (open, oldest) = lock(&self.pairs).iter().filter(|p| p.begun).fold((0, Duration::ZERO), |(n, o), p| (n + 1, o.max(p.since.elapsed())));
         format!(
-            "lists: {} run in {} calls, on the graphics queue and the four compute queues; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
-             when wanted, {:.1} ms; the card was \
+            "lists: {} run in {} calls, on the graphics queue and the four compute queues; {:.1} ms in those calls; {} signals; {} lists \
+             made, {} begun anew only when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
              never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind; {}; the engine's threads waited for a queue {} times \
              (over at once + soon + woken + not woken), {:.0} ms asleep in all",
@@ -562,7 +570,8 @@ impl Submission {
             self.signals.line(),
             all(&WAITS),
             n(&SLEPT) as f64 / 1000.0,
-        )
+        ) + &format!("; of those calls {} went by before the lists themselves, and {} with them", c.before.text(), c.itself.text())
+            + &self.mapper.spent()
     }
 }
 

@@ -1,6 +1,7 @@
 //! What is known of a card that stopped answering: why, and with `FRUKI_MOTOR_D3D12_DRED=1` the address it could not read, what lies there, and what
 //! it was at. (`FRUKI_MOTOR_D3D12_DRED=faults`: the address alone, which costs next to nothing. `0`: nothing of it.) Without that variable the record is
-//! on in the one start after the card was lost (`settings::watch_next_start`): a card that stops often stops again, and the log then says where.
+//! on in the one start after the card was lost (`settings::watch_next_start`): a card that stops often stops again, and the log then says where. If it is
+//! lost in that start too, the next keeps the address alone, and so on by turns.
 //!
 //! The runtime then keeps the kinds of the commands of each list and how many of them the card has finished, but not whose they are. So each
 //! piece of our work has a marker in front of it, and what the markers stand for is kept here: the n-th marker in what the runtime kept of a
@@ -48,25 +49,33 @@ pub(crate) fn watched() -> bool {
 
 /// Whether somebody asked for the record: what is slow is only done then.
 pub(crate) fn asked() -> bool {
-    on() && !AFTER_LOSS.load(Relaxed)
+    on() && AFTER_LOSS.get().is_none()
 }
 
-/// The card was lost lately. (Before there is a device; what the variable says counts for more.)
-pub(crate) fn after_loss() {
-    AFTER_LOSS.store(std::env::var_os("FRUKI_MOTOR_D3D12_DRED").is_none(), Relaxed);
+/// Whether nobody asked for the record, and the game is slower for it all the same.
+pub(super) fn slows() -> bool {
+    on() && AFTER_LOSS.get().is_some()
 }
 
-static AFTER_LOSS: AtomicBool = AtomicBool::new(false);
+/// The card was lost lately: the addresses are kept, and with `all` the commands. (Before there is a device.) Whether that counts: what the variable says
+/// counts for more.
+pub(crate) fn after_loss(all: bool) -> bool {
+    std::env::var_os("FRUKI_MOTOR_D3D12_DRED").is_none() && AFTER_LOSS.set([true, all]).is_ok()
+}
+
+/// What is kept in this start because the card was lost lately, as [`wanted`] has it.
+static AFTER_LOSS: OnceLock<[bool; 2]> = OnceLock::new();
 
 fn kept() -> [bool; 2] {
     static KEPT: OnceLock<[bool; 2]> = OnceLock::new();
-    *KEPT.get_or_init(|| wanted(std::env::var_os("FRUKI_MOTOR_D3D12_DRED").as_deref().and_then(|v| v.to_str()), AFTER_LOSS.load(Relaxed)))
+    let after_loss = || AFTER_LOSS.get().copied().unwrap_or_default();
+    *KEPT.get_or_init(|| wanted(std::env::var_os("FRUKI_MOTOR_D3D12_DRED").as_deref().and_then(|v| v.to_str()), after_loss()))
 }
 
 /// Whether the addresses and the commands are kept.
-fn wanted(said: Option<&str>, after_loss: bool) -> [bool; 2] {
+fn wanted(said: Option<&str>, after_loss: [bool; 2]) -> [bool; 2] {
     match said {
-        None => [after_loss; 2],
+        None => after_loss,
         Some("0") => [false; 2],
         Some(what) => [true, what != "faults"],
     }
@@ -242,9 +251,10 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     // SAFETY: a plain query.
     let Err(why) = (unsafe { device.GetDeviceRemovedReason() }) else { return known(device) };
     SAID.get_or_init(|| {
-        crate::settings::watch_next_start();
+        crate::settings::watch_next_start(slows());
         super::groups::lost();
         let known = known(device);
+        ELSEWHERE.store(elsewhere(&known), Relaxed);
         let options = to_blame(&known);
         if !options.is_empty() {
             BLAMED.store(true, Relaxed);
@@ -261,6 +271,19 @@ static BLAMED: AtomicBool = AtomicBool::new(false);
 /// Whether the report itself says which option the card was lost with. (Nobody has to guess then.)
 pub(super) fn blamed() -> bool {
     BLAMED.load(Relaxed)
+}
+
+/// The card stopped in lists of the renderer's and in no other.
+static ELSEWHERE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the report itself says that the card was not at what goes beside the engine's work: NVIDIA's neural rendering is in the present's list.
+pub(super) fn is_elsewhere() -> bool {
+    ELSEWHERE.load(Relaxed)
+}
+
+/// A list without names of ours that stopped as well may be that one.
+fn elsewhere(known: &str) -> bool {
+    known.contains(OURS_STOPPED) && !known.contains("; another list ")
 }
 
 /// The options without which the program the card was at does not run, the likeliest first. (These two build the mask of the shadows with the hair
@@ -287,6 +310,7 @@ fn known(device: &ID3D12Device) -> String {
 }
 
 const COULD_NOT_READ: &str = "; it could not read ";
+const OURS_STOPPED: &str = "; a list of the PC renderer stopped at command ";
 
 /// An address as the device gives it. Intel's begin above bit 47, which is repeated above there, and the one its card could not read comes without that.
 fn whole(at: u64) -> u64 {
@@ -362,7 +386,7 @@ fn lists_of(device: &ID3D12Device) -> String {
             let _ = match names {
                 Some(crumbs) => {
                     let names: Vec<String> = crumbs.iter().map(Crumb::says).collect();
-                    write!(text, "; a list of the PC renderer stopped at command {done} of {}: {}", history.len(), at(history, &names, done))
+                    write!(text, "{OURS_STOPPED}{done} of {}: {}", history.len(), at(history, &names, done))
                 }
                 None => {
                     let [list, queue] = [called(n.pCommandListDebugNameW, n.pCommandListDebugNameA), called(n.pCommandQueueDebugNameW, n.pCommandQueueDebugNameA)];
@@ -423,8 +447,9 @@ mod tests {
 
     #[test]
     fn the_record_is_on_when_asked_for_and_after_a_loss() {
-        assert_eq!([wanted(None, false), wanted(None, true)], [[false; 2], [true; 2]]);
-        assert_eq!([wanted(Some("0"), true), wanted(Some("faults"), true), wanted(Some("1"), false)], [[false; 2], [true, false], [true; 2]]);
+        let [no, all] = [[false; 2], [true; 2]];
+        assert_eq!([wanted(None, no), wanted(None, all), wanted(None, [true, false])], [no, all, [true, false]]);
+        assert_eq!([wanted(Some("0"), all), wanted(Some("faults"), all), wanted(Some("1"), no)], [no, [true, false], all]);
     }
 
     #[test]
@@ -487,6 +512,16 @@ mod tests {
         assert_eq!(blamed.map(<[_]>::len), [0, 2, 0]);
         assert!(blamed[1].iter().flat_map(|row| row.split(' ')).all(|key| crate::settings::is_one(key)));
         assert!(to_blame("; no address it could not read").is_empty());
+    }
+
+    /// The renderer's list and the present's, which has NVIDIA's model in it.
+    #[test]
+    fn neural_rendering_is_cleared_only_where_no_list_but_the_renderers_stopped() {
+        const D: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
+        let ours = format!("; no address it could not read{OURS_STOPPED}8 of 142: {}", at(&[D], &[String::from("cs=f22a76fcb967ee59")], 0));
+        let another = format!("; {}", other("", "", &[D, D], 1));
+        assert!(elsewhere(&ours) && elsewhere(&format!("{ours}; 197 lists with no command done")));
+        assert!(![format!("{ours}{another}"), format!("{another}{ours}"), another, "; no address it could not read".into(), String::new()].iter().any(|known| elsewhere(known)));
     }
 
     #[test]

@@ -4,17 +4,29 @@
 //! threads has in hand ([`InHand`]): that memory is still there when the process is not, and costs no write to a disk. Started again, it first makes what
 //! was in hand then, one at a time. What it crashes on alone, too, goes on a list on disk ([`Broken`]) and is not compiled any more.
 //!
+//! In play it is the game that ends so. What it has in hand is in a file's memory ([`InPlay`]), and the next start has that made alone in such a process.
+//!
 //! The names on the list are those of [`super::compiled`]: another description or another code of a program is another pipeline. And the list is for one
 //! card, driver and build of Direct3D, as what is kept is; with another one it begins anew.
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::fs::{File, OpenOptions};
+use std::ops::Deref;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::compiled::{HEAD, Name};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+};
+
+use super::compiled::{HEAD, Name, SHARE_READ};
+use crate::system::Patience;
 
 /// The list, in the folder of what is kept. (`apps/fruki`'s `native/prepare.rs` reads it, too.)
 pub(super) const FILE: &str = "broken.txt";
@@ -33,13 +45,18 @@ pub(crate) struct Broken {
     all: Mutex<HashMap<Name, String>>,
     /// What the driver compiles now, the one it began with first in front.
     now: Mutex<Vec<(Name, String, Instant)>>,
+    /// The same for the next start ([`Self::in_play`]).
+    play: Option<InPlay>,
 }
 
-/// The driver compiles a pipeline for as long as this is there.
-pub(super) struct Compiling<'a>(&'a Broken, Name);
+/// The driver compiles a pipeline for as long as this is there. (Last its place in [`InPlay`].)
+pub(super) struct Compiling<'a>(&'a Broken, Name, Option<usize>);
 
 impl Drop for Compiling<'_> {
     fn drop(&mut self) {
+        if let Some((play, at)) = self.0.play.as_ref().zip(self.2) {
+            play.hand.ends(at);
+        }
         let mut now = self.0.now();
         if let Some(at) = now.iter().position(|one| one.0 == self.1) {
             now.remove(at);
@@ -60,7 +77,28 @@ impl Broken {
             let _ = std::fs::remove_file(&path);
             HashMap::new()
         };
-        Broken { path, title, all: Mutex::new(all), now: Mutex::default() }
+        Broken { path, title, all: Mutex::new(all), now: Mutex::default(), play: None }
+    }
+
+    /// For play: the next start knows what the driver compiled when the game ended, if that was not in good order ([`left_in_play`]). Where the file cannot
+    /// be had, it does not, and all else is the same.
+    pub(super) fn in_play(mut self) -> Broken {
+        match InPlay::open(&self.path.with_file_name(IN_PLAY)) {
+            Ok(play) => {
+                play.left();
+                play.over.store(0, Release);
+                self.play = Some(play);
+            }
+            Err(why) => tracing::warn!(why, "PC renderer: should the driver's compiler crash in play, the next start will not know on what"),
+        }
+        self
+    }
+
+    /// The game ends because somebody wants it to: what is in hand now is not to blame.
+    pub(super) fn ended_in_good_order(&self) {
+        if let Some(play) = &self.play {
+            play.over.store(1, Release);
+        }
     }
 
     fn all(&self) -> MutexGuard<'_, HashMap<Name, String>> {
@@ -71,9 +109,17 @@ impl Broken {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn compiling(&self, name: Name, of: &dyn Display) -> Compiling<'_> {
+    /// `again`: something is kept of it already, but the driver did not take that, or it is damaged.
+    pub(super) fn compiling(&self, name: Name, of: &dyn Display, again: bool) -> Compiling<'_> {
         self.now().push((name, of.to_string(), Instant::now()));
-        Compiling(self, name)
+        let at = self.play.as_ref().and_then(|play| {
+            let at = play.hand.begins(name, of)?;
+            if again {
+                play.hand.0[at].state.store(AGAIN, Release);
+            }
+            Some(at)
+        });
+        Compiling(self, name, at)
     }
 
     /// What the driver has been at for the longest time, and how long.
@@ -136,6 +182,8 @@ const AMONG: u32 = 1;
 const FRUKI: u32 = 2;
 /// It is made now, and nothing else.
 const ALONE: u32 = 3;
+/// As [`AMONG`], in play: that something is kept of it does not say that the driver got through with it ([`Broken::compiling`]).
+const AGAIN: u32 = 4;
 
 #[repr(C)]
 struct Slot {
@@ -196,7 +244,7 @@ impl InHand {
                     found(slot.name(), &slot.text());
                     self.ends(at);
                 }
-                AMONG | FRUKI => {
+                AMONG | FRUKI | AGAIN => {
                     slot.state.store(FRUKI, Release);
                     if let Some(twice) = suspects.insert(slot.name(), at) {
                         self.ends(twice);
@@ -211,6 +259,96 @@ impl InHand {
     pub(super) fn called(&self, at: usize) -> String {
         self.0[at].text()
     }
+
+    /// Whether anything is in hand, or still to be made alone.
+    pub(super) fn any(&self) -> bool {
+        self.0.iter().any(|slot| slot.state.load(Acquire) != NOTHING)
+    }
+}
+
+// ---- What the game has in hand -----------------------------------------------------------------------------------------------------------
+
+/// The file with it, in the folder of what is kept.
+const IN_PLAY: &str = "in-hand.bin";
+
+/// (Noughts at first.)
+#[repr(C)]
+struct Play {
+    /// The game ended in good order.
+    over: AtomicU32,
+    hand: InHand,
+}
+
+/// The file as memory: what stands there outlives a process that the driver ends, and nobody waits for a disk.
+struct InPlay {
+    at: *const Play,
+    /// (Another program at the same folder cannot have it meanwhile.)
+    _file: File,
+}
+// SAFETY: a view of memory that is all atomics.
+unsafe impl Send for InPlay {}
+// SAFETY: as above.
+unsafe impl Sync for InPlay {}
+
+impl InPlay {
+    fn open(path: &Path) -> Result<InPlay, String> {
+        let said = |e: std::io::Error| format!("{}: {e}", path.display());
+        let open = || OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(SHARE_READ).open(path);
+        let file = Patience::of(Duration::from_secs(1)).with(open).map_err(said)?;
+        file.set_len(size_of::<Play>() as u64).map_err(said)?;
+        // SAFETY: a mapping of the whole open file, which is as long as what is looked at. The view keeps the mapping by itself.
+        let at = unsafe {
+            let mapping = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READWRITE, 0, 0, None).map_err(|e| format!("{}: {e}", path.display()))?;
+            let view = MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size_of::<Play>()).Value;
+            let why = windows::core::Error::from_thread();
+            let _ = CloseHandle(mapping);
+            if view.is_null() {
+                return Err(format!("{}: {why}", path.display()));
+            }
+            view
+        };
+        Ok(InPlay { at: at.cast(), _file: file })
+    }
+
+    /// What was in hand when the game ended, unless that was in good order, and whether something was kept of it already. It is said once: nothing stands
+    /// there behind this.
+    fn left(&self) -> Vec<(Name, String, bool)> {
+        let again = self.hand.0.each_ref().map(|slot| slot.state.load(Acquire) == AGAIN);
+        let places = self.hand.left(&mut |_, _| {});
+        let to_blame = self.over.load(Acquire) == 0;
+        let left = places.iter().filter(|_| to_blame).map(|(name, &at)| (*name, self.hand.called(at), again[at])).collect();
+        places.values().for_each(|&at| self.hand.ends(at));
+        left
+    }
+}
+
+impl Deref for InPlay {
+    type Target = Play;
+
+    fn deref(&self) -> &Play {
+        // SAFETY: a view as large as that, there as long as this; whatever its bytes are, they are one.
+        unsafe { &*self.at }
+    }
+}
+
+impl Drop for InPlay {
+    fn drop(&mut self) {
+        // SAFETY: the view made in `open`, once.
+        let _ = unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at.cast_mut().cast() }) };
+    }
+}
+
+/// What the driver compiled when the game before this one crashed or was ended from outside, with the programs, for people, and whether something was kept of
+/// it already ([`Broken::compiling`]). The next to ask hears of none: whatever comes of them, no start after this one waits for them again.
+pub(super) fn left_in_play(folder: &Path) -> Vec<(Name, String, bool)> {
+    let path = folder.join(IN_PLAY);
+    if !path.is_file() {
+        return Vec::new();
+    }
+    InPlay::open(&path).map(|play| play.left()).unwrap_or_else(|why| {
+        tracing::warn!(why, "PC renderer: what the driver compiled when the game ended is not known");
+        Vec::new()
+    })
 }
 
 #[cfg(test)]
@@ -277,9 +415,9 @@ pub(super) mod tests {
         let at = folder("compiling");
         let list = Broken::open(&at, &[1; HEAD]);
         assert!(list.longest().is_none());
-        let first = list.compiling(5, &"compute 5");
+        let first = list.compiling(5, &"compute 5", false);
         std::thread::sleep(Duration::from_millis(20));
-        let second = list.compiling(6, &"compute 6");
+        let second = list.compiling(6, &"compute 6", false);
         let (name, of, since) = list.longest().unwrap();
         assert!((name, &*of) == (5, "compute 5") && since >= Duration::from_millis(20));
         drop(first);
@@ -312,6 +450,48 @@ pub(super) mod tests {
         assert!(!open(2).has(5) && !open(1).has(5));
         std::fs::write(at.join(FILE), "something else\n00000000000000000000000000000005 x\n").unwrap();
         assert!(!open(1).has(5));
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn the_next_start_knows_what_was_in_hand_when_the_game_crashed() {
+        let at = folder("in-play");
+        let open = || Broken::open(&at, &[1; HEAD]).in_play();
+        // What crashes takes nothing down.
+        let crashes_with = |name: Name, again| std::mem::forget(open().compiling(name, &format!("compute {name}"), again));
+        // Where there is no folder it goes on without.
+        let list = open();
+        drop(list.compiling(5, &"compute 5", false));
+        assert!(list.play.is_none() && left_in_play(&at).is_empty());
+        std::fs::create_dir_all(&at).unwrap();
+        assert!(left_in_play(&at).is_empty() && !at.join(IN_PLAY).exists());
+        let list = open();
+        let through = list.compiling(5, &"compute 5", true);
+        std::mem::forget(list.compiling(Name::MAX - 5, &"compute 6", false));
+        drop(through);
+        // Another program at the same files neither writes there nor takes anything away.
+        let other = open();
+        drop(other.compiling(7, &"compute 7", false));
+        assert!(other.play.is_none() && left_in_play(&at).is_empty());
+        drop(list);
+        assert_eq!(left_in_play(&at), [(Name::MAX - 5, "compute 6".to_owned(), false)]);
+        assert!(left_in_play(&at).is_empty(), "it is said once");
+        // Ended by the player while the driver was at something: nothing is to blame.
+        let list = open();
+        std::mem::forget(list.compiling(8, &"compute 8", true));
+        list.ended_in_good_order();
+        drop(list);
+        assert!(left_in_play(&at).is_empty());
+        // And the one after that crashes again; what nobody asked about does not come back later. Something was kept of the last one, which was of no use.
+        crashes_with(9, false);
+        crashes_with(10, true);
+        assert_eq!(left_in_play(&at), [(10, "compute 10".to_owned(), true)]);
+        // The next one has its place, and nothing of that.
+        crashes_with(11, false);
+        assert_eq!(left_in_play(&at), [(11, "compute 11".to_owned(), false)]);
+        // Something else in the file is of no harm.
+        std::fs::write(at.join(IN_PLAY), [0xff; 100]).unwrap();
+        assert!(left_in_play(&at).is_empty());
         let _ = std::fs::remove_dir_all(&at);
     }
 

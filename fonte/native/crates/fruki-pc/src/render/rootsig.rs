@@ -10,6 +10,8 @@
 //!   becomes a constant view, then the other.
 //! * What changes with nearly every draw comes first (words, then constants, then vertex and other raw buffers), what stays for a
 //!   material next (tables of views, samplers), and the shared table, set once, last. Drivers keep the front of a signature closest.
+//! * Constants come through their address, which has no end: a compute program that works out where to read may go anywhere from there. On a Radeon
+//!   what it searches so comes through a descriptor instead, which has one, among the tables ([`split_constants`]).
 //!
 //! **What the signature promises the driver.** Everything is volatile (it may change until the list is executed, its data any time),
 //! which is always right, but for two things that hold by how the recorder works: the four shared descriptors are written once and stay,
@@ -19,9 +21,10 @@
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
+use super::bindings::{Bindings, Constants, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
 use super::desc::Stage;
 use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt, ranges};
+use super::spared;
 
 /// The words a root signature holds at most.
 pub const MOST_WORDS: u32 = 64;
@@ -56,7 +59,8 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
         }
     }
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
-        plan.cbvs = b.cbvs.iter().map(|c| TableCbv { slot: c.slot, entry: c.entry, param: params.view(stage, D3D12_ROOT_PARAMETER_TYPE_CBV, c.register) }).collect();
+        let address = |c: &Constants| TableCbv { slot: c.slot, entry: c.entry, param: params.view(stage, D3D12_ROOT_PARAMETER_TYPE_CBV, c.register) };
+        plan.cbvs = split_constants(stage, b).0.into_iter().map(address).collect();
         plan.root_cbvs = params.root_views(stage, D3D12_ROOT_PARAMETER_TYPE_CBV, &b.root_cbvs);
     }
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
@@ -77,6 +81,8 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
         plan.root_uavs = params.root_views(stage, D3D12_ROOT_PARAMETER_TYPE_UAV, &b.root_uavs);
     }
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
+        let descriptor = |c: &Constants| TableCbv { slot: c.slot, entry: c.entry, param: params.table(stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, u32::from(c.register), 1) };
+        plan.searched = split_constants(stage, b).1.into_iter().map(descriptor).collect();
         let (own, shared) = b.split_srvs();
         let tables = own.chunks(1).chain((!shared.is_empty()).then_some(shared));
         plan.srvs = tables.map(|views| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, views, &b.halves)).collect();
@@ -104,10 +110,16 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     Ok(Signature { bytes, plan: Plan { slot_entries, slot_ranges, system, stages: plans, dwords } })
 }
 
+/// The constants of tables a program gets by their address, and those it gets by a descriptor (none but where [`spared::ends`] says so).
+fn split_constants(stage: Stage, b: &Bindings) -> (Vec<&Constants>, Vec<&Constants>) {
+    let searched: &[(u8, u32)] = if stage == Stage::Compute && spared::ends() { &b.searched } else { &[] };
+    b.cbvs.iter().partition(|c| !searched.contains(&(c.slot, c.entry)))
+}
+
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
 fn words_in_views(stages: &[(Stage, &Bindings)]) -> Vec<bool> {
     let mut views = vec![false; stages.len()];
-    let mut total: u32 = stages.iter().map(|(_, b)| b.word_count() + others(b)).sum::<u32>() + if stages.iter().any(|s| s.1.system) { TABLE_WORDS } else { 0 };
+    let mut total: u32 = stages.iter().map(|&(stage, b)| b.word_count() + others(stage, b)).sum::<u32>() + if stages.iter().any(|s| s.1.system) { TABLE_WORDS } else { 0 };
     let mut longest: Vec<usize> = (0..stages.len()).collect();
     longest.sort_by_key(|&i| std::cmp::Reverse(stages[i].1.word_count()));
     for i in longest {
@@ -122,12 +134,13 @@ fn words_in_views(stages: &[(Stage, &Bindings)]) -> Vec<bool> {
 }
 
 /// The words of a signature a stage takes besides its constants and the shared table.
-fn others(b: &Bindings) -> u32 {
+fn others(stage: Stage, b: &Bindings) -> u32 {
     let (own, shared) = b.split_srvs();
+    let (addresses, descriptors) = split_constants(stage, b);
     let places = b.structures.iter().filter(|s| s.places).count();
     let structures = b.structures.len() + places + usize::from(places != 0);
-    let views = b.cbvs.len() + b.raw_srvs.len() + structures + b.root_cbvs.len() + b.root_srvs.len() + b.root_uavs.len();
-    let tables = own.len() + usize::from(!shared.is_empty()) + usize::from(!b.uavs.is_empty()) + b.samplers.len();
+    let views = addresses.len() + b.raw_srvs.len() + structures + b.root_cbvs.len() + b.root_srvs.len() + b.root_uavs.len();
+    let tables = descriptors.len() + own.len() + usize::from(!shared.is_empty()) + usize::from(!b.uavs.is_empty()) + b.samplers.len();
     views as u32 * VIEW_WORDS + tables as u32 * TABLE_WORDS
 }
 
@@ -139,6 +152,7 @@ fn empty(stage: Stage, b: &Bindings) -> StagePlan {
         root_uavs: Vec::new(),
         root_cbvs: Vec::new(),
         cbvs: Vec::new(),
+        searched: Vec::new(),
         raw_srvs: Vec::new(),
         structures: Vec::new(),
         pool: None,
@@ -239,7 +253,9 @@ impl Params {
     fn table(&mut self, stage: Stage, kind: D3D12_DESCRIPTOR_RANGE_TYPE, register: u32, count: u32) -> u32 {
         // (Samplers have no data to say anything of.)
         let data = if kind == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER { D3D12_DESCRIPTOR_RANGE_FLAG_NONE } else { D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE };
-        self.add(visibility(stage), Param::Table { kind, register, count, space: TABLE_SPACE, flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | data })
+        // (Constants keep the registers they have where an address serves them: the programs are the same.)
+        let space = if kind == D3D12_DESCRIPTOR_RANGE_TYPE_CBV { ADDRESS_SPACE } else { TABLE_SPACE };
+        self.add(visibility(stage), Param::Table { kind, register, count, space, flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | data })
     }
 
     /// One table over the registers of `views` (rising, not empty), from the first to the last. `halves`: the stage's half views.
@@ -364,7 +380,7 @@ pub(crate) mod tests {
                     _ => {
                         assert_eq!(p.Anonymous.DescriptorTable.NumDescriptorRanges, 1);
                         let r = *p.Anonymous.DescriptorTable.pDescriptorRanges;
-                        let kind = match r.RangeType { D3D12_DESCRIPTOR_RANGE_TYPE_SRV => "t..", D3D12_DESCRIPTOR_RANGE_TYPE_UAV => "u..", _ => "s.." };
+                        let kind = match r.RangeType { D3D12_DESCRIPTOR_RANGE_TYPE_SRV => "t..", D3D12_DESCRIPTOR_RANGE_TYPE_UAV => "u..", D3D12_DESCRIPTOR_RANGE_TYPE_CBV => "b..", _ => "s.." };
                         Read { seen, kind, register: r.BaseShaderRegister, space: r.RegisterSpace, count: r.NumDescriptors }
                     }
                 }
@@ -395,10 +411,14 @@ pub(crate) mod tests {
                     WordsAt::View { param } => is(param, seen, "b", 0, 0, 1),
                 }
             }
-            assert_eq!((plan.cbvs.len(), plan.raw_srvs.len(), plan.samplers.len()), (b.cbvs.len(), b.raw_srvs.len(), b.samplers.len()));
-            for (p, c) in plan.cbvs.iter().zip(&b.cbvs) {
-                assert_eq!((p.slot, p.entry), (c.slot, c.entry));
-                is(p.param, seen, "b", u32::from(c.register), 1, 1);
+            assert_eq!((plan.cbvs.len() + plan.searched.len(), plan.raw_srvs.len(), plan.samplers.len()), (b.cbvs.len(), b.raw_srvs.len(), b.samplers.len()));
+            let (addresses, descriptors) = split_constants(stage, b);
+            for (planned, wanted, kind) in [(&plan.cbvs, addresses, "b"), (&plan.searched, descriptors, "b..")] {
+                assert_eq!(planned.len(), wanted.len());
+                for (p, c) in planned.iter().zip(wanted) {
+                    assert_eq!((p.slot, p.entry), (c.slot, c.entry));
+                    is(p.param, seen, kind, u32::from(c.register), 1, 1);
+                }
             }
             for (p, s) in plan.raw_srvs.iter().zip(&b.raw_srvs) {
                 assert_eq!((p.slot, p.entry, p.max_bytes, p.shift_index), (s.slot, s.entry, s.max_bytes, s.register - 128));
@@ -488,6 +508,37 @@ pub(crate) mod tests {
             change(&mut wrong.plan);
             assert!(std::panic::catch_unwind(|| assert_agrees(&wrong, &stages)).is_err());
         }
+    }
+
+    /// On a Radeon the constants a compute program looks for something in, and no others, come by a descriptor: at the same register, and in one word
+    /// instead of two.
+    #[test]
+    fn constants_a_compute_program_searches_come_by_a_descriptor_on_a_radeon() {
+        use super::super::card::{Radeon, TEST_RADEON};
+        let b = full().read().unwrap();
+        // With three addresses it takes two words too many, and those of its own go behind a view.
+        let mut long = Data::of(COMPUTE).with_words(60);
+        long.roots[0] = vec![128, 129, 130];
+        (long.cbvs, long.constant_reads) = (vec![[128, 2, 1], [129, 2, 2], [130, 3, 1]], vec![[2, 8, 0, 3], [2, 16, 64, 1], [3, 8, 0, 1]]);
+        let long = long.read().unwrap();
+        let all = || {
+            [(Stage::Compute, &b), (Stage::Pixel, &b), (Stage::Mesh, &long), (Stage::Compute, &long)].map(|of| {
+                let made = build(&[of], false).unwrap();
+                assert_agrees(&made, &[of]);
+                made
+            })
+        };
+        let before = all();
+        TEST_RADEON.set(Some(Radeon::Later));
+        let radeons = all();
+        TEST_RADEON.set(None);
+        let numbers = |all: &[Signature; 4]| all.each_ref().map(|s| (s.plan.stages[0].cbvs.len(), s.plan.stages[0].searched.len()));
+        assert_eq!((numbers(&before), numbers(&radeons)), ([(2, 0), (2, 0), (3, 0), (3, 0)], [(1, 1), (2, 0), (3, 0), (0, 3)]));
+        assert_eq!(radeons[0].plan.stages[0].searched[0].entry, 0);
+        assert_eq!(radeons[0].plan.dwords, before[0].plan.dwords - 1);
+        assert_eq!((before[3].plan.dwords, radeons[3].plan.dwords), (2 + 3 * 2, 60 + 3));
+        assert_eq!(before[1..3], radeons[1..3]);
+        assert_eq!(all(), before);
     }
 
     /// What the check above is worth: it sees each kind of number in a plan that is not the signature's.
@@ -617,6 +668,7 @@ pub(crate) mod tests {
                 "u" => UAV[1..].contains(&kind) && one,
                 "t.." => SRV.contains(&kind) && within,
                 "u.." => UAV.contains(&kind) && within,
+                "b.." => kind == CONSTANTS && within,
                 _ => kind == SAMPLER && within,
             }
     }

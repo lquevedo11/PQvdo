@@ -67,9 +67,29 @@
 //   0x5660): compiled with each of them, and the address words _5697 and _5698, set to other constants, the
 //   program differs only in that discarded value. The inverse direction site 2 sets before its E (v77, v78;
 //   _5759, _5761) is kept as the translation has it at X.
-// - The walks' group-shared stack (_57's walk use) and their LDS meetings go with them: what is left in _57 is the
-//   program's own use outside the walks. The program reads no title memory by address: memory_pages (t254) and
-//   memory_faults (u253) are not declared (README "Ray tracing": they stay bound), and no memory_copy_* read is left.
+// - The walks' group-shared stack (_57's walk use) and their LDS meetings go with them. The program reads no title
+//   memory by address: memory_pages (t254) and memory_faults (u253) are not declared (README "Ray tracing": they stay
+//   bound), and no memory_copy_* read is left.
+// - The list of lights (`lights`), the program's own use of _57 outside the walks, is written whole by every lane. In
+//   the translation a lane tests light 32 k + its number and puts a hit into _57, and every lane reads
+//   _57 behind it with no barrier between: Direct3D does not promise that one lane sees there what another wrote, and
+//   a barrier for the group may not stand under these branches. A turn's hits are one vote (WaveActiveBallot), which
+//   every lane has: each lane writes all of them down, lowest bit first, so it reads what it wrote itself, and what
+//   another writes to the same place is the same number. (A list for each lane alone would take 16 KB a group.) No
+//   light is tested twice.
+//   The turns: in the translation each lane left the loop by its own light's number, and one whose number is not below
+//   the count of lights never came in; it would have missed the votes. Now every lane goes round as often as the
+//   count asks for (a 32nd of it, rounded up), and one whose light is not below the count reads none and does not hit.
+//   Who votes: the lanes whose pixel is on the screen (the branch around it all; the one on a vote of !_538 has all of
+//   those or none, so lanes without a surface test too). Light 32 k + n is tested if lane n is one of them, before and now:
+//   at the screen's edge the lights of the lanes outside are tested by nobody. The translation has it so, whose lane
+//   number is that of the wave, not a count of who is there; that is kept, not judged.
+//   Kept too: the order; the places from 127 on are all place 127, where the last one stays (`last_light`, a lane's
+//   own: it alone is written with different numbers); the count goes on past
+//   them, and the first lane has it (_848), the others 0; at most 4096 turns, and a lane with a light behind those returns
+//   without a store (_17010, not _16418).
+//   With more than 128 hits the program reads places nobody wrote (_1474 goes up to the count): what stood there was
+//   anybody's guess, and is now the number of no light, whose record reads as 0 and adds nothing.
 // - The stores are the translation's: the two image stores to the texture at table +0xc0 (0x92c and 0x5680).
 //
 // Not established: the meaning of v33 (which lanes cull non-opaque triangles) and of the light-record tests before
@@ -108,7 +128,7 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _57[640];
+groupshared uint lights[127];
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -640,100 +660,42 @@ void comp_main()
             uint _738 = min((_734 ? HEAP_VIEW_SLOT : _732), NULL_SLOT);
             uint _750 = asuint(asfloat(uint4(_743, _743, _743, heap_ByteAddressBuffer(_738).Load<uint>(((min(((_734 ? (_732 << 4u) : 0u) + 48u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w);
             uint _757 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
-            uint _848;
-            bool _16418;
-            bool _17010;
-            if (_750 > _757)
+            // The lights that touch this tile, the whole list by every lane (see the head of this file).
+            uint last_light = 0u;
+            uint light_count = 0u;
+            uint _763 = min((((_86 + 96u) >> 5u) << 2u), 2147483584u);
+            float _766 = float(gl_WorkGroupID.y << 3u);
+            float _767 = float(gl_WorkGroupID.x << 4u);
+            precise float _768 = 8.0f + _766;
+            precise float _770 = 16.0f + _767;
+            // (The same for every lane: _750 is.)
+            for (uint turn = 0u; turn < 4096u && (turn << 5u) < _750; turn++)
             {
-                uint _763 = min((((_86 + 96u) >> 5u) << 2u), 2147483584u);
-                float _766 = float(gl_WorkGroupID.y << 3u);
-                float _767 = float(gl_WorkGroupID.x << 4u);
-                precise float _768 = 8.0f + _766;
-                precise float _770 = 16.0f + _767;
-                uint _777;
-                uint _775;
-                bool _16420;
-                bool _17009;
-                uint _772 = 0u;
-                uint _774 = 0u;
-                uint _776 = _757;
-                bool _810;
-                bool _814;
-                uint _816;
-                for (;;)
+                uint _776 = (turn << 5u) + _757;
+                bool _810 = false;
+                if (_776 < _750)
                 {
                     uint _778 = _776 << 1u;
                     uint _785 = min(asuint(asfloat(table_lists.Load<uint>((_763 >> 2u) * 4 + 0))), NULL_SLOT);
                     float4 _791 = heap_Buffer_float4(_785).Load(min(_778, 134217727u));
                     float4 _796 = heap_Buffer_float4(_785).Load(min((1u | _778), 134217727u));
                     _810 = (_791.x < _770) && ((_791.y < _768) && ((_723 > _791.z) && ((_796.x > _767) && ((_796.y > _766) && (_722 < _796.z)))));
-                    _814 = countbits(WaveActiveBallot(_810).x) != 0u;
-                    _816 = WaveActiveBallot(true).x;
-                    if (_814)
-                    {
-                        uint _822 = (WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u);
-                        uint4 _825 = WaveActiveBallot(_810);
-                        uint _826 = _825.x;
-                        uint _829 = (firstbitlow(_816) == countbits(_822)) ? countbits(_826) : 0u;
-                        uint _830 = WaveReadLaneFirst(_774);
-                        uint _836 = _810 ? (_830 + (_810 ? countbits(_826 & _822) : _829)) : _829;
-                        if (_810)
-                        {
-                            _57[(_810 ? ((_810 ? ((127u < _836) ? 127u : _836) : _829) << 2u) : _829) >> 2u] = _776;
-                        }
-                        _775 = _829 + _774;
-                    }
-                    else
-                    {
-                        _775 = _774;
-                    }
-                    _777 = 32u + _776;
-                    if (_750 <= _777)
-                    {
-                        _17009 = false;
-                        _16420 = true;
-                        break;
-                    }
-                    else
-                    {
-                        uint _773 = _772 + 1u;
-                        if (_773 < 4096u)
-                        {
-                            _772 = _773;
-                            _774 = _775;
-                            _776 = _777;
-                            continue;
-                        }
-                        else
-                        {
-                            _17009 = true;
-                            _16420 = false;
-                            break;
-                        }
-                    }
                 }
-                uint _16974;
-                bool _17031;
-                if (_16420)
+                for (uint hits = WaveActiveBallot(_810).x; hits != 0u; hits &= hits - 1u)
                 {
-                    _16974 = _775;
-                    _17031 = true;
+                    last_light = (turn << 5u) + firstbitlow(hits);
+                    if (light_count < 127u)
+                    {
+                        lights[light_count] = last_light;
+                    }
+                    light_count++;
                 }
-                else
-                {
-                    _16974 = _743;
-                    _17031 = false;
-                }
-                _848 = _16974;
-                _17010 = _17009;
-                _16418 = _17031;
             }
-            else
-            {
-                _848 = 0u;
-                _17010 = false;
-                _16418 = true;
-            }
+            GroupMemoryBarrier();
+            uint _848 = WaveIsFirstLane() ? light_count : 0u;
+            // Whether this lane has a light behind the 4096th turn.
+            bool _17010 = _750 > (131072u + _757);
+            bool _16418 = !_17010;
             bool _16416;
             uint _16571;
             bool _17008;
@@ -1024,7 +986,7 @@ void comp_main()
                     bool _1681;
                     for (;;)
                     {
-                        _1494 = _57[(_1474 << 2u) >> 2u];
+                        _1494 = (_1474 < 127u) ? lights[_1474] : ((_1474 == 127u) ? last_light : 4294967295u);
                         _1496 = WaveReadLaneFirst(_1494) * 92u;
                         uint _1502 = asuint(asfloat(table_lists.Load<uint>((_888 >> 2u) * 4 + 0)));
                         uint _1503 = min(_1502, NULL_SLOT);

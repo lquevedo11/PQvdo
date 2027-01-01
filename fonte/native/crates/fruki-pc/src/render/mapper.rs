@@ -52,6 +52,22 @@ struct Pending {
     wanted: bool,
 }
 
+/// Somebody does a thread's work until this goes. (Whoever submits lists does it again if the thread ends after all.)
+pub(super) struct Works<'a>(&'a AtomicBool);
+
+impl Works<'_> {
+    pub(super) fn begin(works: &AtomicBool) -> Works<'_> {
+        works.store(true, Release);
+        Works(works)
+    }
+}
+
+impl Drop for Works<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Release);
+    }
+}
+
 /// See the module.
 pub(crate) struct Mapper {
     queue: ID3D12CommandQueue,
@@ -211,17 +227,9 @@ impl Mapper {
     /// Goes to the queue with what is asked for, a moment after the first, until the process ends. (Where nobody is in here that happens when lists are
     /// submitted.)
     pub(crate) fn work(&self) {
-        /// (Whoever submits lists does it again if the thread ends after all.)
-        struct Works<'a>(&'a AtomicBool);
-        impl Drop for Works<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Release);
-            }
-        }
         // SAFETY: this thread. (The card stands still for what it does, and that is short: it goes before the engine's threads, which spin.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), above_the_rest()) };
-        self.works.store(true, Release);
-        let _works = Works(&self.works);
+        let _works = Works::begin(&self.works);
         loop {
             let mut p = self.pending();
             while p.rows.is_empty() {
@@ -363,6 +371,11 @@ impl Mapper {
         let n = |v: &AtomicU64| v.load(Relaxed);
         format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits))
             + &self.carrier.as_ref().map_or(String::new(), |c| format!("; {}", c.line()))
+    }
+
+    /// What it took to send such copies ([`Carrier::spent`]).
+    pub(super) fn spent(&self) -> String {
+        self.carrier.as_ref().map_or(String::new(), Carrier::spent)
     }
 }
 

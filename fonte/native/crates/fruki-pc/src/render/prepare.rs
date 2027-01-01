@@ -12,6 +12,8 @@
 //! Where there is no list of what the engine creates, what a program alone makes is compiled ([`alone`]): that is known from the pack.
 //!
 //! Whether something is missing takes two seconds to find out. So once nothing is, that is written down with all it depends on ([`Ready`]).
+//!
+//! When the driver's compiler has crashed in play, the start after that looks first at what it had in hand then ([`what_was_in_hand`]).
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
@@ -34,7 +36,7 @@ use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, OpenProcess
 use windows::core::HRESULT;
 
 use super::ahead::{Wanted, in_order};
-use super::broken::{self, InHand};
+use super::broken::{self, Broken, InHand};
 use super::compiled::{self, NAMELESS, Name};
 use super::desc::{Pipeline, Stage};
 use super::driver::Place;
@@ -60,7 +62,7 @@ const SHARED: &str = "FRUKI_MOTOR_SHARED";
 const SEEN: u32 = 60_000;
 /// Nor when it takes no longer than this. (On a slow drive it may take longer only to find out what is missing.)
 const LONG: Duration = Duration::from_secs(6);
-/// Until it says how much there is to do, the other process gives a sign of life within this time, or it is taken for one that hangs.
+/// Until it says how much there is to do, the other process gives a sign of life within this time, or it is taken for one that hangs ([`hangs`]).
 const SILENT: Duration = Duration::from_secs(120);
 /// What a pipeline costs whose programs the driver has just had, as [`Pipelines::work`] counts.
 const AGAIN: u32 = 3;
@@ -219,7 +221,7 @@ struct Far {
 struct Sheet {
     /// [`Far`], in its order.
     far: [AtomicU32; 5],
-    /// The game wants to begin now.
+    /// The game wants to begin now, or [`ONLY_IN_HAND`].
     stop: AtomicU32,
     /// Everything is kept that can be.
     whole: AtomicU32,
@@ -233,6 +235,8 @@ struct Sheet {
 }
 /// (`apps/fruki` has the same number.)
 const _: () = assert!(size_of::<Sheet>() == 31_784);
+/// In [`Sheet::stop`]: nothing is to be made but what stood in [`Sheet::hand`] from the beginning.
+const ONLY_IN_HAND: u32 = 2;
 
 impl Sheet {
     fn is(&self, far: Far) {
@@ -351,8 +355,8 @@ fn it_stands(whole: bool, place: bool) {
     tracing::info!("PC renderer: the preload of the engine's pipelines: {engine}; the driver's own cache: {driver}");
 }
 
-/// Before the game begins: has everything compiled that is missing for this card, its driver and these programs. Whatever comes of it, the game can
-/// begin behind this; what is not kept is compiled when it is first drawn with.
+/// Before the game begins: looks at what the driver may have crashed on in play ([`what_was_in_hand`]), and has everything compiled that is missing
+/// ([`what_is_missing`]). Whatever comes of it, the game can begin behind this; what is not kept is compiled when it is first drawn with.
 pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     let Some(folder) = folder(places) else { return };
     // (Why there is no card to name is said where what is kept is opened.)
@@ -362,23 +366,97 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         tracing::info!("PC renderer: whether pipelines are missing is not looked at before play ({LOOKS}=0)");
         return;
     }
-    if let Some(why) = not_now(&asked) {
-        tracing::info!("PC renderer: pipelines that are missing are not made before play: {why}");
-        return;
-    }
     let Ok(program) = std::env::current_exe() else { return };
-    let ready = Ready::new(&folder, &program, &head, &depends(places));
+    let mut shown = what_was_in_hand(&folder, &head, &program);
+    if !shown || waiting::wish() == Wish::Wait {
+        shown = what_is_missing(&folder, &head, &program, places, &asked, shown);
+    }
+    if shown && waiting::wish() == Wish::End {
+        tracing::info!("the player closed the window before the game had begun");
+        gone(0);
+    }
+    // (It goes when the game's own window is there.)
+    waiting::begins();
+}
+
+/// The process that compiles, as it is started.
+fn one_that_compiles(program: &Path) -> Command {
+    let (workers, whence) = workers(std::env::var(ASKED_BY).ok());
+    tracing::info!("PC renderer: workers before play: {workers} asked for by {whence}, {} threads", workers.threads());
+    let mut other = Command::new(program);
+    other.env(COMPILES, workers.word()).envs(card::chosen().map(|which| (card::CHOSEN_BY, which)));
+    other
+}
+
+/// Whether the player, who has a window to say so, still waits.
+fn still_waits() -> bool {
+    let wish = waiting::wish();
+    // (What the other process has begun may take some more seconds.)
+    match wish {
+        Wish::Wait => {}
+        Wish::GoOn => waiting::begins(),
+        Wish::End => waiting::over(),
+    }
+    wish == Wish::Wait
+}
+
+/// The game before this one ended while the driver compiled something: the compiler may have crashed on that, or something else ended the game. So the other
+/// process makes each of them alone. What it crashes on there, too, is left out from now on, and the player hears of it; all others are as they were.
+/// (One that is on no list of the engine's pipelines cannot be made there, and is left as it is.) Whether there is a window now.
+fn what_was_in_hand(folder: &Path, head: &[u8; compiled::HEAD], program: &Path) -> bool {
+    let left = broken::left_in_play(folder);
+    if left.is_empty() {
+        return false;
+    }
+    // (fruki-motor.exe may have come past them before this start. But where something was kept already and was of no use, that it is there says nothing.)
+    let alone: Vec<_> = {
+        let (listed, kept) = (Broken::open(folder, head), compiled::Compiled::open_to_read(folder, *head).ok());
+        let through = |name, again: bool| !again && kept.as_ref().is_some_and(|kept| kept.has(name));
+        left.iter().filter(|(name, _, again)| !listed.has(*name) && !through(*name, *again)).map(|(name, of, _)| (*name, of.clone())).collect()
+    };
+    tracing::warn!("PC renderer: the game ended while the driver compiled {} pipelines; {} of them are made alone now:", left.len(), alone.len());
+    alone.iter().for_each(|(name, of)| tracing::warn!("PC renderer: was in hand: {name:032x} {of}"));
+    let (began, mut tried, mut shown) = (Instant::now(), false, false);
+    if !alone.is_empty() {
+        let mut look = |far: Far| {
+            if !tried && began.elapsed() >= LONG {
+                tried = true;
+                shown = waiting::open();
+            }
+            if !shown {
+                return true;
+            }
+            waiting::at(far.made as f32 / alone.len() as f32, None);
+            still_waits()
+        };
+        if let Err(why) = by_another(one_that_compiles(program), &alone, &mut look) {
+            tracing::warn!(why, "PC renderer: not all of them are looked at");
+        }
+    }
+    let listed = Broken::open(folder, head);
+    let out = left.iter().filter(|(name, ..)| listed.has(*name)).count();
+    tracing::info!("PC renderer: {out} of {} pipelines that were in hand are left out from now on ({:.0} s)", left.len(), began.elapsed().as_secs_f64());
+    shown
+}
+
+/// Has everything compiled that is missing for this card, its driver and these programs. `shown`: there is a window already. Whether there is one now.
+fn what_is_missing(folder: &Path, head: &[u8; compiled::HEAD], program: &Path, places: &Places, asked: &str, mut shown: bool) -> bool {
+    if let Some(why) = not_now(asked) {
+        tracing::info!("PC renderer: pipelines that are missing are not made before play: {why}");
+        return shown;
+    }
+    let ready = Ready::new(folder, program, head, &depends(places));
     if ready.is() {
         it_stands(true, ready.has_place());
-        return;
+        return shown;
     }
-    if !roomy(&folder) {
+    if !roomy(folder) {
         tracing::warn!("PC renderer: whether pipelines are missing is not looked at: there is too little room for them in {}", folder.display());
-        return;
+        return shown;
     }
     ready.no_longer();
     let (began, mut speed) = (Instant::now(), Speed::default());
-    let (mut tried, mut shown, mut said, mut last) = (false, false, false, Far::default());
+    let (mut tried, mut said, mut last) = (shown, false, Far::default());
     let mut look = |far: Far| {
         last = far;
         if !tried && (far.work >= SEEN || began.elapsed() >= LONG) {
@@ -394,20 +472,9 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
             return true;
         }
         waiting::at(far.done as f32 / far.work.max(1) as f32, speed.left(Instant::now(), far));
-        let wish = waiting::wish();
-        // (What the other process has begun may take some more seconds.)
-        match wish {
-            Wish::Wait => {}
-            Wish::GoOn => waiting::begins(),
-            Wish::End => waiting::over(),
-        }
-        wish == Wish::Wait
+        still_waits()
     };
-    let mut other = Command::new(&program);
-    let (workers, whence) = workers(std::env::var(ASKED_BY).ok());
-    tracing::info!("PC renderer: workers before play: {workers} asked for by {whence}, {} threads", workers.threads());
-    other.env(COMPILES, workers.word()).envs(card::chosen().map(|which| (card::CHOSEN_BY, which)));
-    let came = by_another(other, &mut look);
+    let came = by_another(one_that_compiles(program), &[], &mut look);
     let (Far { looked, missing, made, work, done }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
     match &came {
         Ok((whole, names)) => it_stands(*whole, Place::among(names).is_some()),
@@ -432,12 +499,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         }
         Err(why) => tracing::warn!(why, "PC renderer: pipelines are not compiled before play"),
     }
-    if shown && waiting::wish() == Wish::End {
-        tracing::info!("the player closed the window before the game had begun");
-        gone(0);
-    }
-    // (It goes when the game's own window is there.)
-    waiting::begins();
+    shown
 }
 
 /// What the names of kept pipelines come from: the programs, and the lists that do not grow while the game runs. (This PC's own is looked at beside
@@ -530,10 +592,22 @@ fn crashed(ended: ExitStatus) -> bool {
     ended.code().is_some_and(|code| (code as u32 >> 31 == 1 || code == 3) && !FROM_OUTSIDE.contains(&(code as u32)))
 }
 
-/// Has another process compile ([`compile_everything`]), and one more when that crashes ([`Runs`]). `look` gets how far it is, again and again, and says
-/// whether to go on. Then whether everything is finished that can be, and the files the driver and Windows have of it.
-fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Vec<String>), String> {
+/// Whether the other process, which has said nothing new for so long, is taken for one that hangs. Once it compiles, one pipeline alone may take a slow
+/// processor longer than that, and there is a window to say so. But where it makes only what was in hand (`alone`) the start waits for no more than a look
+/// at a crash: one the driver never comes back from is left as it is, for that is no crash, and the game begins.
+fn hangs(far: Far, alone: bool, silent: Duration) -> bool {
+    (alone || far.missing == 0) && silent > SILENT
+}
+
+/// Has another process compile ([`compile_everything`]), and one more when that crashes ([`Runs`]). `alone`: nothing but these, one at a time, as if such a
+/// process had crashed with them in hand; none: all that is missing. `look` gets how far it is, again and again, and says whether to go on. Then whether
+/// everything is finished that can be, and the files the driver and Windows have of it.
+fn by_another(mut other: Command, alone: &[(Name, String)], look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Vec<String>), String> {
     let sheet = Shared::new()?;
+    if !alone.is_empty() {
+        alone.iter().for_each(|(name, of)| _ = sheet.hand.begins(*name, of));
+        sheet.stop.store(ONLY_IN_HAND, Release);
+    }
     // SAFETY: a handle of this process that says no more than whether it still runs; one started from here on can have it.
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
     other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(BELOW_NORMAL_PRIORITY_CLASS.0);
@@ -552,7 +626,8 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
             Ok(Some(ended)) if stopped.is_none() && !hung && crashed(ended) => {
                 let (far, lost) = (sheet.far(), lost_the_card(ended));
                 let how = if lost { "lost the graphics card" } else { "crashed" };
-                if !runs.again(far, sheet.listed.load(Acquire), lost) {
+                // (Where nothing else is made, nothing would tell whether a lost card was one pipeline's doing: none is blamed for it.)
+                if !runs.again(far, sheet.listed.load(Acquire), lost) || lost && !alone.is_empty() {
                     tracing::warn!("PC renderer: the process that compiles {how} ({ended}); after {} such ends it is not started again", runs.crashes);
                     break ended;
                 }
@@ -583,8 +658,7 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
             sheet.stop.store(1, Release);
             stopped = Some(Instant::now());
         }
-        // (Later on one pipeline alone may take a slow processor longer than that, and there is a window to say so.)
-        hung |= far.missing == 0 && heard.elapsed() > SILENT;
+        hung |= hangs(far, !alone.is_empty(), heard.elapsed());
         if hung || stopped.is_some_and(|since| since.elapsed() > PATIENCE) {
             let _ = other.kill();
         }
@@ -653,7 +727,11 @@ impl ByGame {
             tracing::info!("the game that wanted this is gone");
             gone(0);
         }
-        self.sheet.stop.load(Acquire) == 0
+        match self.sheet.stop.load(Acquire) {
+            0 => true,
+            ONLY_IN_HAND => self.sheet.hand.any(),
+            _ => false,
+        }
     }
 }
 
@@ -661,7 +739,7 @@ impl ByGame {
 pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String> {
     let asked = std::env::var(COMPILES).unwrap_or_default();
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
-    let threads = if matches!(Workers::of_word(&asked), Some(Workers::Auto)) { filling::with_room(threads, false) } else { threads };
+    let threads = if matches!(Workers::of_word(&asked), Some(Workers::Auto)) { card::beside_what_is_shared(filling::with_room(threads, false), false) } else { threads };
     tracing::info!("PC renderer: this process compiles on {threads} threads ({COMPILES}={asked})");
     filling::watch(Memory::is_too_much);
     let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref());
@@ -721,6 +799,10 @@ fn after_a_crash(pipelines: &Pipelines, sheet: &Sheet) -> (HashMap<Name, usize>,
         }
         sheet.listed.fetch_add(1, Release);
     });
+    if sheet.stop.load(Acquire) == ONLY_IN_HAND {
+        // (What is kept of them was of no use in play. With it nothing would be missing here, and none of them made.)
+        suspects.keys().for_each(|&name| pipelines.make_anew(name));
+    }
     if !suspects.is_empty() {
         tracing::warn!("PC renderer: the process that compiled before crashed; {} pipelines that were in hand then are made first, one at a time:", suspects.len());
         suspects.iter().for_each(|(name, &at)| tracing::warn!("PC renderer: was in hand: {name:032x} {}", sheet.hand.called(at)));
@@ -860,6 +942,8 @@ fn all(
     let alone = turn.iter().filter(|(i, _)| first.contains_key(i)).count();
     let whole = looked
         && (alone == 0 || each(alone, 1, &mut looks, &make))
+        // (Before any other is begun: they may not be wanted.)
+        && looks(alone)
         && each(turn.len() - alone, threads, &mut |made| looks(alone + made), &|k| make(alone + k));
     if whole && !turn.is_empty() {
         // (What it gives Windows it betters behind everybody's back.)
@@ -916,7 +1000,7 @@ fn each(n: usize, threads: usize, look: &mut dyn FnMut(usize) -> bool, does: &(d
                 done.fetch_add(1, Relaxed);
             }
         };
-        let all: Vec<_> = (0..threads.max(1)).map(|_| s.spawn(work)).collect();
+        let all: Vec<_> = (0..threads.max(1)).map(|_| driver::thread().spawn_scoped(s, work).expect("a thread for pipelines")).collect();
         while all.iter().any(|t| !t.is_finished()) {
             if !look(done.load(Relaxed)) {
                 goes_on.store(false, Relaxed);

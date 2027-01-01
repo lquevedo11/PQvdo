@@ -43,6 +43,16 @@ impl Marks {
         }
     }
 
+    /// Whether anything was marked that nobody has taken yet.
+    pub(super) fn any(&self) -> bool {
+        self.words.iter().any(|w| w.load(SeqCst) != 0)
+    }
+
+    /// In how many pieces of 64 [`UNIT`]s, 4 KiB, something is marked by now.
+    pub(super) fn places(&self) -> u32 {
+        self.words.iter().map(|words| words.load(SeqCst).count_ones()).sum()
+    }
+
     /// What was marked, as stretches (where, bytes) in their order. It is marked no longer.
     pub(super) fn take(&self) -> Vec<(u64, u64)> {
         let mut all: Vec<(u64, u64)> = Vec::new();
@@ -89,15 +99,18 @@ mod tests {
     #[test]
     fn what_was_marked_comes_once_in_as_few_stretches_as_there_are() {
         let m = Marks::new(200 * 64 * UNIT + 100);
-        assert_eq!(m.take(), []);
+        assert!(!m.any() && m.take().is_empty());
         // A byte, two units over an edge, a neighbour of those, nothing, whole words and more, and the end, which is no whole unit.
         let word = 64 * UNIT;
         for (off, n) in [(5, 1), (10 * UNIT - 1, 2), (11 * UNIT, 3), (77, 0), (3 * word - UNIT, 2 * word + 1), (200 * word + 99, 1)] {
             m.add(off, n);
         }
         let word = word as u64;
+        assert_eq!(m.places(), 5, "one in the first piece, three of 4 KiB around the whole ones, and the end");
         assert_eq!(m.take(), [(0, U), (9 * U, 3 * U), (3 * word - U, 2 * word + U), (200 * word + U, 100 - U)]);
-        assert_eq!(m.take(), []);
+        assert_eq!((m.any(), m.take(), m.places()), (false, vec![], 0));
+        m.add(200 * 64 * UNIT + 99, 1);
+        assert!(m.any());
         m.add(0, 200 * 64 * UNIT + 100);
         assert_eq!(m.take(), [(0, 200 * word + 100)]);
     }

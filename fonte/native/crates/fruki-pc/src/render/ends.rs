@@ -14,6 +14,8 @@ pub(super) const BEHIND: usize = 3;
 /// After so long, and so many frames of the engine's, they count all the same: there is a list that does not end, and memory runs out.
 const LONGEST: Duration = Duration::from_secs(10);
 const MANY: u64 = 100;
+/// What so many lists of our own read is held at the most ([`Reads`]): those of some hundred frames.
+const LISTS: usize = 1024;
 
 #[derive(Default)]
 struct Books {
@@ -85,6 +87,37 @@ impl Ends {
     }
 }
 
+/// What lists of our own read ([`super::recorder::Recorder::aside`]), until the card is through with them. It may have been given up some frames before such
+/// a list was begun, as what Ray Reconstruction finds of earlier frames is: then the frames since say nothing of that list.
+pub(crate) struct Reads<T>(Mutex<VecDeque<(Instant, Vec<T>)>>);
+
+impl<T> Default for Reads<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T> Reads<T> {
+    /// The list that was just begun reads these.
+    pub(super) fn add(&self, these: Vec<T>) {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        all.push_back((Instant::now(), these));
+        let oldest = if all.len() > LISTS { all.pop_front() } else { None };
+        drop(all);
+        if oldest.is_some() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("PC renderer: the card is not through with {LISTS} lists of ours: what the oldest read is held no longer"));
+        }
+    }
+
+    /// What nobody reads any more; `through`: whether the card is through with every list that was begun before a time.
+    pub(super) fn over(&self, through: impl Fn(Instant) -> bool) -> Vec<T> {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let count = all.iter().take_while(|(began, _)| through(*began)).count();
+        all.drain(..count).flat_map(|(_, these)| these).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +172,21 @@ mod tests {
         assert!(!ends.frame(clock.next(), |when| when <= late));
         clock.0.set(clock.0.get() + Duration::from_secs(60));
         assert!(!ends.frame(clock.next(), |when| when <= late));
+    }
+
+    #[test]
+    fn what_a_list_reads_is_held_until_the_card_is_through_with_it() {
+        let reads = Reads::default();
+        reads.add(vec![1, 2]);
+        std::thread::sleep(Duration::from_millis(2));
+        let between = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        reads.add(vec![3]);
+        assert!(reads.over(|_| false).is_empty(), "the card has both");
+        assert_eq!(reads.over(|when| when < between), [1, 2]);
+        assert_eq!((reads.over(|when| when < between), reads.over(|_| true)), (vec![], vec![3]));
+        // The card stands still: they do not become more and more.
+        (0..LISTS + 5).for_each(|n| reads.add(vec![n]));
+        assert_eq!(reads.over(|_| true), (5..LISTS + 5).collect::<Vec<_>>());
     }
 }

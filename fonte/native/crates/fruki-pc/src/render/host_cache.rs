@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-/// Automatic: as much as the headroom safely allows, up to a quarter of the PC's memory and the largest tier.
+/// Automatic: as much as the headroom safely allows, up to a quarter of the PC's memory and the largest tier; nothing on an RX 7000 ([`mixes_textures`]).
 const AUTO: u64 = u64::MAX;
 /// Off: no snapshots are captured and existing ones are released.
 const OFF: u64 = 0;
@@ -140,6 +140,7 @@ fn parse(text: &str) -> Option<u64> {
 
 fn cache_name(value: u64) -> String {
     match value {
+        AUTO if mixes_textures() => "auto, which is off on an RX 7000".to_owned(),
         AUTO => "auto".to_owned(),
         OFF => "off".to_owned(),
         bytes => format!("{} MiB", bytes / MIB),
@@ -198,13 +199,32 @@ fn allowed_for(choice: u64, avail_phys: u64, avail_page: u64, total_phys: u64, u
     }
 }
 
-/// Whether the player turned the cache off.
+/// Tattoos and ground show blocks of other textures on RX 7000 cards with AMD's driver, players say, since textures are kept in system memory. Why is not
+/// known: until it is, none are there, unless the player gives the cache a size.
+fn mixes_textures() -> bool {
+    super::card::is_rdna3() && !crate::panels::on_wine()
+}
+
+/// Whether a choice keeps nothing on a card that `mixes` textures up, or not.
+fn keeps_nothing(choice: u64, mixes: bool) -> bool {
+    choice == OFF || mixes && choice == AUTO
+}
+
+/// Whether the cache is off: the player's doing, or the card's.
 pub(crate) fn off() -> bool {
-    CHOICE.load(Relaxed) == OFF
+    keeps_nothing(CHOICE.load(Relaxed), mixes_textures())
+}
+
+/// Whether the player left it to us and the card is why it is off.
+pub(crate) fn off_by_the_card() -> bool {
+    CHOICE.load(Relaxed) == AUTO && mixes_textures()
 }
 
 /// Bytes the RAM→VRAM cache may hold now, with `used` already kept by it.
 pub(crate) fn allowed_bytes(used: u64) -> u64 {
+    if off() {
+        return 0;
+    }
     let (avail_phys, avail_page, total_phys) = free_memory().unwrap_or((0, 0, 0));
     allowed_for(CHOICE.load(Relaxed), avail_phys, avail_page, total_phys, used)
 }
@@ -237,6 +257,11 @@ mod tests {
         assert_eq!(allowed_for(8 * GIB, 7 * GIB, 15 * GIB, 16 * GIB, 4 * GIB), 8 * GIB);
         assert_eq!(allowed_for(16 * GIB, 5 * GIB, 10 * GIB, 16 * GIB, 0), 3 * GIB);
         assert_eq!(allowed_for(OFF, 30 * GIB, 30 * GIB, 64 * GIB, 4 * GIB), 0);
+    }
+
+    #[test]
+    fn a_card_that_mixes_textures_up_keeps_none_unless_the_player_gives_a_size() {
+        assert_eq!([AUTO, 2 * GIB, OFF].map(|choice| [true, false].map(|mixes| keeps_nothing(choice, mixes))), [[true, false], [false; 2], [true; 2]]);
     }
 
     #[test]

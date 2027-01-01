@@ -443,6 +443,9 @@ pub(crate) struct Views {
     frame: AtomicU64,
     /// [`Views::let_go_of`].
     went: AtomicU64,
+    /// Whoever makes the twins of a depth texture ([`Views::shaders_write`]) has this until every view shows them; how often that was done.
+    twinning: Mutex<()>,
+    twinned: AtomicU64,
     pub(crate) blocks: Blocks,
     copies: Mutex<Copies>,
     /// The card's address of their memory, and the short one.
@@ -500,6 +503,8 @@ impl Views {
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
+            twinning: Mutex::default(),
+            twinned: AtomicU64::new(0),
             blocks: Blocks::new(u64::from((SLOTS - 1 - RING) / BLOCK)),
             copies_at: (copies.va, copies.short),
             copies: Mutex::new(Copies {
@@ -914,6 +919,13 @@ impl Views {
         self.says(slot, 0, 0, 0, 0);
     }
 
+    /// The slot shows a texture of ours, by what [`Tex::view`] made of the view that was asked for. (One for shaders to write depth has nothing behind it as
+    /// long as there are no twins: [`Self::shaders_write`].)
+    fn shows_part(&self, slot: u32, tex: &Tex, (words, part): ([u32; 10], decode::Part), unordered: bool) {
+        let Some(there) = tex.viewed(unordered, part.plane) else { return self.nothing(slot, unordered, words[1]) };
+        self.texture(slot, there, Some(&words), unordered);
+    }
+
     /// Writes the title's sampler into its slot.
     fn sampler(&self, slot: u32, words: &[u32; 13]) {
         if slot < SAMPLER_SLOTS {
@@ -1058,7 +1070,7 @@ impl Views {
             None => {}
             Some(Keep::Ours(t, _)) if Arc::strong_count(t) == 1 => {
                 self.counts.ended.fetch_add(1, Relaxed);
-                self.counts.ended_bytes.fetch_add(t.bytes, Relaxed);
+                self.counts.ended_bytes.fetch_add(t.bytes(), Relaxed);
             }
             Some(_) => {}
         }
@@ -1144,12 +1156,53 @@ impl Views {
             // (Somebody may have written another view there meanwhile.)
             let shows = shard(slot).get(&slot).and_then(new);
             if let Some((tex, asked)) = shows
-                && let Some((words, part)) = tex.view(asked.words.as_ref(), asked.unordered)
+                && let Some(view) = tex.view(asked.words.as_ref(), asked.unordered)
             {
                 self.turn(slot, Some(Keep::Ours(tex.clone(), asked)));
-                self.texture(slot, tex.viewed(asked.unordered, part.plane), Some(&words), asked.unordered);
+                self.shows_part(slot, &tex, view, asked.unordered);
             }
         }
+    }
+
+    /// Shaders are about to write the texture. Of a depth texture they write its twins: those are made if they are not there yet
+    /// ([`Textures::add_twins`]), and every view that is to show them does, whoever wrote it, before anybody goes on.
+    pub(super) fn shaders_write(&self, tex: &Tex) {
+        tex.twins_count();
+        if tex.twins_shown.load(Acquire) {
+            return;
+        }
+        let _one = self.twinning.lock().unwrap_or_else(|e| e.into_inner());
+        let began = Instant::now();
+        if tex.twins_shown.load(Acquire) || !self.textures.add_twins(tex) {
+            return;
+        }
+        // (A view that is written from here on finds the twins: whoever writes one puts it into the books first and looks for them after that.)
+        let of = |k: &Keep| match k {
+            Keep::Ours(t, asked) if t.id == tex.id && asked.unordered => Some(*asked),
+            _ => None,
+        };
+        let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let slots: Vec<u32> = (0..SHARDS as u32).flat_map(|n| shard(n).iter().filter(|(_, k)| of(k).is_some()).map(|(&slot, _)| slot).collect::<Vec<_>>()).collect();
+        for slot in slots {
+            let _making = self.places.making(slot);
+            // (Somebody may have written another view there meanwhile.)
+            let asked = shard(slot).get(&slot).and_then(of);
+            if let Some(view) = asked.and_then(|a| tex.view(a.words.as_ref(), true)) {
+                self.shows_part(slot, tex, view, true);
+            }
+        }
+        // (Copies of those views that recorders made show nothing still.)
+        self.twinned.fetch_add(1, Release);
+        tex.twins_shown.store(true, Release);
+        let took = began.elapsed().as_micros() as u64;
+        self.textures.counts.twins_took.fetch_add(took, Relaxed);
+        self.textures.counts.twins_longest.fetch_max(took, Relaxed);
+    }
+
+    /// Changes whenever views got something to show for programs that write it ([`Self::shaders_write`]).
+    #[inline]
+    pub(crate) fn twinned(&self) -> u64 {
+        self.twinned.load(Acquire)
     }
 
     /// Writes the view the record of `place` speaks of, at `record`, into the place's own slot.
@@ -1613,10 +1666,14 @@ impl Views {
             }
         }
         match tex.as_ref().and_then(|t| t.view(words, unordered)) {
-            Some((words, part)) => {
+            Some(view) => {
                 let tex = tex.expect("it has a view");
+                if unordered && Self::of_ring(slot) {
+                    // (The draw this view is for writes it, whether or not the engine says so.)
+                    self.shaders_write(&tex);
+                }
                 self.turn(slot, Some(Keep::Ours(tex.clone(), asked)));
-                self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
+                self.shows_part(slot, &tex, view, unordered);
             }
             None => {
                 self.turn(slot, None);
@@ -2226,7 +2283,7 @@ mod tests {
         let frames = |n: u64| {
             for _ in 0..n {
                 v.frame();
-                rays.frame();
+                rays.frame(true);
                 v.structures(&rays);
             }
         };

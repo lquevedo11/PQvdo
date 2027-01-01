@@ -287,10 +287,14 @@ pub fn load(path: PathBuf) {
     let turned_off = without_what_lost_the_card(&path, &mut opts);
     crate::render::crawl::beside(&path);
     // (Under Wine the record has nothing in it, and each draw takes four times as long.)
-    if kept_a_record(watched_start(&path), crate::panels::on_wine()) {
-        crate::render::watch_the_card();
+    if let Some(all) = kept_a_record(watched_start(&path, turned_off.is_some()), crate::panels::on_wine()) {
+        let counts = crate::render::watch_the_card(all);
         let _ = IS_WATCHED.set(watch(&path));
-        tracing::info!("the card was lost lately: this start writes down what it is at, and the card needs about a fifth longer for a frame; once the world was there, the next one is as fast as ever (FRUKI_MOTOR_D3D12_DRED=0: not)");
+        if counts && all {
+            tracing::info!("the card was lost lately: this start writes down what it is at, and the card needs about a fifth longer for a frame; once the world was there, the next one is as fast as ever (FRUKI_MOTOR_D3D12_DRED=0: not)");
+        } else if counts {
+            tracing::info!("the card was lost again in a start that was watched already: this one keeps only the address it could not read, which costs next to nothing (FRUKI_MOTOR_D3D12_DRED=1: what it is at, too)");
+        }
     }
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
@@ -301,9 +305,9 @@ pub fn load(path: PathBuf) {
     *state() = Some(State { path, unread, turned_off, opts, output: None, layered, changed: Vec::new(), applied_lod: None });
 }
 
-/// Whether this start writes down what the card is at. On Windows: whenever it is a watched one.
-fn kept_a_record(watched: bool, wine: bool) -> bool {
-    watched && !wine
+/// What this start writes down of the card ([`watched_start`]). On Windows: whenever it is a watched one.
+fn kept_a_record(watched: Option<bool>, wine: bool) -> Option<bool> {
+    watched.filter(|_| !wine)
 }
 
 /// For the process that only compiles, before it opens the card: tells of the one option without which the card may not do there though it does in the
@@ -350,17 +354,33 @@ fn watch(path: &Path) -> PathBuf {
 /// The card's device is gone: the next start writes down what it is at. (The program ends now.)
 ///
 /// One start alone: the card needs about a fifth more for a frame with it (four players' runs with it and without: 8 to 50 % more, 21 in the middle). It
-/// was three, and who had lost the card once had a slower game for as long, whatever was tried. A card that is lost again has the next one, too.
-/// A start that never comes to the world does not count, or somebody who only looks at the menu has used it up: [`TRIED`] of them at the most.
-pub(crate) fn watch_next_start() {
-    let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| watch(&s.path))) else { return };
-    if let Err(e) = std::fs::write(&path, TRIED.to_string()) {
+/// was three, and who had lost the card once had a slower game for as long, whatever was tried. A start that never comes to the world does not count, or
+/// somebody who only looks at the menu has used it up: [`TRIED`] of them at the most.
+///
+/// `again`: this start did so already. The log has what the card was at then, and whoever loses it time after time would have the slower game for good: the
+/// next one keeps only the address the card could not read, which costs next to nothing. If it is lost in that one too, the one after it writes down all
+/// again, for the address alone never names an option to turn off ([`off_after_loss`]).
+pub(crate) fn watch_next_start(again: bool) {
+    let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| s.path.clone())) else { return };
+    if let Err(e) = watch_starts_after(&path, again) {
         tracing::warn!("settings: the next start does not know that the card was lost: {e}");
     }
 }
 
+fn watch_starts_after(path: &Path, again: bool) -> std::io::Result<()> {
+    std::fs::write(watch(path), starts(TRIED, !again))
+}
+
 /// So many starts may be that one and never come to the world.
 const TRIED: u32 = 3;
+/// Behind their number: only the address is kept in them.
+const FAULTS: &str = "faults";
+
+/// What is written of so many starts, in which `all` is kept or only the address.
+fn starts(left: u32, all: bool) -> String {
+    if all { left.to_string() } else { format!("{left} {FAULTS}") }
+}
+
 /// Where it says that this start is that one.
 static IS_WATCHED: OnceLock<PathBuf> = OnceLock::new();
 
@@ -374,19 +394,25 @@ pub(crate) fn world_came() {
     }
 }
 
-/// Whether this start is that one. (What is written is how many may still be, if none comes to the world.)
-fn watched_start(path: &Path) -> bool {
+/// Whether this start is that one, and then whether what the card is at is kept in it, too. (What is written is how many may still be, if none comes to
+/// the world.)
+///
+/// `without`: something the card was lost with is off now. If it is lost all the same, it is at something else, which no log has yet: all is kept.
+fn watched_start(path: &Path, without: bool) -> Option<bool> {
     let path = watch(path);
-    let Some(left) = std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse::<u32>().ok()) else { return false };
+    let text = std::fs::read_to_string(&path).ok()?;
+    let (left, all) = text.trim().strip_suffix(FAULTS).map_or((text.trim(), true), |left| (left.trim(), without));
+    let left = left.parse::<u32>().ok()?;
     // (If it can't change, no start is one: it would never end.)
     let less = match left.min(TRIED) {
         0 | 1 => std::fs::remove_file(&path),
-        left => std::fs::write(&path, (left - 1).to_string()),
+        left => std::fs::write(&path, starts(left - 1, all)),
     };
-    less.is_ok() && left > 0
+    (less.is_ok() && left > 0).then_some(all)
 }
 
-/// Turns off what the last run lost the card with, in the file too: which, and what to say of it.
+/// Turns off what the last run lost the card with, in the file too: which, and what to say of it. (What an environment variable says stays on, whatever
+/// the file has.)
 fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(Vec<&'static str>, String)> {
     let rows = std::fs::read_to_string(loss(path)).ok()?;
     if let Err(e) = std::fs::remove_file(loss(path)) {
@@ -395,7 +421,7 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(Vec<&'st
     let raised = |o: &Opt, row: &str| row.split_whitespace().any(|key| key == o.def.key) && o.value() != Some(0.0) && o.value().is_some();
     let row = rows.lines().find(|row| opts.iter().any(|o| raised(o, row)))?;
     let (mut keys, mut said) = (Vec::new(), Vec::new());
-    for o in opts.iter_mut().filter(|o| raised(o, row)) {
+    for o in opts.iter_mut().filter(|o| raised(o, row) && o.env.is_none()) {
         let off = choice(o.def, "off");
         o.pick = off.flatten();
         let (to, what) = match off {
@@ -411,7 +437,7 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(Vec<&'st
         keys.push(o.def.key);
         said.push(what);
     }
-    Some((keys, said.join(" ")))
+    (!keys.is_empty()).then(|| (keys, said.join(" ")))
 }
 
 // ---- What is ours -------------------------------------------------------------------------------------------------------------------------
@@ -1422,8 +1448,9 @@ mod tests {
     /// Else a card that has such memory by NVIDIA's driver alone is refused where the pipelines are made, and every one is made in the game.
     #[test]
     fn windows_keeps_the_record_in_a_watched_start_as_ever() {
-        assert_eq!([true, false].map(|watched| kept_a_record(watched, false)), [true, false]);
-        assert_eq!([true, false].map(|watched| kept_a_record(watched, true)), [false, false]);
+        let all = [Some(true), Some(false), None];
+        assert_eq!(all.map(|watched| kept_a_record(watched, false)), all);
+        assert_eq!(all.map(|watched| kept_a_record(watched, true)), [None; 3]);
     }
 
     #[test]
@@ -1735,22 +1762,30 @@ mod tests {
         let at = std::env::temp_dir().join(format!("hustler-watch-{}", std::process::id()));
         std::fs::create_dir_all(&at).unwrap();
         let path = at.join("settings.ini");
-        assert!(!watched_start(&path));
+        assert_eq!(watched_start(&path, false), None);
         // Without the world it is three starts at the most, whatever is written there.
-        for (left, starts) in [("0", 0), ("1", 1), ("3", 3), ("99", 3)] {
+        for (left, starts, all) in [("0", 0, true), ("1", 1, true), ("3", 3, true), ("99", 3, true), ("0 faults", 0, false), ("3 faults", 3, false)] {
             std::fs::write(watch(&path), left).unwrap();
-            assert_eq!([(); 5].map(|_| watched_start(&path)), std::array::from_fn(|n| n < starts), "{left}");
+            assert_eq!([(); 5].map(|_| watched_start(&path, false)), std::array::from_fn(|n| (n < starts).then_some(all)), "{left}");
             assert!(!watch(&path).exists());
         }
         // The first that comes to it is the last.
-        std::fs::write(watch(&path), TRIED.to_string()).unwrap();
-        assert!(watched_start(&path) && watch(&path).exists());
+        watch_starts_after(&path, false).unwrap();
+        assert!(watched_start(&path, false) == Some(true) && watch(&path).exists());
         IS_WATCHED.set(watch(&path)).unwrap();
         world_came();
-        assert!(!watch(&path).exists() && !watched_start(&path));
+        assert!(!watch(&path).exists() && watched_start(&path, false).is_none());
         world_came();
         std::fs::write(watch(&path), "what").unwrap();
-        assert!(!watched_start(&path));
+        assert_eq!(watched_start(&path, false), None);
+        // The first after a loss keeps all; if the card is lost in that one too, the next keeps the address alone, and so do those that never came to the world.
+        for (again, all) in [(false, true), (true, false)] {
+            watch_starts_after(&path, again).unwrap();
+            assert_eq!([(); 4].map(|_| watched_start(&path, false)), [Some(all), Some(all), Some(all), None]);
+        }
+        // Without something it was lost with, all is kept again, also in the next if that one never came to the world.
+        watch_starts_after(&path, true).unwrap();
+        assert_eq!([true, false, false, false].map(|without| watched_start(&path, without)), [Some(true), Some(true), Some(true), None]);
         std::fs::remove_dir_all(&at).unwrap();
     }
 
@@ -1803,6 +1838,19 @@ mod tests {
         assert_eq!(off.map(|mut keys| { keys.sort(); keys }), Some(vec!["shadow_alpha_tinted_shadows", "shadow_soft_shadows"]));
         assert!(text.contains("shadow_soft_shadows = default") && text.contains("shadow_alpha_tinted_shadows = off"), "{text}");
         assert_eq!(start("vignette = on\n").0, None);
+        // Lost in a start that kept all: the next does so again only if something is off now. With nothing to turn off, or with what a variable has on, it is
+        // the same start once more.
+        let next = |settings: &str, env: Option<f64>| {
+            std::fs::write(&path, settings).unwrap();
+            std::fs::write(loss(&path), &rows).unwrap();
+            watch_starts_after(&path, true).unwrap();
+            let mut opts = opts(settings);
+            opt(&mut opts, "rt_local_shadows").env = env;
+            let off = without_what_lost_the_card(&path, &mut opts);
+            watched_start(&path, off.is_some())
+        };
+        assert_eq!(next("rt_local_shadows = high\n", None), Some(true));
+        assert_eq!([next("vignette = on\n", None), next("rt_local_shadows = high\n", Some(1.0))], [Some(false); 2]);
         std::fs::remove_dir_all(&at).unwrap();
     }
 

@@ -571,8 +571,19 @@ pub struct Asked {
     pub target: Option<u64>,
     /// That is only where it begins: it may have more while the card has room.
     pub follows: bool,
+    /// Where the card's memory is the PC's: down to how much that goes when there is not enough. Nothing: any other card, which never goes below the target.
+    pub least: Option<u64>,
     /// Whether something is being read into these bytes.
     pub awaited: fn(usize, usize) -> bool,
+}
+
+impl Asked {
+    /// How much the engine aims for at first. Of memory that is the PC's no more than the least of it if there is no room for more (`has_room`): it comes to the
+    /// target step by step then, once there is.
+    fn begins(&self, has_room: impl FnOnce() -> bool) -> Option<u64> {
+        let target = self.target?;
+        Some(self.least.filter(|_| !has_room()).unwrap_or(target))
+    }
 }
 
 fn pool() -> Option<MutexGuard<'static, Pool>> {
@@ -611,9 +622,10 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         let budget = figures.budget.load(Relaxed);
         // The engine shows less detail of what matters least of a kind that is over its budget. The pool itself stays as large as it is: what has to
         // be there, such as a map or a phone, comes out of it too, and has nobody to make room for it.
-        if let Some((asked, target)) = asked.and_then(|asked| Some((asked, asked.target?))).filter(|&(_, target)| target < budget) {
+        let has_room = || crate::render::card_memory_left().is_some_and(|(left, spare)| left >= 0 && spare);
+        if let Some((asked, target)) = asked.and_then(|asked| Some((asked, asked.begins(has_room)?))).filter(|&(_, target)| target < budget) {
             let shares = of_kinds(place::SHARES);
-            let aim = Aim::new(shares.map(|share| share.load(Relaxed)), target, budget);
+            let aim = Aim::new(shares.map(|share| share.load(Relaxed)), target, budget, asked.least);
             shares.iter().zip(aim.now).for_each(|(share, now)| share.store(now, Relaxed));
             tracing::info!(
                 "streamed memory: the engine aims for {} MiB, in a pool of {} MiB{}",

@@ -21,7 +21,18 @@
 //! those before it. (In three pairs of flights through the city on 12 threads the slowest hundredth of the input's delay was 2 to 7 ms shorter.) It is
 //! raised to the engine's highest and no further, also where a long one goes above that.
 //!
-//! `FRUKI_MOTOR_PC_JOB_ORDER=0` leaves all of it as the engine has it. What was measured is in the log either way.
+//! Behind each job it goes back to its own rank, and asks for the next one from below the workers. With `FRUKI_MOTOR_PC_RECORDERS_STAY_UP` (on by
+//! itself where [`crate::render::copies_measured`] says so) it keeps the engine's highest from its first job on. Between two jobs that can save what threads
+//! are not at work there: the log has it, apart from what they do there. (A thread that is woken for a frame's first job stands higher then too, and that
+//! is not counted.) It was measured together with the copies' quicker ways and nowhere else; the one time it was alone, whoever handed lists over took
+//! longer for it, and frames were no shorter.
+//!
+//! The thread that draws and queues the jobs stands no higher than the workers. With `FRUKI_MOTOR_PC_DRAW_STANDS_UP=1` (on trial, not measured) it has
+//! the engine's highest rank from the first frame on that it ended itself. Most likely that saves nothing: Windows lifts any thread it wakes, and takes
+//! that back step by step with each turn at a processor the thread uses up, so just woken it should go before workers that have run for a while already.
+//!
+//! `FRUKI_MOTOR_PC_JOB_ORDER=0` leaves all of it but that thread as the engine has it. What was measured is in the log either way, and
+//! costs the same either way: for each job Windows is asked twice how long the thread ran, once with the ring locked.
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -31,6 +42,8 @@ use fruki_game::hooks::{Hooks, PhaseRing};
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
 };
+
+use crate::render::tick::{At, Sum};
 
 /// The engine numbers its kinds of jobs; there are fewer than so many. And no more than so many wait at once.
 const KINDS: usize = 256;
@@ -62,7 +75,16 @@ struct Took {
 thread_local! {
     /// The job this thread is about to record.
     static TOOK: Cell<Option<Took>> = const { Cell::new(None) };
+    /// When it was done with one, until it asks for the next.
+    static DONE: Cell<Option<At>> = const { Cell::new(None) };
+    /// What lay between that one and the job it took, until it records it: the ring is locked when it asks, and is not held for the sums.
+    static APART: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    /// When it ended a frame, if it is the one that draws, until it queues the first job of the next.
+    static ENDED: Cell<Option<At>> = const { Cell::new(None) };
 }
+
+/// Not at work for longer than this between two jobs (microseconds), and the thread had lost its processor, or stood before a lock.
+const LATE: u64 = 50;
 
 /// The frames since the last line in the log.
 struct Tally {
@@ -70,14 +92,15 @@ struct Tally {
     jobs: u64,
     /// How many were done within each tenth of a millisecond.
     done: [u32; 600],
-    /// Until the next frame's first job was queued, all together (microseconds).
+    /// Until the next frame's first job was queued, all together (microseconds), and until the frame's end, which is a part of it.
     rest: u64,
+    to_end: u64,
     /// How often each kind was the last one done.
     last: [u32; KINDS],
 }
 
 impl Tally {
-    const NONE: Tally = Tally { frames: 0, jobs: 0, done: [0; 600], rest: 0, last: [0; KINDS] };
+    const NONE: Tally = Tally { frames: 0, jobs: 0, done: [0; 600], rest: 0, to_end: 0, last: [0; KINDS] };
 
     /// So many of a hundred frames were done after so many milliseconds.
     fn within(&self, of_hundred: u32) -> f32 {
@@ -106,9 +129,24 @@ struct State {
     began: AtomicU64,
     jobs: AtomicU32,
     last: AtomicU32,
+    /// When the frame ended (microseconds after `since`; nought: not yet).
+    over: AtomicU64,
     /// How many threads are in a job they took ahead of its turn.
     ahead: AtomicU32,
     tally: Mutex<Tally>,
+    /// From the end of a job until its thread has the next one, without the sleep of one that finds none. The thread may have work of the engine's there
+    /// (and of ours, if a list ends), so how long it is says little: only while it is not at work may it wait for a processor.
+    between: Sum,
+    /// How often it was not at work for longer than [`LATE`] there.
+    late: AtomicU64,
+    /// From a frame's end until the first job of the next one is queued, where one thread does both.
+    drawing: Sum,
+    /// Whether a thread stands as high as the engine's highest behind its job too, and behind how many it did since the last line in the log.
+    stay_up: bool,
+    stayed: AtomicU64,
+    /// Whether the thread that draws is given that rank, and how often it was (since the start: it keeps it).
+    draw_up: bool,
+    lifted: AtomicU64,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -182,7 +220,7 @@ pub(crate) fn above_the_rest() -> THREAD_PRIORITY {
 }
 
 /// The calling thread goes before the engine's others from now on. What it was before, if it has to be put back.
-fn raise(long: bool) -> Option<i32> {
+pub(crate) fn raise(long: bool) -> Option<i32> {
     let rank = if long { above_the_rest() } else { THREAD_PRIORITY_HIGHEST };
     // SAFETY: the calling thread's own.
     unsafe {
@@ -190,6 +228,16 @@ fn raise(long: bool) -> Option<i32> {
         let own = GetThreadPriority(me);
         ((-15..rank.0).contains(&own) && SetThreadPriority(me, rank).is_ok()).then_some(own)
     }
+}
+
+fn rank() -> i32 {
+    // SAFETY: the calling thread's own.
+    unsafe { GetThreadPriority(GetCurrentThread()) }
+}
+
+/// The calling thread asked for a job: it has `another`, or there is none, and it goes to sleep.
+fn asked(another: bool) {
+    APART.set(DONE.take().filter(|_| another).map(|done| At::now().since(&done)));
 }
 
 impl State {
@@ -205,8 +253,16 @@ impl State {
             began: AtomicU64::new(0),
             jobs: AtomicU32::new(0),
             last: AtomicU32::new(0),
+            over: AtomicU64::new(0),
             ahead: AtomicU32::new(0),
             tally: Mutex::new(Tally::NONE),
+            between: Sum::default(),
+            late: AtomicU64::new(0),
+            drawing: Sum::default(),
+            stay_up: false,
+            stayed: AtomicU64::new(0),
+            draw_up: false,
+            lifted: AtomicU64::new(0),
         }
     }
 
@@ -223,6 +279,7 @@ impl State {
     fn begins(&self) {
         let now = self.clock();
         let (before, last, jobs) = (self.began.swap(now, Relaxed), self.last.swap(0, Relaxed), self.jobs.swap(0, Relaxed));
+        let over = self.over.swap(0, Relaxed);
         let done = last / 256;
         // (Not what lies between two worlds.)
         if done == 0 || now - before > 1_000_000 {
@@ -234,7 +291,21 @@ impl State {
         let slot = (done as usize / 100).min(t.done.len() - 1);
         t.done[slot] += 1;
         t.rest += (now - before).saturating_sub(u64::from(done));
+        t.to_end += over.saturating_sub(before + u64::from(done));
         t.last[last as usize % 256] += 1;
+    }
+
+    /// The calling thread queues a frame's first job. It is the one that draws if it ended the frame before too.
+    fn draws(&self) {
+        let Some(ended) = ENDED.take() else { return };
+        let apart = At::now().since(&ended);
+        // (Not what lies between two worlds.)
+        if apart.0 <= 1_000_000 {
+            self.drawing.add(apart);
+        }
+        if self.draw_up && raise(false).is_some() {
+            self.lifted.fetch_add(1, Relaxed);
+        }
     }
 
     /// A thread has locked the ring at `ring` to take a job: puts the one it is to take in front. That one, unless there is none.
@@ -282,13 +353,24 @@ impl State {
     fn record<T>(&self, took: Took, f: impl FnOnce() -> T) -> T {
         let kind = &self.kinds[took.kind];
         let began = self.now();
+        if let Some((all, ran)) = APART.take() {
+            self.between.add((all, ran));
+            self.late.fetch_add(u64::from(all.saturating_sub(ran) > LATE), Relaxed);
+        }
         kind.ready.store(ready_at(kind.ready.load(Relaxed), kind.taken.load(Relaxed), began), Relaxed);
         kind.begins.store(average(kind.begins.load(Relaxed), began.max(1)), Relaxed);
         let own = if self.on { raise(kind.takes.load(Relaxed) >= LONG) } else { None };
         let answer = f();
+        // (Before it has its own rank again, for then it may lose its processor.)
+        DONE.set(Some(At::now()));
         if let Some(own) = own {
+            let back = if self.stay_up { own.max(THREAD_PRIORITY_HIGHEST.0) } else { own };
             // SAFETY: the calling thread's own.
-            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(back)) };
+        }
+        // (Windows may not have let it.)
+        if self.on && self.stay_up && rank() >= THREAD_PRIORITY_HIGHEST.0 {
+            self.stayed.fetch_add(1, Relaxed);
         }
         let ended = self.now();
         // (Two threads with jobs of the same kind may lose one of two readings: it is an average of many.)
@@ -316,16 +398,37 @@ impl State {
         let mut long: Vec<_> = self.kinds.iter().enumerate().collect();
         long.sort_by_key(|(_, k)| std::cmp::Reverse(k.takes.load(Relaxed)));
         let long: Vec<_> = long.iter().take(6).map(|(n, k)| format!("{} {:.1} ms from {:.1}", self.name(*n), ms(&k.takes), ms(&k.begins))).collect();
+        let (times, [each, works, waits, longest]) = self.between.take();
+        let a_frame = |n: u64| n as f64 / f64::from(t.frames);
+        let between = format!(
+            "from a job's end until its thread had the next {:.0} us, {:.0} of them at work and {:.0} not ({:.0} times a frame, {:.1} of them not at work for over {LATE} us, \
+             the longest {longest:.1} ms)",
+            each * 1000.0,
+            works * 1000.0,
+            waits * 1000.0,
+            a_frame(times),
+            a_frame(self.late.swap(0, Relaxed)),
+        );
+        let drawing = match self.drawing.take() {
+            (0, _) => "no thread ended a frame and queued the next one's first job".to_string(),
+            (n, [each, works, ..]) => {
+                format!("from a frame's end until its thread queued the next one's first job {each:.1} ms, {works:.1} of them at work ({n} times)")
+            }
+        };
+        let stay = if self.stay_up { format!("on, {} jobs ended so", self.stayed.swap(0, Relaxed)) } else { "off".to_string() };
+        let draw = if self.draw_up { format!("on, raised {} times since the start", self.lifted.load(Relaxed)) } else { "off".to_string() };
         Some(format!(
             "recording{}: {} frames of {:.0} jobs; all done {:.1} ms after the first was queued (half of the frames; 9 of 10 {:.1}, 99 of 100 {:.1}), and {:.1} ms until the \
-             next frame's; last done: {}; the longest: {}",
+             next frame's, {:.1} of them before the frame's end; last done: {}; the longest: {}; {between}; {drawing}; threads stay up behind a job: {stay}; \
+             the one that draws stands up: {draw}",
             if self.on { "" } else { " in the engine's order" },
             t.frames,
             t.jobs as f64 / f64::from(t.frames),
             t.within(50),
             t.within(90),
             t.within(99),
-            t.rest as f64 / 1000.0 / f64::from(t.frames),
+            a_frame(t.rest) / 1000.0,
+            a_frame(t.to_end) / 1000.0,
             last.join(", "),
             long.join(", "),
         ))
@@ -337,6 +440,14 @@ pub(crate) fn line() -> Option<String> {
     STATE.get()?.line()
 }
 
+/// The thread that draws is through with a frame: the calling one.
+pub(crate) fn frame_ended() {
+    ENDED.set(Some(At::now()));
+    if let Some(s) = STATE.get() {
+        s.over.store(s.clock(), Relaxed);
+    }
+}
+
 /// In place of the engine's `(job, record, number, index, count)`: a job is about to be queued, as the frame's `index`th.
 extern "system" fn made(job: usize, record: usize, number: u32, index: u32, count: u32) {
     // SAFETY: the function this stands in for, with its arguments.
@@ -345,6 +456,7 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
         if index == 0 {
             super::object_room::look();
             s.begins();
+            s.draws();
         }
         s.jobs.fetch_add(1, Relaxed);
     }
@@ -356,7 +468,9 @@ extern "system" fn lock_to_take(ring: usize) -> usize {
     // SAFETY: the function the call was to, with its argument.
     let answer = unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(s.lock)(ring) };
     // SAFETY: the engine's ring, locked now.
-    TOOK.set(unsafe { s.take(ring) });
+    let took = unsafe { s.take(ring) };
+    asked(took.is_some());
+    TOOK.set(took);
     answer
 }
 
@@ -380,7 +494,11 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let on = std::env::var("FRUKI_MOTOR_PC_JOB_ORDER").map_or(true, |v| v.trim() != "0");
     let to = i32::from_le_bytes(ring.take.bytes[1..].try_into().expect("four bytes"));
     let lock = (base + ring.take.rva + 5).wrapping_add_signed(to as isize);
-    let _ = STATE.set(State::new(ring, phases.names, lock, base + ring.threads, on));
+    let asked = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
+    let mut state = State::new(ring, phases.names, lock, base + ring.threads, on);
+    state.stay_up = crate::render::switched("FRUKI_MOTOR_PC_RECORDERS_STAY_UP", crate::render::copies_measured());
+    state.draw_up = asked("FRUKI_MOTOR_PC_DRAW_STANDS_UP");
+    let _ = STATE.set(state);
     // SAFETY (all of it): by contract; ours take and give what the engine's do.
     unsafe {
         super::before(base, &phases.invoke, record as *const () as usize, &RECORD, WHAT)?;
@@ -591,8 +709,6 @@ mod tests {
 
     #[test]
     fn whoever_records_a_job_goes_before_others_until_it_is_done() {
-        // SAFETY: the thread's own.
-        let rank = || unsafe { GetThreadPriority(GetCurrentThread()) };
         let ring = Ring::new(0, true);
         ring.takes(&[(1, LONG), (2, LONG - 1)]);
         let own = rank();
@@ -603,6 +719,51 @@ mod tests {
         let off = Ring::new(0, false);
         off.takes(&[(1, LONG)]);
         assert_eq!(off.state.record(Took { kind: 1, ahead: false }, rank), own);
+    }
+
+    #[test]
+    fn whoever_stays_up_keeps_the_engines_highest_behind_a_job() {
+        // (On a thread of its own, which keeps that rank.)
+        let stays = || {
+            let mut ring = Ring::new(0, true);
+            ring.state.stay_up = true;
+            ring.takes(&[(1, LONG), (2, LONG - 1)]);
+            assert!(rank() < THREAD_PRIORITY_HIGHEST.0);
+            for (kind, raised) in [(2, THREAD_PRIORITY_HIGHEST), (1, above_the_rest()), (2, THREAD_PRIORITY_HIGHEST)] {
+                assert_eq!(ring.state.record(Took { kind, ahead: false }, rank), raised.0);
+                assert_eq!(rank(), THREAD_PRIORITY_HIGHEST.0, "and never above it between two");
+            }
+            // One that does not stand there behind its job is not counted.
+            // SAFETY: the calling thread's own.
+            let lowered = || unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(0)) };
+            ring.state.record(Took { kind: 2, ahead: false }, lowered).unwrap();
+            assert_eq!(rank(), 0);
+            ring.state.stayed.load(Relaxed)
+        };
+        assert_eq!(std::thread::spawn(stays).join().unwrap(), 3);
+    }
+
+    #[test]
+    fn only_a_thread_that_ends_frames_stands_up_to_draw() {
+        // (As above.)
+        let draws = || {
+            let mut ring = Ring::new(0, true);
+            let own = rank();
+            assert!(own < THREAD_PRIORITY_HIGHEST.0);
+            frame_ended();
+            ring.state.draws();
+            assert_eq!(rank(), own, "switched off");
+            ring.state.draw_up = true;
+            ring.state.draws();
+            assert_eq!(rank(), own, "it ended no frame since");
+            for _ in 0..3 {
+                frame_ended();
+                ring.state.draws();
+                assert_eq!(rank(), THREAD_PRIORITY_HIGHEST.0);
+            }
+            ring.state.lifted.load(Relaxed)
+        };
+        assert_eq!(std::thread::spawn(draws).join().unwrap(), 1, "once: it stays there");
     }
 
     #[test]
@@ -621,5 +782,49 @@ mod tests {
         assert!(line.starts_with("recording: 4 frames of 2 jobs; all done "), "{line}");
         assert!(line.contains("last done: lighting 100 %; the longest: lighting "), "{line}");
         assert_eq!(s.line(), None);
+    }
+
+    #[test]
+    fn the_log_says_how_long_threads_are_without_a_job() {
+        let ring = Ring::new(0, true);
+        let s = &ring.state;
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(3));
+        let job = || s.record(Took { kind: 200, ahead: false }, || ());
+        // The thread has a job, and stands before it has another; then there is none, and it sleeps until the next frame.
+        s.begins();
+        asked(true);
+        job();
+        pause();
+        asked(true);
+        job();
+        asked(false);
+        pause();
+        asked(true);
+        job();
+        assert_eq!(s.late.load(Relaxed), 1, "only what lay between the two");
+        // Another works there for longer than that, and hardly stands; a third stands.
+        for (apart, late) in [((400, 390), 1), ((400, 340), 2)] {
+            APART.set(Some(apart));
+            job();
+            assert_eq!(s.late.load(Relaxed), late, "{apart:?}");
+        }
+        // The frame ends some time behind its last job, and this thread queues the next one's first; another thread that queues ended none.
+        pause();
+        frame_ended();
+        s.over.store(s.clock(), Relaxed);
+        std::thread::scope(|scope| scope.spawn(|| s.draws()).join()).unwrap();
+        pause();
+        s.draws();
+        s.draws();
+        s.begins();
+        let (rest, to_end) = {
+            let t = s.tally.lock().unwrap();
+            (t.rest, t.to_end)
+        };
+        assert!(to_end >= 2_900 && rest >= to_end + 2_900, "{to_end} of {rest}: both stretches, and no more");
+        let line = s.line().unwrap();
+        assert!(line.contains(" not (3 times a frame, 2.0 of them not at work for over 50 us, the longest "), "{line}");
+        assert!(line.contains("; from a frame's end until its thread queued the next one's first job "), "{line}");
+        assert!(line.contains(" of them at work (1 times)"), "{line}");
     }
 }

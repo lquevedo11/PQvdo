@@ -48,13 +48,13 @@ fn addresses(bytes: usize, align: usize, kind: VIRTUAL_ALLOCATION_TYPE) -> Optio
 }
 
 /// A range of addresses that begins on `align` (0: on a page of 64 KiB), with memory behind all of it or none.
-pub(super) fn range(bytes: usize, align: usize, memory: bool) -> Option<usize> {
+pub(crate) fn range(bytes: usize, align: usize, memory: bool) -> Option<usize> {
     addresses(bytes, align, if memory { MEM_RESERVE | MEM_COMMIT } else { MEM_RESERVE })
 }
 
 /// Memory behind whole pages of a range; what is there stays as it is. If Windows has none left, it is asked again for a while: it makes the page file
 /// larger meanwhile, and textures that are only kept on the card go ([`promise`]).
-pub(super) fn commit(at: usize, bytes: usize) -> bool {
+pub(crate) fn commit(at: usize, bytes: usize) -> bool {
     let began = Instant::now();
     // SAFETY: pages of a range of ours ([`range`]).
     let done = again(|| !unsafe { VirtualAlloc(Some(at as *const c_void), bytes, MEM_COMMIT, PAGE_READWRITE) }.is_null(), || {
@@ -112,22 +112,25 @@ fn repeats(recent: &mut VecDeque<(usize, usize)>, at: usize, bytes: usize) -> us
     count
 }
 
-/// Gives it back, and what was in it is gone.
-pub(super) fn empty(at: usize, bytes: usize) {
+/// Gives it back, and what was in it is gone. (What the card has open of it stays, see [`pieces::not_lent`]. That does no harm: [`commit`] leaves what
+/// is there as it is, and the next one to have it gives it back again.)
+pub(crate) fn empty(at: usize, bytes: usize) {
     let began = Instant::now();
     // SAFETY: pages of a range of ours that nobody uses any more (the caller's).
-    if let Err(e) = unsafe { VirtualFree(at as *mut c_void, bytes, MEM_DECOMMIT) } {
-        static RECENT: Mutex<VecDeque<(usize, usize)>> = Mutex::new(VecDeque::new());
-        let prior = {
-            let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
-            repeats(&mut recent, at, bytes)
-        };
-        let held = crate::render::space::retained(at, bytes, began);
-        tracing::error!(
-            "memory: {bytes:#x} bytes at {at:#x} did not go back: {e}, \
-             same range in previous {HISTORY} failures: {prior}, retained address heaps: {held}"
-        );
-    }
+    pieces::not_lent(at, bytes, |at, bytes| {
+        if let Err(e) = unsafe { VirtualFree(at as *mut c_void, bytes, MEM_DECOMMIT) } {
+            static RECENT: Mutex<VecDeque<(usize, usize)>> = Mutex::new(VecDeque::new());
+            let prior = {
+                let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
+                repeats(&mut recent, at, bytes)
+            };
+            let held = crate::render::space::retained(at, bytes, began);
+            tracing::error!(
+                "memory: {bytes:#x} bytes at {at:#x} did not go back: {e}, \
+                 same range in previous {HISTORY} failures: {prior}, retained address heaps: {held}"
+            );
+        }
+    });
     slow::spent(On::Memory, began.elapsed());
 }
 

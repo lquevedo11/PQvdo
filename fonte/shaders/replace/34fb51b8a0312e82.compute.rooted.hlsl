@@ -196,7 +196,11 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
 
 [WaveSize(32)]
 [numthreads(8, 4, 1)]
+#ifdef FRUKI_MOTOR_LIGHT_ONCE
+void main(uint3 dtid : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#else
 void main(uint3 dtid : SV_DispatchThreadID)
+#endif
 {
     open_views();
     const uint2 pix = dtid.xy;
@@ -205,10 +209,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
     // 1. Load main CBV and screen-bounds early-out.
     float4 screenParams = asfloat(cbMain_d(1));
     float2 maxCoord = screenParams.xy - 1.0f;
+#ifdef FRUKI_MOTOR_LIGHT_ONCE
+    // (The points of a group wait for each other further down: one that is done here goes on with the others and writes nothing more.)
+    bool gone = (pixF.x > maxCoord.x) | (pixF.y > maxCoord.y);
+#else
     if ((pixF.x > maxCoord.x) | (pixF.y > maxCoord.y))
     {
         return;
     }
+#endif
 
     uint4 cbMain32 = cbMain_d(2);
     const uint enableReproj = cbMain32.x;
@@ -227,6 +236,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
             doClear = (tileMaskTex.Load(int3(pix >> 4u, 0)).x != 0u);
         }
     }
+#ifdef FRUKI_MOTOR_LIGHT_ONCE
+    doClear = doClear & !gone;
+#endif
 
     if (doClear)
     {
@@ -250,8 +262,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
         RWTexture2D<float4> outNormalOct   = uavTab1_576;
         outLinearDepth[pix] = clearDepth.xxxx;
         outNormalOct[pix]   = 0.0f;
+#ifndef FRUKI_MOTOR_LIGHT_ONCE
+        return;
+#endif
+    }
+#ifdef FRUKI_MOTOR_LIGHT_ONCE
+    gone = gone | doClear;
+    if (WaveActiveAllTrue(gone))
+    {
         return;
     }
+#endif
 
     // 3. The pixel's place on the screen (`open_views` has opened every view already).
     const float2 uv = saturate((pixF + 0.5f) * screenParams.zw);
@@ -339,10 +360,18 @@ void main(uint3 dtid : SV_DispatchThreadID)
     bool   along = false;
     bool   glossFirm = false;
 #endif
+#ifdef FRUKI_MOTOR_LIGHT_ONCE
+    bool   lightYoung = false; // a light that is kept and still wants those round it: what it is mixed with, and how much of that
+    float3 lightKept = 0.0f;
+    float  lightShare = 0.0f;
+#endif
 
     bool reprojInBounds = (enableReproj != 0u) &
         (abs(mad(prevUV.x, 2.0f, -1.0f)) < 1.0f) &
         (abs(mad(prevUV.y, -2.0f, 1.0f)) < 1.0f);
+#ifdef FRUKI_MOTOR_LIGHT_ONCE
+    reprojInBounds = reprojInBounds & !gone;
+#endif
 
     if (reprojInBounds)
     {
@@ -766,7 +795,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float3 curComp  = select(curDiff  > 1.0f, sqrt(curDiff),  curDiff);
             if (surfaceClass != LEAVES && lightFrames <= EARLY)
             {
+#ifdef FRUKI_MOTOR_LIGHT_ONCE
+                lightYoung = true;
+                lightKept = prevComp;
+                lightShare = lightFactor;
+#else
                 curComp = light_round(int2(pix), int2(maxCoord), surfaceClass, N, pos, linearZ, rayDir, rayRight, rayDown, cam8.xy, curComp, expCur.x, lightFrames);
+#endif
             }
             float  matteBlend = lightFactor;
 #endif
@@ -788,6 +823,23 @@ void main(uint3 dtid : SV_DispatchThreadID)
         hold_wide(curDiffTex, prevDiffTex, depthTex, gbufMatTex, prevDepthTex, int2(pix), int2(maxCoord), linearZ, cam8.xy, surfaceClass,
                   expCur.x, prevExp, int2(0, 0), wideNow, wideHist, fresh, alike);
         diffOut = steady_expand(near * wide_limit(near, fresh, alike));
+    }
+#elif defined(FRUKI_MOTOR_LIGHT_ONCE)
+    // Both kinds that want those round them, one with a light it is mixed with and one without, together.
+    const bool lightNew = (enableReproj != 0u) & !lightFound;
+    const float3 evened = light_round_once((lightYoung | lightNew) & !gone, lane, int2(pix), int2(maxCoord), surfaceClass, N, pos, linearZ, rayDir, rayRight, rayDown,
+        cam8.xy, light_pressed(curDiff), expCur.x, lightFrames);
+    if (gone)
+    {
+        return;
+    }
+    if (lightYoung)
+    {
+        diffOut = light_released(lerp(evened, lightKept, lightShare));
+    }
+    else if (lightNew)
+    {
+        diffOut = light_released(evened);
     }
 #else
     if ((enableReproj != 0u) & !lightFound)

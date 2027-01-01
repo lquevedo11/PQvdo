@@ -310,3 +310,16 @@ SDK yet, so the base neither ships nor downloads it. A player who wants Frame Wa
 own copy.
 
 The repository holds no game files, code or assets.
+
+## Code taken from Suspect Native 3.3.0 (2027-01-01)
+
+This engine is a modified version of **Suspect Native** 3.2.2 (`github.com/DKSus17/Suspect`), itself a modified version of **Darner** `v2026.12.28.01`
+(`git.gtahub.st/TrustNo1/Darner`), both GPL-3.0-or-later. On 2027-01-01 changes from Suspect Native **3.3.0** (GPL-3.0-or-later) were merged into it, with our
+names in place of theirs: how many pipelines stay while memory is free, textures nobody uses on PCs with 16 GB, twins of depth textures, one buffer for the builds
+of ray structures, what goes to the card by copies, the order of threads, the record after a lost card, and the short programs and the light's resolve of
+`native/crates/fruki-pc/shaders/programs`. What their notice says of these, in their words:
+
+- **The sun's shadow through coloured casters, faster** (native renderer: `ab5455fc6abb804f` in `darner-pc` `shaders/programs`; its choice in `render/renewed.rs`): recompdev's Tequila 0.7.2 (`github.com/recompdev/tequila`, `shaders/replace` and `needs_shadow_od`), GPL-3.0-or-later, on `191ecaed66eea3b1` (above). The title's own one angle at the shadow's edge, the word of a lighting tile and the bindings are Darner's. Brought to the native renderer by relaymlg.
+- **Short programs for passes that cost much on NVIDIA's cards** (native renderer: `3b471c122be79b3e`, `488b12f581b37bfc`, `117143a278e9a631`, `93cbd0fbe56c13e3`, `84cab312955c0693` and `2f03a2df10503cef` in `suspect-pc` `shaders/programs`; their choice in `render/renewed.rs`, `SHORT`): recompdev's Tequila (`github.com/recompdev/tequila`, `shaders/native`, commits `05539ad` and `5ad5684`, as of `7a1051a2`), GPL-3.0-or-later. `4fb416369fc50b6e` there is by the Coroq contributors (`engine/shaders/by-hand`, commit `0e1fd45f`), GPL-3.0-or-later, with the registers and shifts of Suspect's pack. Compiled here from their sources.
+- **A dispatch's row of at most 64 bytes ends where it ends** (`native/crates/suspect-pc/src/render/recorder.rs` `bounded_rows`, with its tests; off by itself, `SUSPECT_NATIVE_BOUNDED_ROWS`): which views, why and the 64 bytes are from Mandy (`github.com/MandyFR/mandy`, commit `98f9622b4` by OreoFR, who names Tequila's requests 375 and 382), GPL-3.0-or-later.
+- **An AMD card under Wine sees only what it needs of the title's own memory** (`suspect-pc` `render/space.rs` `open_parts`, `pin`, `close_unused`; `system/pieces.rs` `later`, `closes`; `render/views.rs` `lasts`; `render/files_card.rs` `flying`; with their tests), **and memory the card has open does not go back** (`system/pieces.rs` `lend`, `not_lent`; `render/space.rs` `Opened`, `by_parts`, `not_there`; with their tests): found, written and measured by Michael, one of Suspect's testers, on an RX 9070 with Linux, and given to this project. That it is on by itself where Mesa waits for its mappings (`radv_wait_for_vm_map_updates=true`) is this project's doing.

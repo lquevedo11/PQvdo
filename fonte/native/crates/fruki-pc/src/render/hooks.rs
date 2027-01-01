@@ -93,6 +93,12 @@ struct State {
 
 static STATE: OnceLock<State> = OnceLock::new();
 
+/// What the card has open of the title's memory although that is gone, for the log.
+pub(super) fn not_there() -> String {
+    let gone = STATE.get().map(|s| s.r.space.not_there()).unwrap_or_default();
+    if gone.is_empty() { String::new() } else { format!("; memory it has open is not there any more: {}", gone.join(", ")) }
+}
+
 /// Where the engine's program is mapped, once its functions are ours.
 pub(super) fn base() -> Option<usize> {
     STATE.get().map(|s| s.base)
@@ -108,6 +114,13 @@ pub(super) fn pipelines_waiting() -> u64 {
 
 pub(super) fn pipelines_of_the_session() -> Option<String> {
     STATE.get().map(|s| s.r.programs.session())
+}
+
+/// See [`super::broken`].
+pub(super) fn ended_in_good_order() {
+    if let Some(broken) = STATE.get().and_then(|s| s.r.programs.pipelines.broken()) {
+        broken.ended_in_good_order();
+    }
 }
 
 pub(super) fn pictures_given_up() -> u64 {
@@ -962,7 +975,7 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
 
 extern "system" fn unlocked(lock: usize) -> u64 {
     // SAFETY: the engine's lock, still open.
-    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock) });
+    listening("an unlock", |s| unsafe { written::note(s.base, s.buffers.unlocked(lock, None)) });
     original!(O_UNLOCK, fn(usize) -> u64, lock)
 }
 
@@ -1056,6 +1069,8 @@ extern "system" fn query_ends(ctx: usize, q: usize, i: u32) {
 /// The frame is over: the engine has it shown.
 extern "system" fn frame_ends() -> u64 {
     listening("the frame's end", |s| {
+        // (Before our own work here, which lies between this frame and the next one.)
+        crate::engine::order::frame_ended();
         let ctx = s.frame_end.context();
         // SAFETY: the engine's thread at the end of its frame, with the context it goes on to use itself.
         with(ctx, false, "the frame's end", |r| unsafe {
@@ -1126,7 +1141,8 @@ impl State {
         for line in [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), r.programs.session(), r.rays.line(), self.buffers.line(), self.lists.line(), self.screen.line(), self.given_back.line(), r.views.files.line()] {
             tracing::info!("PC renderer: {line}");
         }
-        if let Some(line) = super::groups::line() {
+        let more = [super::groups::line(), super::renewed::far_leaves_line()];
+        for line in more.into_iter().flatten().chain(written::lines(r.ends.all())) {
             tracing::info!("PC renderer: {line}");
         }
         // SAFETY: the engine's image.
@@ -1152,6 +1168,9 @@ impl State {
             let who: Vec<_> = c.who().iter().map(|(by, n, bytes)| format!("+{by:#x} {n}x {} KiB", bytes >> 10)).collect();
             tracing::info!("PC renderer: who said it is done with memory since the last line: {}", who.join(", "));
         }
+        if let Some(line) = super::slow::line() {
+            tracing::info!("{line}");
+        }
         super::strangers::watch();
         // (Libraries of drivers and overlays load long after the start.)
         if let Some(who) = fruki_loader::take_back_the_reports() {
@@ -1173,6 +1192,8 @@ macro_rules! table {
 
 #[path = "hooks_rays.rs"]
 pub(super) mod rays;
+#[path = "hooks_written.rs"]
+pub(super) mod written;
 
 // ---------------------------------------------------------------------------
 // The table.
@@ -1364,6 +1385,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
             .map_err(|e| format!("the description of a draw: {e}"))?;
         rays::install(base)?;
         on256::install(base)?;
+        written::install(base);
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());
     Ok(())

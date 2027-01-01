@@ -71,15 +71,15 @@ const ASIDE_MANY: usize = 64;
 /// How many bytes of textures leaving VRAM may wait in VRAM for their snapshot copy at the same time.
 const CAPTURE_PENDING_MAX: u64 = 256 << 20;
 
-/// As [`lock`]; a wait for who has it is one a long frame's line tells of.
-fn lock_timed<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+/// As [`lock`]; a wait for who has it is one a long frame's line tells of (`on`).
+pub(super) fn lock_timed<T>(m: &Mutex<T>, on: On) -> MutexGuard<'_, T> {
     match m.try_lock() {
         Ok(guard) => guard,
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => {
             let began = Instant::now();
             let guard = lock(m);
-            slow::spent(On::Books, began.elapsed());
+            slow::spent(on, began.elapsed());
             guard
         }
     }
@@ -1090,6 +1090,9 @@ impl Files {
         host_cache::reset();
         let host_limit = HostCache::allowed_bytes(0);
         host_cache::set_limit(host_limit);
+        if host_cache::off_by_the_card() {
+            tracing::info!("PC renderer: RAM-VRAM texture cache: off because of the card, an RX 7000, not by the player (F1 > Memory gives it a size)");
+        }
         card.snapshot_set_limit(host_limit);
         let mut store = Store::default();
         store.host.allowed = host_limit;
@@ -1153,7 +1156,7 @@ impl Files {
     }
 
     fn books(&self) -> MutexGuard<'_, Books> {
-        lock_timed(&self.books)
+        lock_timed(&self.books, On::Books)
     }
 
     /// Counts something that should not be, and says the first of its kind whole.

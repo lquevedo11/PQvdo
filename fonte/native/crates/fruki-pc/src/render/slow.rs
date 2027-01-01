@@ -4,6 +4,7 @@
 //! ([`On`]). When the window shows a frame that took much longer than those before it, the log says how much of each kind there was since the last.
 //! Together that can be more than the frame took, for many threads work on one; and what the engine itself was slow with is not in it: a long frame
 //! with next to nothing noted is the engine's (or Windows').
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,6 +28,8 @@ pub(crate) enum On {
     Pages,
     /// Lists go to the card.
     Lists,
+    /// Copies and mappings go ahead of them. (Part of [`On::Lists`]; the rest is the driver's own call.)
+    Ahead,
     /// A thread of the engine's sleeps until the card is so far.
     Card,
     /// The picture goes to the window.
@@ -43,10 +46,14 @@ pub(crate) enum On {
     Report,
     /// Somebody else has the books of the files' textures ([`super::files`]).
     Books,
+    /// A thread of the engine's stands still for what it reads from the game's files.
+    Reads,
+    /// Somebody else has the books of the memory behind the card's addresses ([`super::space`]). (Part of [`On::Buffers`], if it is for one.)
+    Space,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 16;
+pub(crate) const KINDS: usize = 19;
 
 const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
@@ -57,6 +64,7 @@ const NAMES: [&str; KINDS] = [
     "buffers",
     "pages",
     "handing lists over",
+    "copies and mappings ahead of those",
     "asleep until the card was so far",
     "handing the picture over",
     "memory from Windows",
@@ -65,6 +73,8 @@ const NAMES: [&str; KINDS] = [
     "programs from disk that stood still",
     "lines for the log",
     "waiting for the textures' books",
+    "waiting for the game's files",
+    "waiting for the books of the card's memory",
 ];
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;
@@ -79,12 +89,74 @@ static LONGEST: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.l
 /// A frame of the world that takes longer than this has a line of its own.
 const FELT: Duration = Duration::from_millis(50);
 
+/// The threads that make a tick of the engine's. What holds one of them up may hold the tick up; what holds up those that record or load does not.
+#[derive(Clone, Copy)]
+pub(crate) enum Makes {
+    /// The one that has the tick.
+    Tick,
+    /// One of the workers that do its jobs.
+    Jobs,
+}
+
+thread_local! {
+    static MAKES: Cell<Option<Makes>> = const { Cell::new(None) };
+}
+
+/// The calling thread is one of those.
+pub(crate) fn makes(what: Makes) {
+    MAKES.set(Some(what));
+}
+
+/// What held those up since the last line: for the first and for all of the others, of each kind, how long (nanoseconds), how often and the longest.
+struct Held([[[AtomicU64; 3]; KINDS]; 2]);
+
+static HELD_UP: Held = Held::new();
+/// The longest of each kind on any of them since the last frame.
+static LONGEST_THERE: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+
+impl Held {
+    const fn new() -> Held {
+        Held([const { [const { [const { AtomicU64::new(0) }; 3] }; KINDS] }; 2])
+    }
+
+    fn add(&self, who: Makes, on: On, ns: u64) {
+        let [all, times, longest] = &self.0[who as usize][on as usize];
+        all.fetch_add(ns, Relaxed);
+        times.fetch_add(1, Relaxed);
+        longest.fetch_max(ns, Relaxed);
+    }
+
+    fn line(&self) -> Option<String> {
+        let told = |n: u64| ms(Duration::from_nanos(n));
+        let [tick, jobs] = self.0.each_ref().map(|kinds| {
+            let mut held: Vec<_> = kinds.iter().zip(NAMES).map(|(n, name)| (n.each_ref().map(|n| n.swap(0, Relaxed)), name)).collect();
+            held.retain(|(n, _)| Duration::from_nanos(n[0]) >= LITTLE);
+            held.sort_by_key(|(n, _)| std::cmp::Reverse(n[0]));
+            let all: Vec<_> = held.iter().map(|([all, times, longest], name)| format!("{name} {:.1} ms ({times}, the longest {:.1})", told(*all), told(*longest))).collect();
+            all.join(", ")
+        });
+        let or_none = |all: String| if all.is_empty() { "nothing".to_owned() } else { all };
+        (!tick.is_empty() || !jobs.is_empty()).then(|| {
+            format!("the engine's ticks: since the last line ours held up the thread that has them with {}; its workers, all together, with {}", or_none(tick), or_none(jobs))
+        })
+    }
+}
+
+/// What of ours held up the threads that make the ticks, for the log.
+pub(super) fn line() -> Option<String> {
+    HELD_UP.line()
+}
+
 /// A frame may have been held up for so long.
 pub(crate) fn spent(on: On, time: Duration) {
     LONGEST[on as usize].fetch_max(time.as_nanos() as u64, Relaxed);
     let [all, times] = &SPENT[on as usize];
     all.fetch_add(time.as_nanos() as u64, Relaxed);
     times.fetch_add(1, Relaxed);
+    if let Some(who) = MAKES.get() {
+        HELD_UP.add(who, on, time.as_nanos() as u64);
+        LONGEST_THERE[on as usize].fetch_max(time.as_nanos() as u64, Relaxed);
+    }
 }
 
 /// How long since the start, of each kind (nanoseconds, all threads together).
@@ -136,6 +208,8 @@ struct Long {
 pub(super) struct Slow {
     before: Sums,
     longest: Vec<Long>,
+    /// [`LONGEST_THERE`] of the last frames, the newest first. (What a tick made is shown one or two frames later.)
+    there: [[u64; KINDS]; 3],
 }
 
 /// From when on a frame is one a player feels, when one usually takes `usual`.
@@ -158,6 +232,8 @@ impl Slow {
             *new -= old;
         }
         self.before = now;
+        self.there.rotate_right(1);
+        self.there[0] = LONGEST_THERE.each_ref().map(|n| n.swap(0, Relaxed));
         if !is_long(took, usual) {
             return None;
         }
@@ -169,6 +245,15 @@ impl Slow {
         (took > FELT).then(|| went_to(number, took, usual, &longest, &of))
     }
 
+    /// Of the last frames, what held up threads that make the ticks, for a long frame's line: the longest of each kind.
+    pub(super) fn in_ticks(&self) -> Option<String> {
+        let longest = |kind: usize| Duration::from_nanos(self.there.iter().map(|frame| frame[kind]).max().unwrap_or(0));
+        let mut held: Vec<_> = NAMES.into_iter().enumerate().map(|(kind, name)| (longest(kind), name)).filter(|h| h.0 >= LITTLE).collect();
+        held.sort_by_key(|h| std::cmp::Reverse(h.0));
+        let all: Vec<_> = held.iter().map(|(time, name)| format!("{name} {:.1} ms", ms(*time))).collect();
+        (!all.is_empty()).then(|| format!("the longest of those on a thread that makes the ticks: {}", all.join(", ")))
+    }
+
     /// The longest since the last call, one a line.
     pub(super) fn told(&mut self) -> Vec<String> {
         std::mem::take(&mut self.longest).iter().map(Long::to_string).collect()
@@ -176,11 +261,13 @@ impl Slow {
 }
 
 /// What a long frame's time went to: of each kind the longest one, for those side by side do not add up, and how many there were. What is left when
-/// the usual time and the longest of all are taken away is the engine's own, the card's or Windows'.
+/// the usual time and the longest of all are taken away is the engine's own, the card's or Windows'. (Reads are named, but take nothing away: threads
+/// that do nothing else than load stand still for theirs too, and the frame may not have waited for any.)
 fn went_to(number: u64, took: Duration, usual: Duration, longest: &[Duration; NAMES.len()], of: &Sums) -> String {
     let mut held: Vec<_> = longest.iter().zip(of).zip(NAMES).map(|((&time, &[_, n]), name)| (time, n, name)).filter(|h| h.0 >= LITTLE).collect();
     held.sort_by_key(|h| std::cmp::Reverse(h.0));
-    let left = took.saturating_sub(usual).saturating_sub(held.first().map_or(Duration::ZERO, |h| h.0));
+    let most = held.iter().find(|h| h.2 != NAMES[On::Reads as usize]).map_or(Duration::ZERO, |h| h.0);
+    let left = took.saturating_sub(usual).saturating_sub(most);
     let mut line = format!("long frame {number}: {:.1} ms, usual {:.1}; the longest of each kind:", ms(took), ms(usual));
     for (time, n, name) in &held {
         let _ = write!(line, " {name} {:.1} ms ({n}),", ms(*time));
@@ -252,8 +339,11 @@ mod tests {
         // One that is felt has a line at once, with the longest of each kind and not the sum. (Others' tests may add to what is unexplained here.)
         spent(On::Compiled, ms(300));
         spent(On::Compiled, ms(290));
+        spent(On::Reads, ms(320));
         let line = slow.frame(5, ms(340), ms(16)).expect("a line");
-        assert!(line.starts_with("long frame 5: 340.0 ms, usual 16.0; the longest of each kind: compiling programs 300.0 ms (2),"), "{line}");
+        assert!(line.starts_with("long frame 5: 340.0 ms, usual 16.0; the longest of each kind: waiting for the game's files 320.0 ms ("), "{line}");
+        assert!(line.contains(" compiling programs 300.0 ms (2),"), "{line}");
+        // (A thread that loads may have stood still for that long, and the frame not.)
         assert!(line.ends_with(" unexplained 24.0 ms"), "{line}");
         assert!(slow.frame(6, ms(45), ms(16)).is_none(), "long, but not felt");
         slow.longest.retain(|l| l.number < 5);
@@ -269,6 +359,36 @@ mod tests {
         let told = slow.told();
         assert_eq!(told.len(), TOLD);
         assert!(told[0].starts_with("frame 18 ") && told[TOLD - 1].starts_with("frame 15 "));
+    }
+
+    #[test]
+    fn what_holds_up_the_threads_of_the_ticks_is_told_apart() {
+        let held = Held::new();
+        assert_eq!(held.line(), None);
+        for (who, on, micros) in [(Makes::Jobs, On::Buffers, 2000), (Makes::Jobs, On::Space, 9000), (Makes::Jobs, On::Buffers, 8000), (Makes::Tick, On::Pages, 40)] {
+            held.add(who, on, micros * 1000);
+        }
+        assert_eq!(
+            held.line().unwrap(),
+            "the engine's ticks: since the last line ours held up the thread that has them with nothing; its workers, all together, with buffers 10.0 ms (2, \
+             the longest 8.0), waiting for the books of the card's memory 9.0 ms (1, the longest 9.0)"
+        );
+        assert_eq!(held.line(), None, "told once");
+        // Only a thread that said it is one of them counts.
+        let times = || HELD_UP.0[Makes::Jobs as usize][On::Space as usize][1].load(Relaxed);
+        spent(On::Space, Duration::from_micros(1));
+        assert_eq!(times(), 0);
+        let worker = || {
+            makes(Makes::Jobs);
+            spent(On::Space, Duration::from_micros(1));
+        };
+        std::thread::spawn(worker).join().unwrap();
+        assert_eq!(times(), 1);
+        // A long frame hears of the two before it too.
+        let mut slow = Slow::default();
+        assert_eq!(slow.in_ticks(), None);
+        (slow.there[2][On::Buffers as usize], slow.there[0][On::Buffers as usize]) = (7_000_000, 2_000_000);
+        assert_eq!(slow.in_ticks().unwrap(), "the longest of those on a thread that makes the ticks: buffers 7.0 ms");
     }
 
     #[test]

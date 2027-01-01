@@ -196,7 +196,7 @@ fn files(all: bool) -> Vec<Stretch> {
 }
 
 /// The PC's memory and what is free of it.
-fn memory() -> Option<(u64, u64)> {
+pub(crate) fn memory() -> Option<(u64, u64)> {
     // SAFETY: a question with a structure that says how large it is.
     unsafe {
         let mut all: MEMORYSTATUSEX = std::mem::zeroed();

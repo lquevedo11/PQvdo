@@ -81,7 +81,7 @@ const MARK: u64 = 33_333;
 
 /// The kinds of [`render::slow`] on the bar. Not there: the driver's long calls, what it compiles and what stood still, which happen inside of others.
 /// (None has a colour of its own: a part of a bar has the tone of its place in it, [`stats::largest_first`].)
-const HELD: [(On, &str, &str); KINDS - 3] = [
+const HELD: [(On, &str, &str); KINDS - 6] = [
     (On::Card, "GPU", "Waits for GPU"),
     (On::Programs, "PRG", "Waits for programs"),
     (On::Textures, "TXW", "Waits for textures"),

@@ -352,3 +352,11 @@ fn textures_are_made_smaller_from_a_full_card_until_there_is_room() {
     assert!(!shrinks(false, mib(8800, 9147)), "close to it is not over it");
     assert!(!shrinks(true, mib(8600, 9147)) && !shrinks(true, None));
 }
+
+#[test]
+fn much_of_the_pcs_memory_is_asked_for_only_while_there_is_some() {
+    let asked = |target, least| Asked { target, follows: true, least, awaited };
+    assert_eq!([true, false].map(|room| asked(Some(2650), Some(42)).begins(|| room)), [Some(2650), Some(42)]);
+    assert_eq!(asked(Some(2650), None).begins(|| panic!("nobody asks on any other card")), Some(2650));
+    assert_eq!(asked(None, None).begins(|| true), None);
+}

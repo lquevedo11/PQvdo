@@ -29,7 +29,7 @@ pub(crate) mod buffers;
 pub(crate) mod bundle;
 mod cached;
 mod carry;
-mod calm;
+pub(crate) mod calm;
 mod counted;
 pub(crate) mod canvas;
 mod card;
@@ -151,7 +151,7 @@ pub mod upscaler;
 mod tokens;
 mod trial;
 mod usual;
-mod tick;
+pub(crate) mod tick;
 mod turns;
 pub(crate) mod views;
 mod vkd3d;
@@ -215,6 +215,11 @@ pub(crate) fn pipelines_of_the_session() -> Option<String> {
     hooks::pipelines_of_the_session()
 }
 
+/// The game ends because somebody wants it to: the next start has nothing to look for in what the driver compiles now ([`broken`]).
+pub(crate) fn ended_in_good_order() {
+    hooks::ended_in_good_order();
+}
+
 /// Whether pipelines nobody wants any more stay ([`pipelines::all_stay`]).
 pub(crate) fn pipelines_stay(on: bool) {
     pipelines::all_stay(on);
@@ -244,7 +249,20 @@ pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
 }
 
-/// The same before the renderer has its card: of the one it will take.
+pub(crate) use carry::switched;
+
+/// What the processor writes goes to the card by copies, and on this PC their quicker ways are on by themselves ([`carry::measured`]), the one with which nobody
+/// who hands lists over waits for them among them. `false` while there is no card.
+pub(crate) fn copies_measured() -> bool {
+    carry::measured() && switched("FRUKI_MOTOR_COPIES_PROMISED", true) && card::get().is_some_and(|card| !cvv::has(&card.device))
+}
+
+/// How many of them the card calls its own, where the rest is the PC's (graphics inside a processor); nothing: any other card.
+pub(crate) fn card_own_memory() -> Option<u64> {
+    card::get().filter(|card| card.shared).map(|card| card.own)
+}
+
+/// How many the card that will draw has of its own, before the renderer has it.
 pub(crate) fn card_memory_to_be() -> u64 {
     card::memory_of_the_first()
 }

@@ -8,14 +8,14 @@
 //!
 //! So a piece is opened by its address when it is new. Before anybody has it, there is nothing in it to lose.
 //!
-//! Not so with an AMD card under Wine where [`later`] is asked for: there nothing is opened before the card is shown it, and of a large piece no more than the parts it
+//! Not so with an AMD card under Wine ([`later`]): there nothing is opened before the card is shown it, and of a large piece no more than the parts it
 //! needs (`render::space`). Opening takes the pages as they are and writes nothing, so nothing can be lost. And what is open costs: vkd3d-proton cannot
 //! put such memory away (`Evict` is for the card's own), and the kernel's driver looks through every page of it each time work is handed to the card.
 //! With all 3.7 GB open that took 100 ms a frame, in the menus too.
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{OnceLock, PoisonError, RwLock};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device13, ID3D12Heap, ID3D12Pageable};
@@ -55,6 +55,45 @@ pub(crate) fn around(address: usize) -> Option<Piece> {
 pub(crate) fn new(bytes: usize, align: usize) -> Option<usize> {
     let bytes = bytes.next_multiple_of(PAGE);
     range(bytes, align, false).filter(|&at| fill(at, bytes))
+}
+
+/// Memory that is no piece and that the card has open by its address all the same: where such openings begin, and where they end. Under Wine the
+/// kernel's driver goes through all that is open whenever a list goes out, and from the moment pages of it are gone it refuses every list, whatever
+/// that one uses: the picture stands still for good. So the pages stay for as long as they are in here ([`super::memory::empty`]).
+static LENT: Mutex<BTreeMap<(usize, usize), u32>> = Mutex::new(BTreeMap::new());
+
+/// The card is about to open memory that is no piece. Whoever does that looks afterwards whether the memory is there: from here on it stays.
+pub(crate) fn lend(from: usize, to: usize) {
+    *LENT.lock().unwrap_or_else(PoisonError::into_inner).entry((from, to)).or_default() += 1;
+}
+
+/// It does not have it open any more.
+pub(crate) fn returned(from: usize, to: usize) {
+    let mut lent = LENT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(times) = lent.get_mut(&(from, to)) {
+        *times -= 1;
+        if *times == 0 {
+            lent.remove(&(from, to));
+        }
+    }
+}
+
+/// Does something with what the card does not have open of some memory, run by run. (It opens nothing more meanwhile.)
+pub(super) fn not_lent(at: usize, bytes: usize, mut each: impl FnMut(usize, usize)) {
+    let lent = LENT.lock().unwrap_or_else(PoisonError::into_inner);
+    let (mut from, end) = (at, at + bytes);
+    // (In the order of where they begin. There are a handful.)
+    for &(begin, to) in lent.keys() {
+        if begin < end && to > from {
+            if begin > from {
+                each(from, begin - from);
+            }
+            from = to;
+        }
+    }
+    if from < end {
+        each(from, end - from);
+    }
 }
 
 /// Memory in one piece behind whole pages of a range that have none.
@@ -99,8 +138,9 @@ pub(crate) fn may_stay(radeon: bool) {
         tracing::info!("memory: up to {} MiB of the game's stay in reach of the card from when they are new", most >> 20);
     }
     MOST.store(most, Relaxed);
-    if later() && !waits_for_the_map(std::env::var(WAITS).ok().as_deref()) {
-        tracing::warn!("memory: {WAITS}=true is not set, and without it the card's driver can crash while the world loads: it goes in front of what starts Proton (in Steam's launch options: {WAITS}=true %command%)");
+    if radeon && crate::panels::on_wine() && !waits_for_the_map() {
+        let slow = if later() { "" } else { " the game runs at some 5 frames a second, and" };
+        tracing::warn!("memory: {WAITS}=true is not set. Without it{slow} the card's driver can crash while the world loads. It goes in front of what starts Proton (in Steam's launch options: {WAITS}=true %command%)");
     }
 }
 
@@ -109,8 +149,8 @@ pub(crate) fn may_stay(radeon: bool) {
 const WAITS: &str = "radv_wait_for_vm_map_updates";
 
 /// (Mesa takes no other word for yes.)
-fn waits_for_the_map(said: Option<&str>) -> bool {
-    said == Some("true")
+fn waits_for_the_map() -> bool {
+    std::env::var(WAITS).is_ok_and(|said| said == "true")
 }
 
 /// Whether a new piece stays, and counts it.
@@ -120,21 +160,27 @@ fn stays(bytes: usize) -> bool {
     most != 0 && KEPT.fetch_update(Relaxed, Relaxed, |kept| kept.checked_add(bytes as u64).filter(|&all| all <= most)).is_ok()
 }
 
-/// Whether memory is opened when the card is first shown it, and not when it is new: with an AMD card under Wine, if `FRUKI_MOTOR_PC_PIECES_LATER=1`.
-/// (Not by itself yet: an RX 9070 went from 5 to 54 frames a second with it, and after some ten minutes the picture stood still.)
+/// Whether memory is opened when the card is first shown it, and not when it is new: with an AMD card under Wine, where Mesa waits ([`WAITS`]): without
+/// that a frame can read something new before it is there. `FRUKI_MOTOR_PC_PIECES_LATER` says otherwise: `1` for it all the same, `0` for never.
+/// (An RX 9070 went from 5 to 57 frames a second with it.)
 pub(crate) fn later() -> bool {
     static LATER: OnceLock<bool> = OnceLock::new();
     RADEON.load(Relaxed)
-        && *LATER.get_or_init(|| opens_later(crate::panels::on_wine(), std::env::var("FRUKI_MOTOR_PC_PIECES_LATER").ok().as_deref()))
+        && *LATER.get_or_init(|| opens_later(crate::panels::on_wine(), waits_for_the_map(), std::env::var("FRUKI_MOTOR_PC_PIECES_LATER").ok().as_deref()))
 }
+
 /// Whether what was opened so is closed again when nobody has used it for a while (`FRUKI_MOTOR_PC_PIECES_CLOSE=0`: it stays open).
 pub(crate) fn closes() -> bool {
     static CLOSES: OnceLock<bool> = OnceLock::new();
     *CLOSES.get_or_init(|| !matches!(std::env::var("FRUKI_MOTOR_PC_PIECES_CLOSE").ok().as_deref().map(str::trim), Some("0" | "off")))
 }
 
-fn opens_later(wine: bool, asked: Option<&str>) -> bool {
-    wine && matches!(asked.map(str::trim), Some("1" | "on"))
+fn opens_later(wine: bool, waits: bool, asked: Option<&str>) -> bool {
+    wine && match asked.map(str::trim) {
+        Some("1" | "on") => true,
+        Some("0" | "off") => false,
+        _ => waits,
+    }
 }
 
 fn opened(card: &ID3D12Device13, at: usize, bytes: usize) -> windows::core::Result<ID3D12Heap> {
@@ -160,10 +206,34 @@ mod tests {
     }
 
     #[test]
-    fn memory_is_opened_later_under_wine_alone_and_where_asked() {
-        assert_eq!([None, Some("1"), Some(" on "), Some("0")].map(|asked| opens_later(true, asked)), [false, true, true, false]);
-        assert_eq!([None, Some("1")].map(|asked| opens_later(false, asked)), [false; 2]);
-        assert_eq!([Some("true"), None, Some("1"), Some("false")].map(waits_for_the_map), [true, false, false, false]);
+    fn memory_is_opened_later_under_wine_alone_where_mesa_waits_or_it_is_asked_for() {
+        let asked = [None, Some("1"), Some(" on "), Some("0"), Some("off"), Some("")];
+        assert_eq!(asked.map(|asked| opens_later(true, true, asked)), [true, true, true, false, false, true]);
+        assert_eq!(asked.map(|asked| opens_later(true, false, asked)), [false, true, true, false, false, false]);
+        assert_eq!(asked.map(|asked| opens_later(false, true, asked)), [false; 6]);
+    }
+
+    #[test]
+    fn what_is_lent_stays() {
+        let runs = |at, bytes| {
+            let mut all = Vec::new();
+            not_lent(at, bytes, |at, bytes| all.push((at, bytes)));
+            all
+        };
+        // (Addresses nobody has.)
+        const A: usize = 0x7000_0000_0000;
+        assert_eq!(runs(A, 100), [(A, 100)]);
+        lend(A + 20, A + 40);
+        lend(A + 20, A + 40);
+        lend(A + 60, A + 80);
+        assert_eq!(runs(A, 100), [(A, 20), (A + 40, 20), (A + 80, 20)]);
+        assert_eq!(runs(A + 30, 40), [(A + 40, 20)]);
+        assert_eq!((runs(A + 20, 20), runs(A + 40, 20), runs(A + 80, 5)), (vec![], vec![(A + 40, 20)], vec![(A + 80, 5)]));
+        returned(A + 20, A + 40);
+        assert_eq!(runs(A, 50), [(A, 20), (A + 40, 10)]);
+        returned(A + 20, A + 40);
+        returned(A + 60, A + 80);
+        assert_eq!(runs(A, 100), [(A, 100)]);
     }
 
     #[test]

@@ -47,6 +47,11 @@ pub(crate) fn unsaid() -> u32 {
     u32::from(*ALWAYS.get_or_init(|| super::screen::on("FRUKI_MOTOR_VSYNC")))
 }
 
+/// Whether presents wait for the screen: for its refreshes, or to come evenly.
+pub(super) fn holds() -> bool {
+    interval() > 0 || PACE.load(Relaxed) != 0
+}
+
 /// How even it is to be, and has been.
 #[derive(Debug, Default)]
 struct Count {

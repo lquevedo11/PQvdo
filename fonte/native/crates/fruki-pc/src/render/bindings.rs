@@ -121,6 +121,8 @@ pub struct Bindings {
     pub slot_entries: Vec<(u8, u32)>,
     /// Entries (slot, entry) of constant views it loads, by a register or by the table's list. Sorted, each once.
     pub constant_entries: Vec<(u8, u32)>,
+    /// Those of them it looks for something in, at places it works out: these may be anywhere. Sorted, each once.
+    pub searched: Vec<(u8, u32)>,
 }
 
 impl Bindings {
@@ -268,9 +270,11 @@ impl Bindings {
         let slot_entries = entries(slot_views.iter().map(|&[slot, entry]| {
             if entry == EVERY_ENTRY { Err("a table read at places the program works out, as numbers of views".to_owned()) } else { Ok((byte(slot, "a table")?, entry)) }
         }))?;
-        // (In words of the table, too.)
-        let constant_entries = entries(constant_reads.iter().map(|&[slot, word, ..]| Ok((byte(slot, "a table")?, word / 8))))?;
-        Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries, constant_entries })
+        // (In words of the table, too. The last number of a row is how many of its reads are at places the program works out.)
+        let entry = |&[slot, word, ..]: &[u32; 4]| Ok::<_, String>((byte(slot, "a table")?, word / 8));
+        let constant_entries = entries(constant_reads.iter().map(entry))?;
+        let searched = entries(constant_reads.iter().filter(|row| row[3] != 0).map(entry))?;
+        Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries, constant_entries, searched })
     }
 }
 
@@ -521,7 +525,7 @@ pub(crate) mod tests {
         // Word 24 of a table is in its record 3.
         assert_eq!(b.halves, [(1, 1), (2, 3)]);
         assert_eq!(b.slot_entries, [(2, 1), (2, 4)]);
-        assert_eq!(b.constant_entries, [(2, 0), (2, 7)]);
+        assert_eq!((&b.constant_entries[..], &b.searched[..]), (&[(2, 0), (2, 7)][..], &[(2, 0)][..]));
     }
 
     #[test]

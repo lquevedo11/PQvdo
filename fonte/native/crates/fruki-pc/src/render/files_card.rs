@@ -742,10 +742,22 @@ pub(super) struct Counts {
     heaps_at_once: AtomicU64,
 }
 
-/// Whether the files' textures are the first that Windows puts away on a card with so many bytes of its own (`FRUKI_MOTOR_FILES_FIRST_OUT=1`; on trial, not
-/// measured): on one with less than 12 GB. (Windows does not say 12 GB to the byte, hence eleven and a half.)
-fn first_out(said: Option<&str>, memory: u64) -> bool {
-    said.is_some_and(|said| said.trim() == "1") && (1..23u64 << 29).contains(&memory)
+/// What a `small` card does ([`super::card::is_small`]) where `FRUKI_MOTOR_FILES_FIRST_OUT` says nothing: on trial, not measured.
+const FIRST_OUT: bool = false;
+
+/// Whether the files' textures are the first that Windows puts away in this run.
+pub(super) fn go_first() -> bool {
+    first_out(std::env::var("FRUKI_MOTOR_FILES_FIRST_OUT").ok().as_deref(), super::card::is_small())
+}
+
+/// On small cards alone, as the variable has it (`1` or `0`), else as [`FIRST_OUT`] does.
+fn first_out(said: Option<&str>, small: bool) -> bool {
+    small
+        && match said.map(str::trim) {
+            Some("0") => false,
+            Some("1") => true,
+            _ => FIRST_OUT,
+        }
 }
 
 /// See the module.
@@ -867,7 +879,7 @@ impl Card {
                 short: AtomicBool::new(false),
                 keep_heaps: AtomicBool::new(crate::panels::on_wine()),
                 fits_first: AtomicBool::new(std::env::var("FRUKI_MOTOR_PC_RENDER_HEAPS_FIT").is_ok_and(|v| v.trim() == "1")),
-                first_out: AtomicBool::new(first_out(std::env::var("FRUKI_MOTOR_FILES_FIRST_OUT").ok().as_deref(), super::card_memory())),
+                first_out: AtomicBool::new(go_first()),
                 back: Mutex::default(),
                 was_short: AtomicBool::new(false),
                 left: AtomicI64::new(i64::MAX),
@@ -1229,10 +1241,7 @@ impl Card {
 
     /// It has no memory of its own but the PC's (graphics inside a processor).
     pub(super) fn is_inside_the_processor(&self) -> bool {
-        let mut said = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-        // SAFETY: a plain question, into a structure of the size that goes with it.
-        let asked = unsafe { self.device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut said).cast(), size_of_val(&said) as u32) };
-        asked.is_ok() && said.UMA.as_bool()
+        super::card::is_inside_the_processor(&self.device)
     }
 
     /// Bytes of the heaps on the card, and how many of them nobody has.
@@ -3010,10 +3019,9 @@ mod tests {
 
     #[test]
     fn the_files_heaps_go_first_where_asked_on_a_card_with_less_than_12_gb() {
-        // (Windows says a little less than what the box does.)
-        let of = |said: Option<&str>| [0, 8 * 1024 - 200, 11 * 1024, 12 * 1024 - 400, 16 * 1024 - 300].map(|mib: u64| first_out(said, mib << 20));
-        assert_eq!(of(Some(" 1 ")), [false, true, true, false, false]);
-        assert!([None, Some(""), Some("0")].into_iter().all(|said| of(said) == [false; 5]));
+        let said = [None, Some(""), Some("0"), Some(" 1 ")];
+        assert_eq!(said.map(|said| first_out(said, true)), [FIRST_OUT, FIRST_OUT, false, true]);
+        assert_eq!(said.map(|said| first_out(said, false)), [false; 4]);
         // Each of the three ways to a heap takes the rank: without its memory yet, with it, and beside the card.
         let Some(gpu) = Gpu::get() else { return };
         let card = Card::new(&gpu.device).expect("a card");

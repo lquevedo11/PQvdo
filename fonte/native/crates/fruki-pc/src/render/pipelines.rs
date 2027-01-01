@@ -23,7 +23,7 @@
 //! What the driver's compiler made of a pipeline is kept on disk ([`super::compiled`]) and given back to it the next time.
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -70,6 +70,7 @@ static QUAD_MASK_BINDINGS: LazyLock<Bindings> = LazyLock::new(|| Bindings {
     halves: Vec::new(),
     slot_entries: Vec::new(),
     constant_entries: Vec::new(),
+    searched: Vec::new(),
 });
 
 /// How a pipeline draws a list of rectangles (three corners each, the fourth follows from them).
@@ -107,6 +108,8 @@ pub struct Made {
     name: Name,
     /// The last turn ([`Pipelines::turn`]) in which a draw wanted it. 0: none did.
     last: AtomicU32,
+    /// The last one in which a draw waited for another that earlier runs met beside it ([`Pipelines::stays`]). 0: none did.
+    near: AtomicU32,
     /// Since when a thread makes it, by [`clock`]. 0: none does.
     since: AtomicU64,
     /// When it was put in a queue last, in microseconds of [`running`].
@@ -215,6 +218,29 @@ pub(crate) fn kept_with(memory: u64, free: u64) -> usize {
     }
 }
 
+/// With so many bytes free during play, of the PC's memory and of what Windows can promise, more may stay ([`kept_on`]). (Each takes 0.3 to 0.5 MB.)
+const PLENTY: u64 = 3 << 30;
+/// With less than this no more than at the start.
+const LITTLE: u64 = 3 << 29;
+/// So many more, or fewer, at a time.
+const STEP: usize = KEPT / 16;
+
+/// How many states may stay from now on, where `most` do so far and `count` are there: no fewer than at the start and no more than this PC ever keeps
+/// (`range`), by the bytes that are `free`. What was free as the game started says little of the hours after it, and a state too many costs less than one that
+/// goes and is made again each time a player comes back.
+///
+/// `lent`: what the textures kept in RAM have ([`super::host_cache`]). They take what is free but for 2 GB, and give it back when somebody else needs it, so
+/// beside them there would never be plenty.
+fn kept_on(count: usize, most: usize, range: (usize, usize), free: u64, lent: u64) -> usize {
+    if count > most && free >= LITTLE && free + lent >= PLENTY {
+        (count + STEP).min(range.1)
+    } else if free < LITTLE {
+        most.saturating_sub(STEP).max(range.0)
+    } else {
+        most
+    }
+}
+
 /// This PC's memory, and what is free of it. (0: not known.)
 fn memory() -> (u64, u64) {
     // SAFETY: a plain question; the structure says how large it is.
@@ -225,10 +251,10 @@ fn memory() -> (u64, u64) {
     }
 }
 
-/// As many as stay on this one.
-pub(crate) fn kept_here() -> usize {
+/// As many as stay on this one at the start, and as many as may later ([`kept_on`]).
+pub(crate) fn kept_here() -> (usize, usize) {
     let (memory, free) = memory();
-    kept_with(memory, free)
+    (kept_with(memory, free), kept_with(memory, u64::MAX))
 }
 
 /// Whether it has 32 GB or more. (One with 16 GB may keep as many as that, if they were free, but has not the room to make nearly all of them at once.)
@@ -393,6 +419,7 @@ impl Made {
             recipe,
             name,
             last: AtomicU32::new(0),
+            near: AtomicU32::new(0),
             since: AtomicU64::new(0),
             queued: AtomicU64::new(0),
             went: AtomicBool::new(false),
@@ -433,8 +460,9 @@ pub struct Stats {
 pub struct Pipelines {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
-    /// So many states stay ([`KEPT`]).
-    most: usize,
+    /// So many states stay ([`KEPT`]), by now, and the fewest and most that ever do ([`kept_on`]).
+    most: AtomicUsize,
+    range: (usize, usize),
 }
 
 struct Shared {
@@ -552,10 +580,10 @@ impl Pipelines {
         });
         let start = |n| {
             let shared = shared.clone();
-            std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
+            super::driver::thread().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
         };
         let threads = (0..threads).map(start).collect::<Result<_, _>>()?;
-        Ok(Self { shared, threads, most: KEPT })
+        Ok(Self { shared, threads, most: AtomicUsize::new(KEPT), range: (KEPT, KEPT) })
     }
 
     /// From now on what counts as kept ([`Self::keep`]) has its other half with Windows, too; what `finished` does not know is made for that.
@@ -588,12 +616,33 @@ impl Pipelines {
 
     /// Keeps so many states instead of [`KEPT`].
     pub(crate) fn at_most(mut self, most: usize) -> Self {
-        self.most = most;
+        (self.most, self.range) = (AtomicUsize::new(most), (most, most));
+        self
+    }
+
+    /// Up to so many while memory is free ([`kept_on`]). Behind [`Self::at_most`].
+    pub(crate) fn growing_to(mut self, most: usize) -> Self {
+        self.range.1 = most.max(self.range.0);
         self
     }
 
     pub(crate) fn most(&self) -> usize {
-        self.most
+        self.most.load(Ordering::Relaxed)
+    }
+
+    /// How many more a draw that waits may bring with it: as many as there is free room for, but for what [`Self::turn`] clears beyond need, for others went
+    /// for that. When there is none they still have a quarter of what may stay, all of those together that came that way ([`Self::stays`]) and that no draw
+    /// of this run wanted yet. The rest is for what is drawn with. (What is on its way counts as well.)
+    pub(super) fn room(&self) -> usize {
+        if ALL_STAY.load(Ordering::Relaxed) {
+            return usize::MAX;
+        }
+        let s = &*self.shared;
+        let [asked, made, failed] = [&s.asked, &s.made, &s.failed].map(|n| n.load(Ordering::Acquire));
+        let (most, there) = (self.most(), lock(&s.there));
+        let unwanted = there.iter().filter(|m| m.near.load(Ordering::Relaxed) != 0 && m.last.load(Ordering::Relaxed) == 0).count();
+        let free = (most - most / 16).saturating_sub(there.len());
+        free.max((most / 4).saturating_sub(unwanted)).saturating_sub(asked.saturating_sub(made + failed) as usize)
     }
 
     /// The pipeline of description `of`, for a draw or dispatch that wants it now. `quad`: the form that leaves out pixels of each four by
@@ -648,6 +697,13 @@ impl Pipelines {
         let recipe = s.recipe(of, quad)?.1;
         let (_, _, name, _) = recipe.code(&s.pack, s.broken.get()).map_err(|why| format!("{}: {why}", recipe.programs))?;
         Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get()), name))
+    }
+
+    /// The driver is to make the pipeline with this name, whatever is kept of it.
+    pub(super) fn make_anew(&self, name: Name) {
+        if let Some(compiled) = &self.shared.compiled {
+            compiled.forget(name);
+        }
     }
 
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
@@ -705,6 +761,15 @@ impl Pipelines {
         made.want(self.shared.turn.load(Ordering::Relaxed))
     }
 
+    /// A draw waits for one that earlier runs met beside this one, which may so be wanted within moments: if it is there, or on its way, it stays for
+    /// [`STAYS`] turns too. False: nobody has asked for it.
+    pub(super) fn stays(&self, of: &Pipeline, quad: bool) -> bool {
+        let key = key(of, quad && of.compute.is_none());
+        let all = lock(&self.shared.all);
+        let made = all.get(&key).filter(|made| made.asked.load(Ordering::Acquire) != NOT_ASKED);
+        made.inspect(|made| made.near.store(self.turn_now(), Ordering::Relaxed)).is_some()
+    }
+
     /// A turn is over (a second or so). When there are too many states, those nobody wanted for longest are taken away; and those taken away
     /// earlier are given back to the driver as soon as `through` says that the card is through with all lists begun before a time.
     ///
@@ -722,14 +787,24 @@ impl Pipelines {
         };
         drop(free);
         let count = lock(&s.there).len();
-        if count <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
+        if now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
+            return now;
+        }
+        if count > self.range.0 && self.range.0 < self.range.1 {
+            let free = memory().1.min(super::promise::left().unwrap_or(0));
+            self.most.store(kept_on(count, self.most(), self.range, free, super::host_cache::stats().used), Ordering::Relaxed);
+        }
+        let most = self.most();
+        if count <= most {
             return now;
         }
         // (Some more than need be, or every new one would bring the next look at all of them.)
-        let over = (count - self.most + self.most / 16).min(AT_A_TIME);
+        let over = (count - most + most / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
-        let mut idle: Vec<(u32, usize)> = there.iter().enumerate().map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|(last, _)| *last <= until).collect();
+        // (What a draw brought with another has as long to be wanted. It would go first else, and be asked for again.)
+        let away = there.iter().enumerate().filter(|(_, m)| m.near.load(Ordering::Relaxed) <= until);
+        let mut idle: Vec<(u32, usize)> = away.map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|(last, _)| *last <= until).collect();
         // (Of those no draw wanted yet the last made goes first: a start makes them in the order they are likely to be wanted, [`super::programs::Programs::ahead`].)
         idle.sort_unstable_by_key(|&(last, i)| (last, if last == 0 { !i } else { i }));
         let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(_, i)| Some((i, there[i].take(until)?))).unzip();
@@ -1342,7 +1417,7 @@ impl Recipe {
 
     fn compile(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, compiled: &Compiled, broken: Option<&Broken>, name: Name) -> Result<ID3D12PipelineState, String> {
         let began = Instant::now();
-        let _now = broken.map(|broken| broken.compiling(name, &self.programs));
+        let _now = broken.map(|broken| broken.compiling(name, &self.programs, compiled.has(name)));
         let state = self.make_of(device, first, pixel, None).inspect_err(|why| {
             // SAFETY: a plain query. (A device that is gone refuses everything.)
             if let Some(broken) = broken.filter(|_| began.elapsed() > too_long() && unsafe { device.GetDeviceRemovedReason() }.is_ok()) {
@@ -1948,7 +2023,7 @@ pub(crate) mod tests {
         assert_eq!([8, 16, 32, 64].map(|gb| kept(gb, 4)), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
         // 16 GB with most of it free have room for twice as many, 12 GB never.
         assert_eq!([(16, 9), (16, 10), (12, 11), (32, 24)].map(|(gb, free)| kept(gb, free)), [KEPT, 2 * KEPT, KEPT, 2 * KEPT]);
-        assert!(kept_here() >= KEPT);
+        assert!(kept_here().0 >= KEPT && kept_here().1 >= kept_here().0);
         // A thread that sleeps is not at work.
         let at_work = AtWork::now();
         std::thread::sleep(Duration::from_millis(30));
@@ -1959,6 +2034,20 @@ pub(crate) mod tests {
             std::hint::spin_loop();
         }
         assert!((20.0..120.0).contains(&at_work.share()), "{}", at_work.share());
+    }
+
+    #[test]
+    fn more_stay_during_play_while_memory_is_free() {
+        let on = |count, most, mib: u64| kept_on(count, most, (KEPT, 2 * KEPT), mib << 20, 0);
+        // There are not too many, or not much is free: as before.
+        assert_eq!([on(KEPT, KEPT, 9000), on(KEPT + 1, KEPT, 3071)], [KEPT; 2]);
+        assert_eq!([on(KEPT + 1, KEPT, 3072), on(2 * KEPT + 1, 2 * KEPT, 9000)], [KEPT + 1 + STEP, 2 * KEPT]);
+        // Others want the memory: they are fewer again, but never fewer than at the start.
+        assert_eq!([on(6000, 6000, 1536), on(6000, 6000, 1535), on(4200, 4200, 1000)], [6000, 6000 - STEP, KEPT]);
+        assert_eq!([9000, 0].map(|mib| kept_on(2000, 1000, (1000, 1000), mib << 20, 0)), [1000; 2], "the player's own number");
+        // The textures kept in RAM leave 2 GB free and give back what they have, but not in a moment.
+        let beside = |mib: u64, lent: u64| kept_on(KEPT + 1, KEPT, (KEPT, 2 * KEPT), mib << 20, lent << 20);
+        assert_eq!([beside(2048, 4096), beside(2048, 1000), beside(1535, 4096)], [KEPT + 1 + STEP, KEPT, KEPT]);
     }
 
     /// Somebody who draws finds a thread, however much is made ahead.
@@ -2041,6 +2130,58 @@ pub(crate) mod tests {
         assert_eq!(all.iter().map(|m| m.state().is_some()).collect::<Vec<_>>(), [true, true, true, false, false]);
     }
 
+    /// What is made because a draw waits for one beside it is not the first to go. If no draw wants it, it goes before what was drawn with, and until then
+    /// there are not many like it.
+    #[test]
+    fn what_a_draw_brings_with_another_stays_for_a_while() {
+        let (Some(device), Some(pack)) = (device(), small_pack("near")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap().at_most(4);
+        let of = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let long = Duration::from_secs(20);
+        let make = |n: u32| {
+            let made = pipelines.prepare(&of(n), false);
+            assert!(made.wait(long).is_some());
+            // (It is done a moment before it is among those that are there.)
+            let (began, s) = (Instant::now(), pipelines.stats());
+            while (lock(&pipelines.shared.there).len() as u64) < s.made - s.gone && began.elapsed() < long {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            made
+        };
+        // SAFETY: nothing here has a state in a list.
+        let turns = |n: u32| (0..n).for_each(|_| _ = unsafe { pipelines.turn(&|_| true) });
+        assert!(!pipelines.stays(&of(0), false), "nobody asked for it");
+        let [a, b, c, d] = [0, 1, 2, 3].map(make);
+        let there = |all: &[&Arc<Made>]| all.iter().map(|m| u32::from(m.state().is_some())).collect::<Vec<_>>();
+        assert!(pipelines.want(&a));
+        turns(1);
+        assert!([&b, &c, &d].iter().all(|m| pipelines.want(m)));
+        turns(STAYS);
+        // A draw wants another one: that nobody wanted for longest goes.
+        let e = make(4);
+        assert!(pipelines.want(&e));
+        turns(1);
+        assert_eq!(there(&[&a, &b, &c, &d, &e]), [0, 1, 1, 1, 1]);
+        // It comes back with another. By the time a draw wanted it last it would be the first to go.
+        make(0);
+        assert!(pipelines.stays(&of(0), false));
+        turns(1);
+        assert_eq!(there(&[&a, &b, &c, &d, &e]), [1, 0, 1, 1, 1]);
+        // One comes that way that no draw has wanted. That is a quarter of what may stay, so none goes for another like it.
+        assert_eq!(pipelines.room(), 1);
+        let f = make(5);
+        assert!(pipelines.stays(&of(5), false) && pipelines.room() == 0);
+        turns(1);
+        assert_eq!(there(&[&a, &b, &c, &d, &e, &f]), [1, 0, 0, 1, 1, 1]);
+        // Its time is over: it goes before all that was drawn with, and there is room for another.
+        assert!(pipelines.want(&d));
+        turns(STAYS);
+        let g = make(6);
+        assert!(pipelines.want(&g));
+        turns(1);
+        assert_eq!((there(&[&a, &b, &c, &d, &e, &f, &g]), pipelines.room()), (vec![1, 0, 0, 1, 1, 0, 1], 1));
+    }
+
     thread_local! {
         /// For this thread no time is short enough for the driver to give up ([`TOO_LONG`]).
         pub(super) static AT_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2056,6 +2197,11 @@ pub(crate) mod tests {
         let made = pipelines.get(&of, false);
         let long = Duration::from_secs(5);
         assert!(made.wait(long).is_some() && pipelines.want(&made));
+        // (It is done a moment before it is among those that are there.)
+        let began = Instant::now();
+        while lock(&pipelines.shared.there).is_empty() && began.elapsed() < long {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         // SAFETY: nothing here has a state in a list.
         let turns = |n: u32| (0..n).for_each(|_| _ = unsafe { pipelines.turn(&|_| false) });
         let going = || lock(&pipelines.shared.going).iter().map(|g| g.1.len()).sum::<usize>();
@@ -2117,8 +2263,8 @@ pub(crate) mod tests {
         use super::super::programs::Programs;
         let (Some(device), Some(pack)) = (device(), small_pack("beside")) else { return };
         let at = super::super::compiled::tests::folder("beside");
-        let compiled = Compiled::open(&at, super::super::compiled::card(&device).unwrap()).unwrap();
-        let pipelines = Pipelines::with(&device, pack, 3, Some(compiled)).unwrap();
+        let open = || Pipelines::with(&device, pack.clone(), 3, Some(Compiled::open(&at, super::super::compiled::card(&device).unwrap()).unwrap())).unwrap();
+        let pipelines = open();
         let all: Vec<Arc<[u8]>> = (1..=300).map(triangle).collect();
         let (drawn, _) = Drawn::open(&at).unwrap();
         for (n, words) in all.iter().enumerate() {
@@ -2133,10 +2279,12 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         drop(drawn);
-        let words = all.clone();
-        let programs = Programs::new(pipelines, Box::new(move |object| Some(words[object - 1].clone())), Duration::from_secs(20)).noted_in(Some(Drawn::open(&at).unwrap().0));
-        let draw = |object: usize| assert!(programs.ready(&programs.of(object).unwrap(), false).is_some());
-        let made = || {
+        let with = |pipelines: Pipelines| {
+            let words = all.clone();
+            Programs::new(pipelines, Box::new(move |object| Some(words[object - 1].clone())), Duration::from_secs(20)).noted_in(Some(Drawn::open(&at).unwrap().0))
+        };
+        let draw = |programs: &Programs, object: usize| assert!(programs.ready(&programs.of(object).unwrap(), false).is_some());
+        let made = |programs: &Programs| {
             let began = Instant::now();
             while programs.waiting() > 0 && began.elapsed() < Duration::from_secs(20) {
                 std::thread::sleep(Duration::from_millis(5));
@@ -2144,15 +2292,22 @@ pub(crate) mod tests {
             let s = programs.pipelines.stats();
             (s.made, s.from_disk)
         };
-        draw(70);
-        let (first, from_disk) = made();
+        let programs = with(pipelines);
+        draw(&programs, 70);
+        let (first, from_disk) = made(&programs);
         assert!((60..=130).contains(&first) && from_disk == first, "{first} made, {from_disk} of them from disk");
         // Its neighbours are there: they wait for nothing, and bring nothing.
-        (65..128).for_each(draw);
-        assert_eq!(made(), (first, first));
+        (65..128).for_each(|object| draw(&programs, object));
+        assert_eq!(made(&programs), (first, first));
         // What is not kept on disk is only made when it is drawn with, and brings no others.
-        draw(290);
-        assert_eq!(made(), (first + 1, first));
+        draw(&programs, 290);
+        assert_eq!(made(&programs), (first + 1, first));
+        drop(programs);
+        // Where only twenty may stay it brings no more than have room.
+        let programs = with(open().at_most(20));
+        draw(&programs, 70);
+        let (some, _) = made(&programs);
+        assert!(some <= 20, "{some} made");
         drop(programs);
         let _ = std::fs::remove_dir_all(&at);
     }

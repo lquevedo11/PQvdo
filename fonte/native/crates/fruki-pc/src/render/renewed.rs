@@ -12,10 +12,15 @@
 //! * the shadows of local lights, five programs: a tile's entry in the atlas and its flags reached half of the tile's pixels by luck; and
 //!   (ours, not VODKA's) they count the rays a light asks for through the typed view the title made of that list, where they did so raw;
 //!   and two of them, 0e64f14fae060d04 and 96ccb14ef981fd85, read a tile's sums in group memory with nothing that waited for the lanes that
-//!   write them (the places are Coroq's);
+//!   write them (the places are Coroq's); and (this code is ours, not VODKA's) the same two left squares of 8 by 8 pixels out of their filter: the lines
+//!   of its list were reserved by one vote of the lanes and shared out by another. One vote does both now, there and in 002e93a6cc2aa355 and
+//!   dbdbf36298727135, where a wave has one tile at most and nothing was lost;
 //! * their two filters: the sum of nine values, where their mean was meant, does not fit the atlas's byte;
 //! * the masks of materials: the surface's specular colour by the game's own curve; and the noise by which half-rough ground takes the light probes in
 //!   place of a ray goes by the whole number of the frame, where eight patterns in turn left a grain that stands still (after Bionov, larp-more-better).
+//!
+//! and from there too, but the change is ours: the shadow rays of distant lights, b0f711280e298008. The lanes shared a tile's list of lights through group
+//! memory with nothing that waited for those that write it. Each lane writes the whole list now, by the votes the lanes take anyway, and reads its own.
 //!
 //! Not the sun's ray traced shadows (3.1.0 had them here): they go through the lists of tiles, whose word another program of the pack writes. Older
 //! code than the pack's reads every row as twice its number there, and the sun was missing in every other row of tiles.
@@ -37,11 +42,19 @@
 //! it was seen in the game. `FRUKI_MOTOR_FAR_LEAVES=1` turns them on, on any card that traces rays. They read the lists of tiles too, so each stands in for
 //! the one code it was compared with, byte for byte, and for nothing else.
 //!
+//! And the temporal resolve of the indirect light once more, as the pack has it but for how it reads ([`LIGHT_ONCE`]): the points round a point are read
+//! once for a group of points, not by each for itself. On NVIDIA's cards under Windows, and off until it was measured. `FRUKI_MOTOR_LIGHT_ROUND_ONCE=1`
+//! turns it on.
+//!
+//! And seven of the shadows of local lights once more ([`LAMPS_DARK`]), in whose tiles full shadow lets nothing by: off until it was seen in motion.
+//! `FRUKI_MOTOR_LAMPS_DARK=1` turns them on, all seven or none.
+//!
 //! They are made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -DFRUKI_MOTOR_VIEW_HEAP_SIZE=1000000u -I shaders/replace`
 //! from `shaders/replace/<hash>.compute.hlsl`, those with `.tabled` with `-DFRUKI_MOTOR_PACK_TABLES` too, as `crates/fruki-pack/build.rs` makes them.
-//! The resolve's two have `-DFRUKI_MOTOR_STEADY` as well, the four of the distant shadows `-DFRUKI_MOTOR_FAR_LEAVES`.
+//! The resolve's two have `-DFRUKI_MOTOR_STEADY` as well, the four of the distant shadows `-DFRUKI_MOTOR_FAR_LEAVES`, and `34fb51b8a0312e82.once.tabled.dxil` has
+//! `-DFRUKI_MOTOR_LIGHT_ONCE` with the tables. Those with `.dark` have `-DFRUKI_MOTOR_LAMPS_DARK`.
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, atomic::AtomicU64};
 
 use super::desc::Stage;
 use super::driver_profile::NVIDIA;
@@ -53,6 +66,9 @@ const AMD: u32 = 0x1002;
 /// The temporal resolve of the indirect light.
 const RESOLVE: u64 = 0x34fb_51b8_a031_2e82;
 
+/// The shadow rays of distant lights.
+const LIGHT_LISTS: u64 = 0xb0f7_1128_0e29_8008;
+
 /// Whether the player wants [`RESOLVE`] to be ours with the steady rules, as the settings said at the start.
 static STEADY: OnceLock<bool> = OnceLock::new();
 
@@ -62,7 +78,7 @@ pub(crate) fn ask(steady: bool) {
 }
 
 /// Compute programs by hash, each in the forms a pack may have it in.
-static RENEWED: [(u64, &[&[u8]]); 10] = [
+static RENEWED: [(u64, &[&[u8]]); 11] = [
     (0x002e_93a6_cc2a_a355, &[include_bytes!("../../shaders/programs/002e93a6cc2aa355.dxil")]),
     (0x07c9_3bfb_77fe_cebb, &[include_bytes!("../../shaders/programs/07c93bfb77fecebb.dxil")]),
     (0x0e64_f14f_ae06_0d04, &[include_bytes!("../../shaders/programs/0e64f14fae060d04.dxil")]),
@@ -70,6 +86,7 @@ static RENEWED: [(u64, &[&[u8]]); 10] = [
     (RESOLVE, &[include_bytes!("../../shaders/programs/34fb51b8a0312e82.tabled.dxil"), include_bytes!("../../shaders/programs/34fb51b8a0312e82.dxil")]),
     (0x96cc_b14e_f981_fd85, &[include_bytes!("../../shaders/programs/96ccb14ef981fd85.dxil")]),
     (0xdbdb_f362_9872_7135, &[include_bytes!("../../shaders/programs/dbdbf36298727135.dxil")]),
+    (LIGHT_LISTS, &[include_bytes!("../../shaders/programs/b0f711280e298008.dxil")]),
     (0xb1eb_5db3_61c1_0621, &[include_bytes!("../../shaders/programs/b1eb5db361c10621.tabled.dxil"), include_bytes!("../../shaders/programs/b1eb5db361c10621.dxil")]),
     (0xc078_2359_1d4c_66c0, &[include_bytes!("../../shaders/programs/c07823591d4c66c0.tabled.dxil"), include_bytes!("../../shaders/programs/c07823591d4c66c0.dxil")]),
     (0xf0c9_1b4d_2578_f5bf, &[include_bytes!("../../shaders/programs/f0c91b4d2578f5bf.tabled.dxil"), include_bytes!("../../shaders/programs/f0c91b4d2578f5bf.dxil")]),
@@ -109,10 +126,95 @@ static FAR_LEAVES: [(u64, u128, &[u8]); 4] = [
     (0xe8c9_6235_8d86_2e3f, 0x0254_455b_cd24_dd37_aadf_82c2_e346_1239, include_bytes!("../../shaders/programs/e8c962358d862e3f.dxil")),
 ];
 
-/// Whether [`FAR_LEAVES`] are wanted.
+/// How often each of [`FAR_LEAVES`] was recorded, but those in whose place the pack's stays. Nothing: they are off, or no rays bring the sun's far shadows.
+static FAR_RAN: OnceLock<[Option<AtomicU64>; 4]> = OnceLock::new();
+
+/// Whether [`FAR_LEAVES`] run where nobody says. (`true` once they were seen in motion and measured in woods; with another `Ready::TAG` in `prepare.rs`, or
+/// whoever has everything ready has them compiled in play.) Only where [`HOLDS`] even then: RX 7000 cards are lost in the sun's near shadows by rays, whose
+/// programs open views by what a ray met (`shaders/replace/one_view.hlsli`), and these open three more like that. Nobody has run them on such a card.
+const FAR_LEAVES_USUAL: bool = false;
+
+/// Whether [`FAR_LEAVES`] are wanted, by what `FRUKI_MOTOR_FAR_LEAVES` says, and by `holds` ([`HOLDS`]) where it says nothing.
+fn far_leaves_wanted(said: Option<&str>, holds: bool) -> bool {
+    match said.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => FAR_LEAVES_USUAL && holds,
+    }
+}
+
+/// The same for this run. Behind [`drawn_with`].
 fn far_leaves() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
-    *WANTED.get_or_init(|| std::env::var("FRUKI_MOTOR_FAR_LEAVES").is_ok_and(|v| v.trim() == "1"))
+    *WANTED.get_or_init(|| far_leaves_wanted(std::env::var("FRUKI_MOTOR_FAR_LEAVES").ok().as_deref(), HOLDS.load(Relaxed)))
+}
+
+/// [`RESOLVE`] without the steady rules, with its views at registers as packs for NVIDIA's cards have it, where a group of 8 by 4 points reads those round it
+/// once for all of them (`light_round_once` in `shaders/replace/light_nearby.hlsli`). What it says is the same. (An empty file is one that is still to be
+/// made: it is no program, and the pack's runs.)
+static LIGHT_ONCE: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82.once.tabled.dxil");
+/// Whether it runs where nobody says. (`true` once it is the faster one, measured alone against 3.2.2.)
+const LIGHT_ONCE_USUAL: bool = false;
+
+/// Whether [`LIGHT_ONCE`] is wanted.
+fn light_once() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| match std::env::var("FRUKI_MOTOR_LIGHT_ROUND_ONCE").as_deref().map(str::trim) {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => LIGHT_ONCE_USUAL,
+    })
+}
+
+/// The programs that gather and filter the shadows of local lights, by whose bytes full shadow is nought (`shaders/replace/lamps_dark.hlsli` says why), each
+/// in the forms [`RENEWED`] has it in. One reads what another kept the frame before: all of them run, or none.
+static LAMPS_DARK: [(u64, &[&[u8]]); 7] = [
+    (0x002e_93a6_cc2a_a355, &[include_bytes!("../../shaders/programs/002e93a6cc2aa355.dark.dxil")]),
+    (0x07c9_3bfb_77fe_cebb, &[include_bytes!("../../shaders/programs/07c93bfb77fecebb.dark.dxil")]),
+    (0x0e64_f14f_ae06_0d04, &[include_bytes!("../../shaders/programs/0e64f14fae060d04.dark.dxil")]),
+    (0x96cc_b14e_f981_fd85, &[include_bytes!("../../shaders/programs/96ccb14ef981fd85.dark.dxil")]),
+    (0xb1eb_5db3_61c1_0621, &[include_bytes!("../../shaders/programs/b1eb5db361c10621.dark.tabled.dxil"), include_bytes!("../../shaders/programs/b1eb5db361c10621.dark.dxil")]),
+    (0xc078_2359_1d4c_66c0, &[include_bytes!("../../shaders/programs/c07823591d4c66c0.dark.tabled.dxil"), include_bytes!("../../shaders/programs/c07823591d4c66c0.dark.dxil")]),
+    (0xdbdb_f362_9872_7135, &[include_bytes!("../../shaders/programs/dbdbf36298727135.dark.dxil")]),
+];
+
+/// Whether [`LAMPS_DARK`] run ([`say_lamps_dark`]).
+static DARK: AtomicBool = AtomicBool::new(false);
+
+/// The one of [`LAMPS_DARK`] for program `hash`, if the pack's `code` binds the same.
+fn dark(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
+    let forms = LAMPS_DARK.iter().find(|d| d.0 == hash && stage == Stage::Compute)?.1;
+    let there = declared(code)?;
+    forms.iter().copied().find(|new| declared(new).as_ref() == Some(&there) && traces(new) == traces(code))
+}
+
+/// Whether `pack` has something in the place of which each of [`LAMPS_DARK`] can run.
+fn lamps_dark_fit(pack: &Pack) -> bool {
+    LAMPS_DARK.iter().all(|&(hash, _)| pack.program(hash, Stage::Compute).is_ok_and(|there| dark(hash, Stage::Compute, &there.code).is_some()))
+}
+
+/// Settles whether [`LAMPS_DARK`] run, and says so. Behind [`drawn_with`], and before the first of them is asked for.
+pub(super) fn say_lamps_dark(pack: &Pack) {
+    let asked = std::env::var("FRUKI_MOTOR_LAMPS_DARK").unwrap_or_default();
+    // (It changes the picture, if only where there should be no light: who wants it asks for it.)
+    let what = if asked.trim() != "1" {
+        "no (off)"
+    } else if one_view() {
+        "no; the pack's programs open their views once"
+    } else if !lamps_dark_fit(pack) {
+        "no; this pack has not all seven programs in a form that ours stand in for"
+    } else {
+        DARK.store(true, Relaxed);
+        "yes, in seven programs"
+    };
+    tracing::info!("PC renderer: full shadow of a local light lets nothing by: {what}");
+}
+
+/// Whether the pack is one of an RX 7000 card with its views opened once (`apps/fruki/src/native/card.rs` asks for it by the same). Its programs that trace
+/// rays stay then: ours here are the usual form of them. (Such packs are made with all that was put right here.)
+fn one_view() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    super::card::is_rdna3() && *WANTED.get_or_init(|| std::env::var("FRUKI_MOTOR_RADEON_ONE_VIEW").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The renderer's card is AMD's, and this is Wine.
@@ -227,12 +329,82 @@ fn far(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
     (code.get(4..20)? == digest.to_be_bytes()).then_some(new)
 }
 
-/// Says once how many of [`FAR_LEAVES`] run in the place of `pack`'s, if they were asked for.
-pub(super) fn say_far_leaves(pack: &Pack) {
-    if far_leaves() {
-        let run = FAR_LEAVES.iter().filter(|f| pack.program(f.0, Stage::Compute).is_ok_and(|there| *there.code == *f.2)).count();
-        tracing::info!("PC renderer: far trees cast the shadow of their leaves: {run} of {} programs (the pack's stays where it is another than ours was made from)", FAR_LEAVES.len());
+/// Which of [`FAR_LEAVES`] run in the place of `pack`'s, or would if they were wanted.
+fn far_leaves_fit(pack: &Pack) -> [bool; 4] {
+    FAR_LEAVES.map(|(hash, _, new)| pack.program(hash, Stage::Compute).is_ok_and(|there| *there.code == *new || far(hash, Stage::Compute, &there.code).is_some()))
+}
+
+/// Whether they run, for people. `by_rays`: whether rays bring the sun's far shadows at all, which is what these programs are for.
+fn far_leaves_are(by_rays: bool, wanted: bool, fit: [bool; 4]) -> String {
+    let (fit, all) = (fit.iter().filter(|fits| **fits).count(), fit.len());
+    match (wanted, by_rays) {
+        (false, _) => format!("off (ours fit {fit} of {all} programs of this pack)"),
+        (true, false) => "no; rays do not bring the sun's far shadows in this run (ray tracing or Distant RT shadows is off)".to_owned(),
+        (true, true) => format!("{fit} of {all} programs (the pack's stays where it is another than ours was made from)"),
     }
+}
+
+/// A dispatch of the compute program `hash` was recorded.
+#[inline]
+pub(super) fn recorded(hash: Option<u64>) {
+    let Some(ran) = FAR_RAN.get() else { return };
+    if let Some(ran) = FAR_LEAVES.iter().zip(ran).find(|(f, _)| hash == Some(f.0)).and_then(|(_, ran)| ran.as_ref()) {
+        ran.fetch_add(1, Relaxed);
+    }
+}
+
+/// How often each of [`FAR_LEAVES`] was recorded since the start, where they run.
+pub(super) fn far_leaves_line() -> Option<String> {
+    let each = FAR_LEAVES.iter().zip(FAR_RAN.get()?).map(|(f, ran)| match ran {
+        Some(ran) => format!("{:016x} {}x", f.0, ran.load(Relaxed)),
+        None => format!("{:016x} is the pack's", f.0),
+    });
+    Some(format!("far trees cast the shadow of their leaves, recorded since the start: {}", each.collect::<Vec<_>>().join(", ")))
+}
+
+/// Says once whether [`FAR_LEAVES`] run, and for how many of them `pack` has what ours were made from: a log without the switch tells that too. Behind the
+/// engine's changes, for which it was settled what brings the far shadows ([`super::light::far_sun_by_rays`]).
+pub(super) fn say_far_leaves(pack: &Pack) {
+    let (by_rays, fit) = (super::light::far_sun_by_rays(), far_leaves_fit(pack));
+    tracing::info!("PC renderer: far trees cast the shadow of their leaves: {}", far_leaves_are(by_rays, far_leaves(), fit));
+    if by_rays && far_leaves() {
+        let _ = FAR_RAN.set(fit.map(|ours| ours.then(AtomicU64::default)));
+    }
+}
+
+/// [`LIGHT_ONCE`], if the pack's `code` of [`RESOLVE`] binds the same.
+fn once(stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
+    (stage == Stage::Compute && declared(code)? == declared(LIGHT_ONCE)?).then_some(LIGHT_ONCE)
+}
+
+/// Whether the steady rules' program runs.
+fn steady_runs() -> bool {
+    STEADY.get() == Some(&true) && HOLDS.load(Relaxed)
+}
+
+/// Whether the clock's line names `program` whatever it takes of the card: [`RESOLVE`] is, where it is ours or somebody compares the two.
+pub(super) fn is_compared(program: &str) -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    program == "cs=34fb51b8a0312e82" && *ASKED.get_or_init(|| light_once() || std::env::var_os("FRUKI_MOTOR_LIGHT_ROUND_ONCE").is_some())
+}
+
+/// Says once whether [`LIGHT_ONCE`] runs in the place of `pack`'s, and if not, why. Behind [`drawn_with`] and [`ask`]. (What it takes, and how often it runs,
+/// is in the clock's lines: [`is_compared`].)
+pub(super) fn say_light_once(pack: &Pack) {
+    let what = if !light_once() {
+        "no (off)"
+    } else if declared(LIGHT_ONCE).is_none() {
+        "no; its program was not made when this was built"
+    } else if !HOLDS.load(Relaxed) {
+        "no; that is for NVIDIA's cards under Windows"
+    } else if steady_runs() {
+        "no; the steady light has a program of its own"
+    } else if pack.program(RESOLVE, Stage::Compute).is_ok_and(|there| *there.code == *LIGHT_ONCE) {
+        "yes, in 34fb51b8a0312e82"
+    } else {
+        "no; the pack's 34fb51b8a0312e82 is of another form"
+    };
+    tracing::info!("PC renderer: the indirect light reads the points round a point once for 32 of them: {what} (its time is that of cs=34fb51b8a0312e82 in the card's time per frame)");
 }
 
 /// The newer code for program `hash`, of which a pack has `code`.
@@ -243,12 +415,18 @@ pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> 
     if let Some(new) = far(hash, stage, code).filter(|_| far_leaves()) {
         return Some(new);
     }
-    with(hash, stage, code, STEADY.get() == Some(&true) && HOLDS.load(Relaxed))
+    if hash == RESOLVE && light_once() && HOLDS.load(Relaxed) && !steady_runs() {
+        return once(stage, code);
+    }
+    if let Some(new) = dark(hash, stage, code).filter(|_| DARK.load(Relaxed)) {
+        return Some(new);
+    }
+    with(hash, stage, code, steady_runs())
 }
 
 /// [`of`] with the steady rules or without.
 fn with(hash: u64, stage: Stage, code: &[u8], steady: bool) -> Option<&'static [u8]> {
-    if hash == RESOLVE && !steady {
+    if hash == RESOLVE && !steady || one_view() && traces(code) {
         return None;
     }
     on([RADV.load(Relaxed), SUN.load(Relaxed)], hash, stage, code)
@@ -274,6 +452,8 @@ mod nearby;
 #[cfg(test)]
 mod rounds;
 #[cfg(test)]
+mod short;
+#[cfg(test)]
 mod skin;
 #[cfg(test)]
 mod steady;
@@ -284,7 +464,12 @@ mod tiles;
 
 #[cfg(test)]
 mod tests {
+    use super::super::bindings::tests::{COMPUTE, Data};
+    use super::super::pack::tests::pack;
     use super::*;
+
+    // (The version that made what is kept: `DXC` names it, as for the build.)
+    const DXC: &str = match option_env!("DXC") { Some(dxc) => dxc, None => r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe" };
 
     #[test]
     fn a_newer_program_takes_the_place_of_one_that_binds_the_same() {
@@ -299,11 +484,31 @@ mod tests {
         }
     }
 
-    /// The shadows of local lights trace. In a pack for a card without rays that program does not, and stays, though it may bind the same.
+    /// Each stands beside one of the usual ones, form by form, and is another code that binds the same. Nobody asked for them: the usual ones run.
+    #[test]
+    fn full_shadow_is_nought_in_seven_programs_or_in_none() {
+        for (hash, forms) in LAMPS_DARK {
+            let usual = RENEWED.iter().find(|r| r.0 == hash).unwrap().1;
+            assert_eq!(forms.len(), usual.len(), "{hash:016x}");
+            for (new, usual) in forms.iter().zip(usual) {
+                assert!(new.starts_with(b"DXBC") && u32::from_le_bytes(new[24..28].try_into().unwrap()) as usize == new.len() && new != usual, "{hash:016x}");
+                assert_eq!(dark(hash, Stage::Compute, usual).map(<[u8]>::as_ptr), Some(new.as_ptr()), "{hash:016x}");
+                assert_eq!(of(hash, Stage::Compute, usual).map(<[u8]>::as_ptr), Some(usual.as_ptr()), "{hash:016x}");
+                assert!(dark(hash, Stage::Pixel, usual).is_none(), "{hash:016x}");
+            }
+        }
+        let mut programs = LAMPS_DARK.map(|(hash, _)| (hash, 3, 0, Data::of(COMPUTE).written(), RENEWED.iter().find(|r| r.0 == hash).unwrap().1[0].to_vec()));
+        assert!(lamps_dark_fit(&pack("dark", &programs)));
+        assert!(!lamps_dark_fit(&pack("dark-less", &programs[1..])), "one is not there");
+        programs[3].4 = programs[4].4.clone();
+        assert!(!lamps_dark_fit(&pack("dark-other", &programs)), "one binds otherwise");
+    }
+
+    /// The shadows of local lights and of distant ones trace. In a pack for a card without rays that program does not, and stays, though it may bind the same.
     #[test]
     fn a_program_that_traces_takes_no_place_of_one_that_does_not() {
         let tracing: Vec<_> = RENEWED.iter().filter(|(_, forms)| traces(forms[0])).collect();
-        assert_eq!(tracing.len(), 5);
+        assert_eq!(tracing.len(), 6);
         for (hash, forms) in tracing {
             let mut without = forms[0].to_vec();
             let wants = part(&without, b"SFI0").unwrap().as_ptr() as usize - without.as_ptr() as usize;
@@ -334,6 +539,25 @@ mod tests {
         }
         // (One of the five that has no group memory, and no wait.)
         assert!(!calls(RENEWED[0].1[0], b"dx.op.barrier"));
+    }
+
+    /// A wave's tiles are numbered by one vote, and what ships has as many votes as its source: one more, wherever the compiler puts it and whatever it
+    /// asks, may count fewer lanes. (That no source asks a thing twice is looked at in `fruki-shader`'s `shadow_atlas.rs`.)
+    #[test]
+    fn a_tiles_place_goes_by_one_vote() {
+        if !std::path::Path::new(DXC).exists() {
+            return eprintln!("skipped: no dxc at {DXC}");
+        }
+        // (One of `true` asks who is there: a trace has it wherever it is put.)
+        let votes = |text: &str, call: &str| text.matches(call).count() - text.matches(&format!("{call}true)")).count();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for name in ["002e93a6cc2aa355", "0e64f14fae060d04", "96ccb14ef981fd85", "dbdbf36298727135"] {
+            let source = std::fs::read_to_string(root.join(format!("../../../shaders/replace/{name}.compute.hlsl"))).unwrap();
+            let run = std::process::Command::new(DXC).arg("-dumpbin").arg(root.join(format!("shaders/programs/{name}.dxil"))).output().unwrap();
+            assert!(run.status.success(), "{name}: {}", String::from_utf8_lossy(&run.stderr));
+            let ships = votes(&String::from_utf8_lossy(&run.stdout), "@dx.op.waveActiveBallot(i32 116, i1 ");
+            assert_eq!(ships, votes(&source, "WaveActiveBallot("), "{name}: older than its source (make it again), or its compiler made more of a vote");
+        }
     }
 
     #[test]
@@ -411,6 +635,42 @@ mod tests {
     }
 
     #[test]
+    fn far_leaves_go_by_their_switch_and_a_log_without_it_says_how_many_fit() {
+        let wanted = |holds| [Some("0"), Some(" 1 "), None, Some(""), Some("yes")].map(|said| far_leaves_wanted(said, holds));
+        assert_eq!(wanted(true), [false, true, FAR_LEAVES_USUAL, FAR_LEAVES_USUAL, FAR_LEAVES_USUAL]);
+        assert_eq!(wanted(false), [false, true, false, false, false], "on a card nobody ran them on they are for who asks for them");
+        let mut programs = FAR_LEAVES.map(|(hash, digest, new)| {
+            let mut code = new.to_vec();
+            code[4..20].copy_from_slice(&digest.to_be_bytes());
+            (hash, 3, 0, Data::of(COMPUTE).written(), code)
+        });
+        assert_eq!(far_leaves_fit(&pack("leaves", &programs)), [true; 4]);
+        // One is ours already, one is that of an older pack, and one is not there.
+        programs[0].4 = FAR_LEAVES[0].2.to_vec();
+        programs[1].4[4] ^= 1;
+        let some = far_leaves_fit(&pack("leaves", &programs[..3]));
+        assert_eq!(some, [true, false, true, false]);
+        assert!(far_leaves_are(true, true, some).starts_with("2 of 4 programs") && far_leaves_are(true, false, some).starts_with("off (ours fit 2 of 4 "));
+    }
+
+    #[test]
+    fn far_leaves_count_where_rays_bring_the_far_shadows() {
+        // However well they fit: with Distant RT shadows off nothing of theirs is recorded.
+        assert!(far_leaves_are(false, true, [true; 4]).starts_with("no; "));
+        assert!(far_leaves_are(false, false, [true; 4]).starts_with("off "));
+        let [first, second, third, _] = FAR_LEAVES.map(|f| f.0);
+        recorded(Some(first));
+        assert_eq!(far_leaves_line(), None, "they do not run");
+        // (No other test sets it, or records one of the four.)
+        FAR_RAN.set([true, false, true, true].map(|ours| ours.then(AtomicU64::default))).unwrap();
+        for hash in [Some(first), Some(second), None, Some(third), Some(first), Some(1)] {
+            recorded(hash);
+        }
+        let line = far_leaves_line().unwrap();
+        assert!(line.ends_with("a1b20bc47e3c9597 2x, 17829ac71aab4e8d is the pack's, afeea48bbb9913ad 1x, e8c962358d862e3f 0x"), "{line}");
+    }
+
+    #[test]
     fn far_leaves_stand_in_for_the_one_code_they_were_made_from() {
         for (n, (hash, digest, new)) in FAR_LEAVES.into_iter().enumerate() {
             assert!(new.starts_with(b"DXBC") && u32::from_le_bytes(new[24..28].try_into().unwrap()) as usize == new.len(), "{hash:016x}");
@@ -422,44 +682,82 @@ mod tests {
             there[4..20].copy_from_slice(&digest.to_be_bytes());
             assert_eq!(far(hash, Stage::Compute, &there).map(<[u8]>::as_ptr), Some(new.as_ptr()), "{hash:016x}");
             assert!(far(hash, Stage::Pixel, &there).is_none() && far(hash ^ 1, Stage::Compute, &there).is_none(), "{hash:016x}");
-            // Nobody has asked for them (none of these tests does): the pack's.
+            // Nobody has asked for them, and nobody has said which card it is (none of these tests does): the pack's.
             assert!(of(hash, Stage::Compute, &there).is_none(), "{hash:016x}");
         }
+    }
+
+    /// A program of `shaders/replace` as the build makes it, with `more` for the compiler.
+    fn made(hash: u64, more: &[&str]) -> Vec<u8> {
+        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../shaders/replace");
+        let to = std::env::temp_dir().join(format!("fruki-renewed-{}-{hash:016x}.dxil", std::process::id()));
+        let run = std::process::Command::new(DXC)
+            .args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-DFRUKI_MOTOR_VIEW_HEAP_SIZE=1000000u"])
+            .args(more)
+            .arg("-I")
+            .arg(&sources)
+            .arg(sources.join(format!("{hash:016x}.compute.hlsl")))
+            .arg("-Fo")
+            .arg(&to)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{hash:016x}: {}", String::from_utf8_lossy(&run.stderr));
+        let code = std::fs::read(&to).unwrap();
+        let _ = std::fs::remove_file(to);
+        code
+    }
+
+    /// What ships of the distant lights' shadow rays is what the source gives, and takes the place of what binds the same.
+    #[test]
+    fn the_distant_lights_list_is_its_source() {
+        if !std::path::Path::new(DXC).exists() {
+            return eprintln!("skipped: no dxc at {DXC}");
+        }
+        let ships = include_bytes!("../../shaders/programs/b0f711280e298008.dxil");
+        let made = made(LIGHT_LISTS, &[]);
+        assert!(made == ships, "`shaders/programs` has another than the source gives");
+        assert_eq!(of(LIGHT_LISTS, Stage::Compute, &made).map(<[u8]>::as_ptr), Some(RENEWED.iter().find(|r| r.0 == LIGHT_LISTS).unwrap().1[0].as_ptr()));
+        // The words, the heap's two lists, and a structure for each pair of its rays: what it bound when it had its list in group memory.
+        assert_eq!(declared(ships).unwrap(), [[1, 0, 0, 0], [2, 0, 0, 0], [4, 1, 248, 248], [4, 1, 249, 249], [4, 1, 252, 252], [4, 1, 253, 253]]);
     }
 
     /// The source without the switch is the code of the packs, with it ours, and both bind the same.
     #[test]
     fn far_leaves_are_their_sources() {
-        // (The version that made what is kept: `DXC` names it, as for the build.)
-        let dxc = std::env::var("DXC").unwrap_or_else(|_| r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe".into());
-        if !std::path::Path::new(&dxc).exists() {
-            return eprintln!("skipped: no dxc at {dxc}");
+        if !std::path::Path::new(DXC).exists() {
+            return eprintln!("skipped: no dxc at {DXC}");
         }
-        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../shaders/replace");
         for (hash, digest, new) in FAR_LEAVES {
-            let made = |more: &[&str]| {
-                let to = std::env::temp_dir().join(format!("fruki-far-{}-{hash:016x}.dxil", std::process::id()));
-                let run = std::process::Command::new(&dxc)
-                    .args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-DFRUKI_MOTOR_VIEW_HEAP_SIZE=1000000u"])
-                    .args(more)
-                    .arg("-I")
-                    .arg(&sources)
-                    .arg(sources.join(format!("{hash:016x}.compute.hlsl")))
-                    .arg("-Fo")
-                    .arg(&to)
-                    .output()
-                    .unwrap();
-                assert!(run.status.success(), "{hash:016x}: {}", String::from_utf8_lossy(&run.stderr));
-                let code = std::fs::read(&to).unwrap();
-                let _ = std::fs::remove_file(to);
-                code
-            };
-            let packs = made(&[]);
+            let packs = made(hash, &[]);
             assert_eq!(packs[4..20], digest.to_be_bytes(), "{hash:016x}: the packs' code is another now");
             assert_eq!(far(hash, Stage::Compute, &packs).map(<[u8]>::as_ptr), Some(new.as_ptr()), "{hash:016x}");
             assert_eq!(declared(&packs), declared(new), "{hash:016x}");
-            assert!(made(&["-DFRUKI_MOTOR_FAR_LEAVES"]) == new, "{hash:016x}: `shaders/programs` has another than the source gives");
+            assert!(made(hash, &["-DFRUKI_MOTOR_FAR_LEAVES"]) == new, "{hash:016x}: `shaders/programs` has another than the source gives");
         }
+    }
+
+    /// It stands in for the one form that NVIDIA's packs have, and is what its source gives. (That it says the same is in `nearby.rs`.)
+    #[test]
+    fn light_once_stands_in_for_the_packs_resolve() {
+        assert!(declared(LIGHT_ONCE).is_some(), "`shaders/programs/34fb51b8a0312e82.once.tabled.dxil` is still to be made (how is at the top of `renewed.rs`)");
+        let forms = RENEWED.iter().find(|r| r.0 == RESOLVE).unwrap().1;
+        assert_eq!(once(Stage::Compute, forms[0]).map(<[u8]>::as_ptr), Some(LIGHT_ONCE.as_ptr()));
+        assert!(once(Stage::Compute, forms[1]).is_none() && once(Stage::Pixel, forms[0]).is_none() && once(Stage::Compute, b"no container").is_none());
+        // Nobody has said which card it is (none of these tests does): the pack's.
+        assert!(of(RESOLVE, Stage::Compute, forms[0]).is_none());
+        if !std::path::Path::new(DXC).exists() {
+            return eprintln!("skipped: no dxc at {DXC}");
+        }
+        let packs = made(RESOLVE, &["-DFRUKI_MOTOR_PACK_TABLES"]);
+        assert_eq!(once(Stage::Compute, &packs).map(<[u8]>::as_ptr), Some(LIGHT_ONCE.as_ptr()));
+        assert!(made(RESOLVE, &["-DFRUKI_MOTOR_PACK_TABLES", "-DFRUKI_MOTOR_LIGHT_ONCE"]) == LIGHT_ONCE, "`shaders/programs` has another than the source gives");
+        // How often a point waits for its group goes by two counts of the wave, and one vote ends the group early. A compiler that made more of one of them, behind a
+        // branch, would let the points of a group wait for each other for ever.
+        let run = std::process::Command::new(DXC).arg("-dumpbin").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/programs/34fb51b8a0312e82.once.tabled.dxil")).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let text = String::from_utf8_lossy(&run.stdout);
+        // (The numbers are those of `WaveActiveCountBits` and `WaveActiveAllTrue`.)
+        assert_eq!([135, 114].map(|of| text.lines().filter(|l| l.contains("call ") && l.contains("@dx.op.wave") && l.contains(&format!("(i32 {of},"))).count()), [2, 1]);
     }
 
     #[test]
@@ -511,8 +809,7 @@ mod tests {
         for (hash, new) in SHORT {
             assert_eq!(short("1", hash, Stage::Compute, &pack.program(hash, Stage::Compute).unwrap().code), Some(new), "{hash:016x}");
         }
-        for (hash, _, new) in FAR_LEAVES {
-            assert_eq!(far(hash, Stage::Compute, &pack.program(hash, Stage::Compute).unwrap().code), Some(new), "{hash:016x}");
-        }
+        // (On or off: on, the pack gives ours already.)
+        assert_eq!(far_leaves_fit(&pack), [true; 4]);
     }
 }

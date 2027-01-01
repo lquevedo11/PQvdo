@@ -238,7 +238,7 @@ fn another_process_compiles_what_is_missing() {
         other
     };
     // Nobody wants to wait at all.
-    assert_eq!(by_another(other(), &mut |_| false).unwrap().0, false);
+    assert_eq!(by_another(other(), &[], &mut |_| false).unwrap().0, false);
     let first = open(&kept).unwrap().len() as u32;
     assert!(first <= half);
     // The next one has the rest to do, one with a longer list what is new in it; and then there is nothing left.
@@ -248,7 +248,7 @@ fn another_process_compiles_what_is_missing() {
             last = far;
             true
         };
-        let (came, names) = by_another(other(), look).unwrap();
+        let (came, names) = by_another(other(), &[], look).unwrap();
         assert!(came);
         assert_eq!(last.done, last.work);
         assert!(last.work >= last.missing * AGAIN.div_ceil(REST));
@@ -275,11 +275,11 @@ fn another_process_compiles_what_is_missing() {
     }
     // One that cannot do it says so: here somebody else writes the files.
     let held = open(&kept).unwrap();
-    let why = by_another(other(), &mut |_| true).unwrap_err();
+    let why = by_another(other(), &[], &mut |_| true).unwrap_err();
     assert!(why.contains("ended with"), "{why}");
     drop(held);
     // And one that is not there.
-    assert!(by_another(Command::new(folder.join("nobody.exe")), &mut |_| true).is_err());
+    assert!(by_another(Command::new(folder.join("nobody.exe")), &[], &mut |_| true).is_err());
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -305,6 +305,16 @@ fn a_card_that_stays_lost_has_an_end() {
     // As long as it makes some, it goes on.
     let mut runs = Runs::default();
     assert!((1..Runs::MOST).all(|_| runs.again(far(5), 0, true)));
+}
+
+/// A driver that never comes back from a pipeline: where all that is missing is made the player says how long to wait, but no start waits without end for
+/// what was in hand.
+#[test]
+fn a_look_at_what_was_in_hand_has_an_end() {
+    let far = |missing| Far { looked: 100, missing, ..Far::default() };
+    let long = SILENT + Duration::from_secs(1);
+    assert_eq!([(0, false), (3, false), (0, true), (3, true)].map(|(missing, alone)| hangs(far(missing), alone, long)), [true, false, true, true]);
+    assert!(!hangs(far(0), false, SILENT) && !hangs(far(3), true, SILENT));
 }
 
 /// A driver whose compiler crashes on one pipeline, takes memory without end over another, and crashes once on a third: all others are made, the two are
@@ -352,16 +362,17 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     // (From a place of its own, always the same: Windows' file of finished code belongs to the path, and the tests beside this one use it, too.)
     let program = folder.with_file_name("crashing.exe");
     std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
-    let begin = |crashes: &str, loses: &str| {
+    let begin_with = |alone: &[(Name, String)], crashes: &str, loses: &str| {
         let mut other = Command::new(&program);
         other.args(["--exact", "render::prepare::tests::a_pipeline_the_driver_crashes_on_does_not_stop_the_others", "--test-threads=1"]);
         other.env(OF, &folder).env(CRASHES, crashes).env(ONCE, folder.join("crashed")).stdout(std::process::Stdio::null());
         other.env(LOSES, loses).env(LOST, folder.join("lost"));
         let _ = std::fs::remove_file(&starts);
         let mut all = Vec::new();
-        let came = by_another(other, &mut |far| (all.push(far), true).1).map(|(whole, _)| whole);
+        let came = by_another(other, alone, &mut |far| (all.push(far), true).1).map(|(whole, _)| whole);
         (came, *all.last().unwrap(), std::fs::read(&starts).unwrap().len(), all.is_sorted_by_key(|far| far.done))
     };
+    let begin = |crashes: &str, loses: &str| begin_with(&[], crashes, loses);
     let start = |crashes: &str| begin(crashes, "");
     let named = || {
         let text = std::fs::read_to_string(kept.join(broken::FILE)).unwrap_or_default();
@@ -435,6 +446,29 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     let pair = [(); 2].map(|()| (begin("-", "0000000000000004,0000000000000009").0.is_ok(), named().len()));
     println!("two that lose it, and nothing else: {pair:?}");
     assert_eq!(pair, [(false, 1), (true, 2)]);
+    // The game ended with three in hand, and the driver crashes on one of them and on another. Only the three are made, and only the one is left out.
+    anew();
+    let in_hand = {
+        let pack = Arc::new(Pack::open(&pack).unwrap());
+        let pipelines = Pipelines::with(&gpu.device, pack, 2, Some(open(&kept))).unwrap();
+        let of = |hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None };
+        [3, 4, 5].map(|hash| (pipelines.missing(&of(hash), false).unwrap().1, format!("compute {hash:016x}")))
+    };
+    const AMONG_OTHERS: &str = "0000000000000003,000000000000000c";
+    let (came, _, count, _) = begin_with(&in_hand, AMONG_OTHERS, "");
+    println!("three in hand: {came:?}, {count} starts");
+    assert_eq!((came, count, open(&kept).len()), (Ok(false), 2, 2));
+    assert_eq!(named(), ["compute 0000000000000003"]);
+    // The game was ended from outside, with the same in hand and nothing wrong with them.
+    anew();
+    assert_eq!((begin_with(&in_hand, "-", "").2, open(&kept).len(), named().len()), (1, 3, 0));
+    // What is kept of one was of no use to the driver in play, and it crashed when it made that one anew: so it does here, too.
+    let (came, _, count, _) = begin_with(&in_hand[..1], AMONG_OTHERS, "");
+    assert_eq!((came, count, named()), (Ok(false), 2, vec!["compute 0000000000000003".to_owned()]));
+    // The card is lost over one: that may be the card's own doing, and nothing is left out.
+    anew();
+    let (came, _, count, _) = begin_with(&in_hand[..1], "-", "0000000000000003");
+    assert!(came.is_err() && count == 1 && named().is_empty(), "{count} starts, {:?}", named());
     let _ = std::fs::remove_file(&program);
     let _ = std::fs::remove_dir_all(&folder);
 }

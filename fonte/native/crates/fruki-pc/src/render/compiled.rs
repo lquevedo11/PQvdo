@@ -37,7 +37,7 @@ const ENTRY: usize = 48;
 /// Blobs that wait to be written, at the most. Whoever has one more waits.
 const WAITING: usize = 256;
 /// Others may read the files, not write them.
-const SHARE_READ: u32 = 1;
+pub(super) const SHARE_READ: u32 = 1;
 /// Others may do with the files what they like: read, write, delete.
 const SHARE_ALL: u32 = 7;
 
@@ -281,6 +281,11 @@ impl Compiled {
         self.counts.refused.fetch_add(1, Relaxed);
     }
 
+    /// What is kept under a name does not count in this run any more: it is made anew, and that is kept in its place.
+    pub(super) fn forget(&self, name: Name) {
+        lock(&self.known).remove(&name);
+    }
+
     /// Keeps what was made. It is written soon.
     pub(super) fn put(&self, name: Name, blob: Vec<u8>) {
         if blob.is_empty() {
@@ -405,6 +410,14 @@ pub(super) mod tests {
         let place = lock(&kept.known)[&7];
         write_all(&kept.code, &[1, 2, 3], place.at + 500).unwrap();
         assert!(kept.get(7).is_none() && kept.get(8).is_some() && kept.counts.damaged.load(Relaxed) == 1);
+        // One that is to be made anew is not there, and what is made then takes its place. Until then the old one stays on disk.
+        kept.forget(8);
+        kept.forget(9);
+        assert!(!kept.has(8) && !kept.has(9));
+        kept.put(8, blob(1, 10));
+        drop(kept);
+        let kept = open(1);
+        assert_eq!((kept.get(8), kept.get(9)), (Some(blob(1, 10)), Some(blob(9, 9000))));
         drop(kept);
         // Another driver: nothing of it is of use.
         assert_eq!(open(2).len(), 0);

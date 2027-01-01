@@ -1,6 +1,6 @@
 //! Structures from the engine's records to what rays hit in them: built, brought up to date, made smaller, traced, and the corners of what was
 //! hit looked up.
-use super::super::super::rays::{ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, TOP};
+use super::super::super::rays::{ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, TEST_BENCH_MOST, TOP};
 use super::super::super::records;
 use super::*;
 
@@ -60,15 +60,24 @@ struct Scene {
 
 impl Scene {
     fn new() -> Option<Scene> {
+        Scene::of(TRACES, false)
+    }
+
+    /// The same for a program of this name. `two`: it takes another structure, for which the engine names nothing.
+    fn of(hash: u64, two: bool) -> Option<Scene> {
         let code = compiled("cs_6_6", RAYS)?;
-        let data = Data {
+        let mut data = Data {
             stage: COMPUTE,
             roots: [vec![], vec![248], vec![ROOT_UAV, 248, 254]],
             raw_srvs: vec![[248, u32::from(TABLE_A), 1, 1]],
             ..Data::default()
         };
-        let object = Object { programs: vec![(5, TRACES)], parts: vec![] };
-        let mut d = Desk::new("rays", &[(TRACES, 3, 0, data.written(), code)], &[object])?;
+        if two {
+            data.roots[1].push(249);
+            data.raw_srvs.push([249, u32::from(TABLE_A), 0, 0]);
+        }
+        let object = Object { programs: vec![(5, hash)], parts: vec![] };
+        let mut d = Desk::new("rays", &[(hash, 3, 0, data.written(), code)], &[object])?;
         let table = d.layout(2, &[(3, 1)], &[], &[]);
         let program = d.m.take(0x130);
         put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
@@ -156,6 +165,15 @@ impl Scene {
 fn corners(x: f32, z: f32) -> [[f32; 3]; 3] {
     [[x, 0.0, z], [x + 1.0, 0.0, z], [x, 1.0, z]]
 }
+/// The same as the console packs them: behind a head that says how, z, y and x in steps.
+fn small(corners: &[[f32; 3]]) -> Vec<u32> {
+    let mut words = vec![1.0f32.to_bits(), 0, (-1f32).to_bits(), 0, 0.5f32.to_bits(), 0.25f32.to_bits(), 1f32.to_bits(), 0];
+    words.extend(corners.iter().flat_map(|&[x, y, z]| {
+        let n = [((z - 1.0) / 0.5) as u32, (y / 0.25) as u32, (x + 1.0) as u32];
+        [n[0] << 8 | n[1] & 0xff, n[2] << 16 | n[1] >> 8]
+    }));
+    words
+}
 fn hit(what: u32, z: f32, all: u32, x: f32) -> Hit {
     Hit { far: z + 10.0, what, all, corners: corners(x, z) }
 }
@@ -208,21 +226,14 @@ fn rays_hit_what_was_described(cut: u32) -> usize {
     s.d.write(SIZES, &[77, 77]);
     let (a, a_at) = s.record(flags, &[first, second], size);
     // The console's: small corners behind their head (z, y, x in steps), triangles packed in two blocks.
-    let small = HIGH + 0x800;
-    let head = [1.0f32.to_bits(), 0, (-1f32).to_bits(), 0, 0.5f32.to_bits(), 0.25f32.to_bits(), 1f32.to_bits(), 0];
-    let one = |[x, y, z]: [f32; 3]| {
-        let n = [((z - 1.0) / 0.5) as u32, (y / 0.25) as u32, (x + 1.0) as u32];
-        [n[0] << 8 | n[1] & 0xff, n[2] << 16 | n[1] >> 8]
-    };
-    s.d.write(small, &head);
-    let own: Vec<u32> = [corners(0.0, 3.0), corners(1.0, 4.0)].concat().into_iter().flat_map(one).collect();
-    s.d.write(small + 32, &own);
+    let small_at = HIGH + 0x800;
+    s.d.write(small_at, &small(&[corners(0.0, 3.0), corners(1.0, 4.0)].concat()));
     let packed = HIGH + 0xc04;
     // Two blocks: the numbers of the first begin at 1, those of the second at 4. Triangle 0 from the second, 1 from the first.
     let blocks = [2, 2, 9, 0, 1, 0, 0, 0, 4, 0, 0, 1 << 21 | 1 << 7 | 2 << 14, 1 << 7 | 2 << 14];
     s.d.write(packed, &blocks);
     s.d.write(packed + 52, &[7, 1 | 2 << 16, 3 | 4 << 16, 5]);
-    let own = s.geometry([53, 16], [6, 6], 0, packed, small + 32, 8);
+    let own = s.geometry([53, 16], [6, 6], 0, packed, small_at + 32, 8);
     let (b, b_at) = s.record(4, &[own], 0);
     // SAFETY: records of the test's.
     unsafe { s.d.rec.build(&[a, b], &[a_at, b_at], &[0, 0]) };
@@ -291,6 +302,39 @@ fn rays_hit_what_was_described(cut: u32) -> usize {
     lists
 }
 
+/// On a Radeon the programs that gather light do not run while their rays had only the empty structure, and do as soon as there is one: whether the engine
+/// names none, one nobody built or one whose memory is gone. One it names nothing for beside another keeps none of them from running. All else runs.
+#[test]
+fn light_is_not_gathered_from_nothing_on_a_card_of_amds() {
+    use super::super::super::card::{Radeon, TEST_RADEON};
+    let gathers = super::super::super::spared::GATHERS[0];
+    for (program, card, each) in [(gathers, Some(Radeon::Later), 1), (gathers, None, 0), (TRACES, Some(Radeon::Later), 0)] {
+        TEST_RADEON.set(card);
+        let Some(mut s) = Scene::of(program, true) else { break };
+        let left_out = |s: &Scene| s.d.count(|c| &c.left_out);
+        s.hits();
+        assert_eq!(left_out(&s), each, "none is named");
+        let unbuilt = s.d.r.rays.take(4096).expect("memory for a structure");
+        s.show(unbuilt);
+        s.hits();
+        assert_eq!(left_out(&s), 2 * each, "nobody built it");
+        let plain = HIGH + 0x100;
+        s.d.write(plain, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        let own = s.geometry([0, 6], [0, 3], 0, 0, plain, 12);
+        let (a, at) = s.record(4, &[own], 0);
+        // SAFETY: a record of the test's.
+        unsafe { s.d.rec.build(&[a], &[at], &[0]) };
+        let top = s.top(&[(0.0, 1, at)]);
+        assert_eq!((s.hits()[0].what, left_out(&s)), (10000, 2 * each), "it is there");
+        assert!(s.d.r.rays.given_back(top, "a test"));
+        s.hits();
+        assert_eq!(left_out(&s), 3 * each, "its memory is gone");
+        s.d.rec.segment();
+        assert_eq!(s.d.gpu.complaints(), Vec::<String>::new());
+    }
+    TEST_RADEON.set(None);
+}
+
 /// Where a structure was given back a structure of instances may lie next. An instance that still names the first is left out then, and the others are
 /// hit. (With it the card's builder made a structure in which nothing was hit.)
 #[test]
@@ -314,4 +358,89 @@ fn an_instance_of_a_structure_of_instances_is_left_out() {
     assert_eq!((got[0], got[1]), (MISS, hit(50000, 5.0, 1, 0.0)));
     s.d.rec.segment();
     s.d.quiet();
+}
+
+/// All recorders build on one bench, in whatever order their lists run. One that is too small for somebody's build stays for the lists that were
+/// recorded with it.
+#[test]
+fn recorders_share_a_bench_and_a_list_keeps_the_one_it_has() {
+    for cut in [0, 24] {
+        let Some(mut s) = Scene::new() else { return };
+        let ctx = s.d.m.take(CONTEXT);
+        put(ctx + at::STATUS, s.d.m.take(4));
+        let mut other = Recorder::new(s.d.r.clone(), ctx, false, Arc::default()).expect("another recorder");
+        (s.d.rec.cut, s.d.rec.work_cut, other.cut, other.work_cut) = (cut, cut, cut, cut);
+        let [(a, a_at), (b, b_at)] = [(HIGH + 0x100, 3.0, SIZES), (HIGH + 0x200, 5.0, SIZES + 16)].map(|(at, z, size)| {
+            s.d.write(at, &small(&corners(0.0, z)));
+            let own = s.geometry([0, 16], [0, 3], 0, 0, at + 32, 8);
+            let size = s.size_object(size);
+            s.record(ALLOW_COMPACTION | 4, &[own], size)
+        });
+        let both = [(0.0, 1, a_at), (2.0, 2, b_at)];
+        let far = |s: &mut Scene| s.hits()[..3].iter().map(|h| h.far.round()).collect::<Vec<_>>();
+        let benches = |s: &Scene, said: &str| {
+            let line = s.d.r.rays.line();
+            assert!(line.contains(&format!("the builds work in {said}")), "{line}");
+        };
+        // The first list that is recorded runs last.
+        // SAFETY: records of the test's, and a context for each recorder.
+        unsafe {
+            s.d.rec.build(&[a], &[a_at], &[]);
+            other.build(&[b], &[b_at], &[]);
+        }
+        other.end();
+        s.top(&both);
+        assert_eq!(far(&mut s), [13.0, 15.0, 0.0]);
+        benches(&s, "1 buffers of 64 MiB (1 made so far");
+        for at in [SIZES, SIZES + 16] {
+            let size = s.d.memory(at, 2);
+            assert!(size[1] == 0 && size[0] > 0x40, "{size:?}");
+        }
+
+        // It is recorded, but not sent when another build wants a larger one, and not for many frames.
+        // SAFETY: as above.
+        unsafe { s.d.rec.build(&[a], &[a_at], &[]) };
+        assert_eq!(s.d.r.rays.bench_for(65 << 20, false).expect("a larger bench").bytes, 96 << 20);
+        (0..20).for_each(|_| s.d.r.frame());
+        benches(&s, "2 buffers of 160 MiB (2 made so far");
+        s.top(&both);
+        assert_eq!(far(&mut s), [13.0, 15.0, 0.0]);
+        (0..20).for_each(|_| s.d.r.frame());
+        benches(&s, "1 buffers of 96 MiB (2 made so far");
+
+        // Lists of compute queues run beside the others.
+        let own = [(); 2].map(|()| s.d.r.rays.bench_for(1, true).expect("a bench of its own").va);
+        assert!(own[0] != own[1] && s.d.r.rays.bench_for(1, false).is_ok_and(|b| !own.contains(&b.va)));
+        s.d.rec.segment();
+        other.segment();
+        s.d.quiet();
+    }
+}
+
+/// Without room for a bench nothing is built, and the game goes on. It is built when there is room again.
+#[test]
+fn what_no_bench_was_there_for_has_nothing_in_it() {
+    let Some(mut s) = Scene::new() else { return };
+    let plain = HIGH + 0x100;
+    s.d.write(plain, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    let own = s.geometry([0, 6], [0, 3], 0, 0, plain, 12);
+    let (a, at) = s.record(4, &[own], 0);
+    TEST_BENCH_MOST.set(0);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[a], &[at], &[]) };
+    s.top(&[(0.0, 1, at)]);
+    let got = s.hits();
+    TEST_BENCH_MOST.set(u64::MAX);
+    assert_eq!(got, [MISS; 8]);
+    assert!(s.d.r.line().contains("no room for a bench"), "{}", s.d.r.line());
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[a], &[at], &[]) };
+    s.top(&[(0.0, 1, at)]);
+    assert_eq!(s.hits()[0], hit(10000, 5.0, 1, 0.0));
+    // One that is there serves on when there is no room for a larger one.
+    TEST_BENCH_MOST.set(0);
+    let (larger, there) = (s.d.r.rays.bench_for(65 << 20, false), s.d.r.rays.bench_for(1, false));
+    TEST_BENCH_MOST.set(u64::MAX);
+    assert!(larger.is_err() && there.is_ok());
+    s.d.rec.segment();
 }

@@ -67,19 +67,19 @@ impl Radeon {
 /// Intel's cards by what their driver has to be spared. (After OreoFR (Mandy), GPL-3.0-or-later.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Intel {
-    /// The Arc A series, and the graphics of a Core Ultra 100 or 200H on the same driver.
+    /// The Arc A series, and the graphics of a Core Ultra 100, 200H or 200S on the same driver.
     First,
-    /// The Arc B series, and the graphics of a Core Ultra 200V.
+    /// The Arc B series, and the graphics of a Core Ultra 200V or 300.
     Second,
-    /// Every other.
+    /// Every other. (That is a later one: those before the first kind have no mesh shaders, and nothing is drawn with them.)
     Other,
 }
 
 impl Intel {
     fn of(vendor: u32, device: u32) -> Option<Intel> {
         (vendor == 0x8086).then_some(match device & 0xff00 {
-            0x5600 | 0x7d00 => Intel::First,
-            0xe200 | 0x6400 => Intel::Second,
+            0x5600 | 0x7d00 | 0xb600 => Intel::First,
+            0xe200 | 0x6400 | 0xb000 => Intel::Second,
             _ => Intel::Other,
         })
     }
@@ -92,7 +92,8 @@ static INTEL: OnceLock<Option<Intel>> = OnceLock::new();
 static BLACKWELL: OnceLock<bool> = OnceLock::new();
 
 /// Whether a card's maker and number are those of an RX 7000 card, or of one inside a processor of that time. (More than [`Radeon::Rdna3`] has: that one
-/// runs a program the others stop in, and nobody has seen it run on these. The numbers are Xiaohu Native's, GPL-3.0-or-later.)
+/// runs a program the others stop in, and nobody has seen it run on these. The numbers are Xiaohu Native's, GPL-3.0-or-later; `fruki_pack`'s
+/// `is_rdna3` has the same.)
 fn rdna3(vendor: u32, device: u32) -> bool {
     vendor == 0x1002 && matches!(device, 0x73f0 | 0x7440..=0x749f | 0x1114 | 0x150e | 0x1586 | 0x15bf | 0x15c8 | 0x164f | 0x1900..=0x1902)
 }
@@ -213,11 +214,50 @@ pub(super) fn traces() -> bool {
     get().is_none_or(|c| *TRACES.get_or_init(|| rays_of(&c.device) >= D3D12_RAYTRACING_TIER_1_1.0))
 }
 
-/// The card's device and the queue for graphics, once [`make`] has made them, and the bytes of memory it has.
+/// Whether a device has no memory of its own but the PC's (graphics inside a processor).
+pub(super) fn is_inside_the_processor(device: &ID3D12Device) -> bool {
+    // SAFETY: a plain query with the structure it is for.
+    unsafe { asked::<D3D12_FEATURE_DATA_ARCHITECTURE>(device, D3D12_FEATURE_ARCHITECTURE) }.UMA.as_bool()
+}
+
+/// The most of the PC's memory that counts as the card's: such graphics are no faster than a card of 8 GB, and count as one of those at the most.
+const SHARED_MOST: u64 = 8 << 30;
+
+/// How many bytes count as a card's memory, for all who ask how much it has: its `own`. Graphics inside a processor often have 128 MiB of their own and
+/// draw out of the PC's memory. What Windows lets them have of that (`shared`; nothing: any other card) counts as well, up to half of all the PC has
+/// (`pc`) and [`SHARED_MOST`].
+fn counted(own: u64, shared: Option<u64>, pc: u64) -> u64 {
+    shared.map_or(own, |shared| own.max((own + shared).min(pc / 2).min(SHARED_MOST)))
+}
+
+/// Bytes of the PC's memory (0: not known).
+fn memory_of_the_pc() -> u64 {
+    crate::system::trim::memory().map_or(0, |(all, _)| all)
+}
+
+/// `threads` that compile, or fewer where the card's memory is the PC's (`shared`), of which there are `pc` bytes: one for every 3 GiB, two at the least. Half
+/// of it may be the card's, the game has its part, and AMD's compiler takes some 600 MB for a program. In play three at the least: with two, both may be at
+/// what is made ahead, and a draw that waits finds none (`Pipelines::with`).
+fn at_once(threads: usize, shared: bool, pc: u64, in_play: bool) -> usize {
+    const EACH: u64 = 3 << 30;
+    if shared { threads.min((pc / EACH).max(if in_play { 3 } else { 2 }) as usize) } else { threads }
+}
+
+/// The same for the renderer's card.
+pub(super) fn beside_what_is_shared(threads: usize, in_play: bool) -> usize {
+    at_once(threads, get().is_some_and(|card| card.shared), memory_of_the_pc(), in_play)
+}
+
+/// The card's device and the queue for graphics, once [`make`] has made them, and the bytes of memory it has ([`counted`]).
 pub(super) struct Card {
     pub(super) device: ID3D12Device,
     pub(super) graphics: ID3D12CommandQueue,
     pub(super) memory: u64,
+    /// So many of them it calls its own.
+    pub(super) own: u64,
+    /// The rest is the PC's: graphics inside a processor, with `FRUKI_MOTOR_SHARED_MEMORY=1`. (Nobody has seen that on such a PC yet. Without it they are
+    /// taken for a card with what they call their own.)
+    pub(super) shared: bool,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
     /// The same, met by a pipeline each ([`sampler_places::meet`]): kept for the same reason, and never let go.
@@ -228,6 +268,23 @@ static CARD: OnceLock<Card> = OnceLock::new();
 
 pub(super) fn get() -> Option<&'static Card> {
     CARD.get()
+}
+
+/// The same of the renderer's card. (None is until there is one.)
+pub(super) fn is_inside() -> bool {
+    static INSIDE: OnceLock<bool> = OnceLock::new();
+    get().is_some_and(|c| *INSIDE.get_or_init(|| is_inside_the_processor(&c.device)))
+}
+
+/// Whether so many bytes are less than a card of 12 GB has. (Windows does not say 12 GB to the byte, hence eleven and a half. Nought: nobody knows.)
+fn small(memory: u64, inside: bool) -> bool {
+    !inside && (1..23u64 << 29).contains(&memory)
+}
+
+/// Whether the renderer's card has memory of its own, and less than 12 GB: the game fills such a one while it runs, and what Windows puts away first counts
+/// there. (None is until there is one.)
+pub(super) fn is_small() -> bool {
+    get().is_some_and(|c| small(c.memory, is_inside()))
 }
 
 /// What this process has of the card's own memory, and how much it may have: what Windows gives it (beyond that, some of it is put
@@ -371,7 +428,8 @@ fn in_turn() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String> {
     Ok(all)
 }
 
-/// The memory of the card that will draw, before it is made (0: nobody says).
+/// The memory of the card that will draw, before it is made (0: nobody says). (Its own alone, for only a device says whether it draws out of the PC's. So
+/// graphics inside a processor are a small card to who asks, but not where they say they have none, or where the firmware gave them more than such a card has.)
 pub(super) fn memory_of_the_first() -> u64 {
     in_turn().ok().and_then(|all| all.first().map(|(_, said)| said.DedicatedVideoMemory as u64)).unwrap_or(0)
 }
@@ -535,7 +593,19 @@ pub(super) fn make() -> Result<(), String> {
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
-        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, _samplers: samplers, _met: met });
+        let own = said.DedicatedVideoMemory as u64;
+        let inside = is_inside_the_processor(&device);
+        let shared = inside && std::env::var("FRUKI_MOTOR_SHARED_MEMORY").is_ok_and(|v| v.trim() == "1");
+        let count = |shared: bool| counted(own, shared.then_some(said.SharedSystemMemory as u64), memory_of_the_pc());
+        let memory = count(shared);
+        if inside {
+            tracing::info!(
+                "PC renderer: graphics inside the processor: {} MiB count as its memory (FRUKI_MOTOR_SHARED_MEMORY=1: with what it shares with the PC, {})",
+                memory >> 20,
+                count(true) >> 20
+            );
+        }
+        let _ = CARD.set(Card { device, graphics, memory, own, shared, _samplers: samplers, _met: met });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
@@ -549,9 +619,35 @@ mod tests {
     fn intels_cards_are_told_apart() {
         let of = |device| Intel::of(0x8086, device);
         assert_eq!([0x56a0, 0x56a5, 0x7d55].map(of), [Some(Intel::First); 3], "an A770, an A380, a Core Ultra 7 155H");
+        assert_eq!([0x7d67, 0xb640].map(of), [Some(Intel::First); 2], "both numbers of a Core Ultra 200S");
         assert_eq!([0xe20b, 0x64a0].map(of), [Some(Intel::Second); 2], "a B580, a Core Ultra 7 258V");
-        assert_eq!(of(0x9a49), Some(Intel::Other));
+        assert_eq!([0xb080, 0xb0a0].map(of), [Some(Intel::Second); 2], "a Core Ultra 300");
+        assert_eq!([0x9a49, 0xd740].map(of), [Some(Intel::Other); 2], "one from before them all, and one nobody has named yet");
         assert!([0x10de, 0x1002, 0].iter().all(|&maker| Intel::of(maker, 0xe20b).is_none()));
+    }
+
+    #[test]
+    fn the_pcs_memory_counts_for_graphics_inside_a_processor_alone() {
+        let of = |own: u64, shared: Option<u64>, pc: u64| counted(own << 20, shared.map(|mib| mib << 20), pc << 20) >> 20;
+        for own in [0, 128, 512, 4096, 8 * 1024 - 235, 12 * 1024, 24 * 1024] {
+            assert!([0, 8, 16, 64].iter().all(|&gib| of(own, None, gib << 10) == own), "a card with memory of its own has what it says");
+        }
+        assert_eq!(of(128, Some(7950), 15_900), 7950, "half of a PC with 16 GB");
+        assert_eq!(of(512, Some(3600), 7200), 3600);
+        assert_eq!(of(128, Some(2000), 15_900), 2128, "what Windows lets it have");
+        assert_eq!(of(512, Some(16_000), 32_000), 8192, "a card of 8 GB at the most");
+        assert_eq!(of(16 * 1024, Some(24_000), 48_000), 16 * 1024, "never less than its own");
+        assert_eq!(of(128, Some(7950), 0), 128, "nobody knows what the PC has");
+    }
+
+    #[test]
+    fn fewer_threads_compile_where_the_cards_memory_is_the_pcs_alone() {
+        let of = |shared, in_play| [0, 8, 16, 24, 32].map(|gib: u64| at_once(14, shared, gib << 30, in_play));
+        assert_eq!([of(false, false), of(false, true)], [[14; 5]; 2]);
+        assert_eq!(of(true, false), [2, 2, 5, 8, 10]);
+        assert_eq!(of(true, true), [3, 3, 5, 8, 10], "one is left for a draw that waits");
+        assert_eq!(at_once(2, true, 16 << 30, true), 2, "never more than there were");
+        assert_eq!(beside_what_is_shared(8, true), 8, "there is no such card here");
     }
 
     #[test]
@@ -571,6 +667,14 @@ mod tests {
         assert_eq!(of(&[("large", 16), ("in the processor", 0), ("small", 8), ("large", 16)]), [0, 2]);
         assert_eq!(of(&[("in the processor", 0)]), [0]);
         assert!(of(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_card_with_less_than_12_gb_of_its_own_is_small() {
+        // (Windows says a little less than what the box does.)
+        let of = |inside| [0, 8 * 1024 - 200, 10 * 1024 - 200, 11 * 1024, 12 * 1024 - 400, 16 * 1024 - 300].map(|mib: u64| small(mib << 20, inside));
+        assert_eq!(of(false), [false, true, true, true, false, false]);
+        assert_eq!(of(true), [false; 6], "graphics inside a processor have the PC's memory");
     }
 
     #[test]

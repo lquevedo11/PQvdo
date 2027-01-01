@@ -9,7 +9,8 @@ pub(super) const KINDS: usize = 10;
 /// Textures. The engine takes 200 MiB off their budget before it compares, and makes them no larger while less than 50 are left.
 pub(super) const TEXTURES: usize = 0;
 const TEXTURES_LEFT: u64 = 250 << 20;
-/// From this kind's budget the engine also works out the size of something else: it stays what it was at the start.
+/// From this kind's budget the engine also works out the size of something else: it stays what it was at the start. (With graphics inside a processor, of which
+/// only 128 MiB count, that is one MiB of a hundred for good. Where the PC's memory counts as theirs it is the console's.)
 const FIXED: usize = 2;
 /// So many steps lead from the least to the most.
 const STEPS: u64 = 16;
@@ -30,10 +31,15 @@ pub(super) struct Aim {
 }
 
 impl Aim {
-    /// `most`: the engine's own.
-    pub(super) fn new(most: [u64; KINDS], target: u64, pool: u64) -> Aim {
-        let least = most.map(|share| lowered(share, target.min(pool), pool));
-        Aim { least, most, now: least }
+    /// `most`: the engine's own; `least`: where the card's memory is the PC's, the target to give back down to ([`FIXED`] apart). Any other card never has less
+    /// than it begins with.
+    pub(super) fn new(most: [u64; KINDS], target: u64, pool: u64, least: Option<u64>) -> Aim {
+        let of = |target: u64| most.map(|share| lowered(share, target.min(pool), pool));
+        let mut aim = Aim { least: of(least.unwrap_or(target)), most, now: of(target) };
+        if least.is_some() {
+            (aim.least[FIXED], aim.now[FIXED]) = (most[FIXED], most[FIXED]);
+        }
+        aim
     }
 
     /// A second has passed. `used`: bytes there are of each kind; `left`: what the card has left before it is near its limit (below nought: what is
@@ -70,7 +76,7 @@ mod tests {
     const POOL: u64 = 3977 * MIB;
 
     fn small() -> Aim {
-        Aim::new(OWN, 2672 * MIB, POOL)
+        Aim::new(OWN, 2672 * MIB, POOL, None)
     }
 
     #[test]
@@ -79,7 +85,25 @@ mod tests {
         assert_eq!(lowered(MIB, MIB, 3 * MIB), 0x5_0000);
         assert_eq!(small().now[TEXTURES] / MIB, 691);
         assert_eq!(small().end(), Some(false));
-        assert_eq!(Aim::new(OWN, 5000 * MIB, POOL).now, OWN, "never more than the engine's own");
+        assert_eq!(Aim::new(OWN, 5000 * MIB, POOL, None).now, OWN, "never more than the engine's own");
+    }
+
+    #[test]
+    fn where_the_cards_memory_is_the_pcs_it_begins_with_more_and_gives_all_of_that_back() {
+        let least = 128 * MIB / 3;
+        let (by_its_own, card) = (Aim::new(OWN, least, POOL, None), Aim::new(OWN, 2000 * MIB, POOL, None));
+        let mut aim = Aim::new(OWN, 2000 * MIB, POOL, Some(least));
+        let but_fixed = |of: &Aim| {
+            let mut all = of.now;
+            all[FIXED] = OWN[FIXED];
+            all
+        };
+        assert_eq!([&by_its_own, &card].map(|of| of.now[FIXED] / MIB), [1, 50]);
+        assert_eq!(aim.now, but_fixed(&card), "the one that never grows is whole, and the others as on any card");
+        while aim.step(OWN, Some(-1), true) {}
+        assert_eq!((aim.now, aim.end()), (but_fixed(&by_its_own), Some(false)));
+        while aim.step(OWN, Some(ROOM), true) {}
+        assert_eq!((aim.now, aim.end()), (OWN, Some(true)));
     }
 
     #[test]

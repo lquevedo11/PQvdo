@@ -138,14 +138,20 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     super::rr::raw_is_there(pack.any_raw());
     super::renewed::say_short(&pack);
     super::renewed::say_far_leaves(&pack);
-    let most = std::env::var("FRUKI_MOTOR_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
-    let pipelines = Pipelines::with(&device, pack.clone(), super::filling::with_room(PIPELINE_THREADS, true), compiled)?.at_most(most).without(broken(&device, folder.as_deref())).guarded(without_it);
+    super::renewed::say_light_once(&pack);
+    super::renewed::say_lamps_dark(&pack);
+    let asked = std::env::var("FRUKI_MOTOR_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok());
+    let (most, later) = asked.map_or_else(kept_here, |most| (most, most));
+    let broken = broken(&device, folder.as_deref()).map(Broken::in_play);
+    let threads = card::beside_what_is_shared(super::filling::with_room(PIPELINE_THREADS, true), true);
+    let pipelines = Pipelines::with(&device, pack.clone(), threads, compiled)?.at_most(most).growing_to(later).without(broken).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
     let near = rest_near(crate::engine::threads::one_queue(), card::radeon().is_some(), std::env::var("FRUKI_MOTOR_PC_RENDER_NEAR").ok().as_deref());
     tracing::info!("PC renderer: targets and depth rest in {}", if near { "the graphics queue's own layout" } else { "COMMON" });
     let textures = Arc::new(Textures::new(&device)?.on_one_queue(near));
     let tables = Arc::new(space.near(TABLES)?);
     let files = Files::new(&device)?;
+    super::stale::tell();
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
     // starts, and draws into atlases when something appears.
@@ -198,10 +204,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     if let Some(folder) = folder {
         let (known, r) = (known(places), r.clone());
         // (Behind what draws wait for, on the threads that make those.)
-        thread("pc-met".into(), Box::new(move || {
+        let meets = move || {
             let make = |of: &_| drop(r.programs.pipelines.prepare(of, false));
             met.work(&folder, &known, if super::met::Met::makes_at_once() { Some(&make) } else { None });
-        }))?;
+        };
+        driver::thread().name("pc-met".into()).spawn(meets).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))?;
     }
     {
         let l = lists.clone();
@@ -275,7 +282,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
             }
         };
-        thread("pc-ahead".into(), Box::new(ahead))?;
+        // (It has the driver compile itself.)
+        driver::thread().name("pc-ahead".into()).spawn(ahead).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))?;
     }
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
     // SAFETY: as above, and no code of the title runs yet.

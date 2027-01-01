@@ -1,8 +1,8 @@
 //! Without Resizable BAR: the frame heap that only the card writes (`docs/PC_RENDER.md`, "Without Resizable BAR").
 //!
 //! Programs that sort what is to be drawn count and list it there and write the arguments of the draws; others and the draws read that. The processor deals
-//! out the room and has no business with the bytes. In ordinary memory each count of such a program goes over the bus and back, so with
-//! `FRUKI_MOTOR_COUNTS_ON_CARD=1` this heap has memory of the card's own ([`super::space::Space::cards_own`]).
+//! out the room and has no business with the bytes. In ordinary memory each count of such a program goes over the bus and back, so this
+//! heap has memory of the card's own ([`super::space::Space::cards_own`]) where `FRUKI_MOTOR_COUNTS_ON_CARD` or [`super::space`]'s rule says so.
 //!
 //! That the processor writes nothing there is what the table of the engine's heaps says (`FrameHeapGlobals`), and is not proven. So it is looked at
 //! too: the ordinary memory is still where the processor would write, and the card does not see it any more. It is filled with a pattern, and whatever else

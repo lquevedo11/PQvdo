@@ -34,23 +34,25 @@ const NEVER_DONE: Duration = Duration::from_secs(60);
 const MUCH: u64 = 4 << 30;
 
 /// So many programs at once at the most where nobody asked for a number, on a PC with `all` bytes of memory: AMD's compiler takes some 600 MB for each, and
-/// ends its process now and then when it finds no more. (From Xiaohu Native 4.1.2, GPL-3.0-or-later. `0`: nobody knows how much there is.)
-fn of_amds(all: u64) -> usize {
-    match all {
+/// ends its process now and then when it finds no more. (From Xiaohu Native 4.1.2, GPL-3.0-or-later. `0`: nobody knows how much there is.) In play the
+/// game has most of a small PC's memory: there it is two thirds of them.
+fn of_amds(all: u64, in_play: bool) -> usize {
+    let most = match all {
         0 => 6,
         ..0x3_0000_0000 => 4,
         ..0x4_2000_0000 => 6,
-        _ => usize::MAX,
-    }
+        // (It is said to end under load on PCs with plenty too, and a processor of 32 threads had it make 30 at once. As many as play has are the most.)
+        _ => return 8,
+    };
+    if in_play { most / 3 * 2 } else { most }
 }
 
-/// `threads`, or fewer where the compiler is AMD's own and the PC's memory small. In play the game has most of that: there it is two thirds of them.
+/// `threads`, or fewer where the compiler is AMD's own.
 pub(super) fn with_room(threads: usize, in_play: bool) -> usize {
     if super::card::radeon().is_none() || crate::panels::on_wine() {
         return threads;
     }
-    let most = of_amds(Memory::now().map_or(0, |now| now.all));
-    threads.min(if in_play { most / 3 * 2 } else { most })
+    threads.min(of_amds(Memory::now().map_or(0, |now| now.all), in_play))
 }
 
 /// Bytes.
@@ -164,8 +166,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn amds_compiler_gets_fewer_threads_on_a_small_pc_alone() {
-        assert_eq!([0, 8, 11, 12, 16, 17, 32, 64].map(|gb| of_amds(gb << 30)), [6, 4, 4, 6, 6, usize::MAX, usize::MAX, usize::MAX]);
+    fn amds_compiler_gets_eight_threads_at_the_most_and_fewer_on_a_small_pc() {
+        let of = |in_play| [0, 8, 11, 12, 16, 17, 32, 64].map(|gb| of_amds(gb << 30, in_play));
+        assert_eq!(of(false), [6, 4, 4, 6, 6, 8, 8, 8]);
+        assert_eq!(of(true), [4, 2, 2, 4, 4, 8, 8, 8], "a small PC alone has fewer in play");
         assert_eq!((with_room(14, false), with_room(8, true)), (14, 8), "no Radeon");
     }
 

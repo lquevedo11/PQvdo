@@ -101,6 +101,7 @@
 // plain visibility (byte / 255), so a shadowed pixel of class 3 came out lit, in 8x8 blocks. The other six
 // replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
 #include "view_heap_layout.hlsli"
+#include "lamps_dark.hlsli"
 
 static uint _167;
 
@@ -472,7 +473,7 @@ void comp_main()
     uint _1079 = _925 ? _1068 : _78;
     if (_925)
     {
-        T_1_288[uint2(_1076, _1074)] = float4(asfloat(_1069), asfloat(_1079), asfloat(_1078), asfloat(_1077));
+        T_1_288[uint2(_1076, _1074)] = float4(asfloat(lamp_kept(_1069)), asfloat(lamp_kept(_1079)), asfloat(lamp_kept(_1078)), asfloat(lamp_kept(_1077)));
     }
     bool _1102 = !_925;
     float _1103 = asfloat(_856);
@@ -1612,7 +1613,7 @@ void comp_main()
     uint _5377 = ((_1102 ? uint(asfloat(_1102 ? asuint(mad(63.0f, asfloat(_1102 ? _5349 : _5303), 0.5f)) : _5303)) : _5303) << 2u) | (_1102 ? ((3u < _5369) ? 3u : _5369) : _5349);
     if (_1102)
     {
-        T_1_288[uint2(_1102 ? (_328 + _1078) : _328, _1102 ? (_1077 + _1079) : _5349)] = float4(asfloat(_1102 ? _5377 : _5303), asfloat(_1102 ? _5377 : _1079), asfloat(_1102 ? _5377 : _1078), asfloat(_1102 ? _5377 : _1077));
+        T_1_288[uint2(_1102 ? (_328 + _1078) : _328, _1102 ? (_1077 + _1079) : _5349)] = float4(asfloat(lamp_kept(_1102 ? _5377 : _5303)), asfloat(lamp_kept(_1102 ? _5377 : _1079)), asfloat(lamp_kept(_1102 ? _5377 : _1078)), asfloat(lamp_kept(_1102 ? _5377 : _1077)));
     }
 }
 
